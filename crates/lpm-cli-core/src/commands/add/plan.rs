@@ -190,6 +190,9 @@ pub(super) fn stale_dependency_candidates(
                 .and_then(|record| record.dependencies.get_mut(*name))
         {
             replacement.inserted = true;
+            if previous.dependencies[*name].created_section {
+                replacement.created_section = true;
+            }
             inserted_elsewhere.insert((*name).to_string());
         }
     }
@@ -215,11 +218,13 @@ pub(super) struct RemovedDependency {
 pub(super) fn remove_unchanged_dependencies(
     manifest: &mut serde_json::Value,
     candidates: &[(String, AddedSourceDependency)],
+    remaining_state: Option<&mut AddedSourcesState>,
 ) -> Result<Vec<RemovedDependency>, LpmError> {
     let object = manifest
         .as_object_mut()
         .ok_or_else(|| LpmError::PackageJson("package.json root must be a JSON object".into()))?;
     let mut removed = Vec::new();
+    let mut created_sections_touched: HashSet<String> = HashSet::new();
     for (name, dependency) in candidates {
         let Some(section) = object
             .get_mut(&dependency.section)
@@ -228,12 +233,37 @@ pub(super) fn remove_unchanged_dependencies(
             continue;
         };
         if section.get(name).and_then(serde_json::Value::as_str) == Some(dependency.spec.as_str()) {
-            section.remove(name);
+            section.shift_remove(name);
+            if dependency.created_section {
+                created_sections_touched.insert(dependency.section.clone());
+            }
             removed.push(RemovedDependency {
                 name: name.clone(),
                 section: dependency.section.clone(),
                 spec: dependency.spec.clone(),
             });
+        }
+    }
+    let mut remaining_state = remaining_state;
+    for section_name in created_sections_touched {
+        if object
+            .get(&section_name)
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(serde_json::Map::is_empty)
+        {
+            object.shift_remove(&section_name);
+        } else if let Some(state) = remaining_state.as_deref_mut() {
+            // Section still has entries — transfer `created_section` ownership
+            // to a surviving tracked dependency in the same section so removing
+            // the final tracked source package also cleans up the empty section.
+            'transfer: for record in state.packages.values_mut() {
+                for dep in record.dependencies.values_mut() {
+                    if dep.inserted && dep.section == section_name {
+                        dep.created_section = true;
+                        break 'transfer;
+                    }
+                }
+            }
         }
     }
     Ok(removed)

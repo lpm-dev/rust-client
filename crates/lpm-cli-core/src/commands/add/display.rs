@@ -276,6 +276,7 @@ fn framework_label(ecosystem: &str, framework: &str) -> String {
         "react-router" => "React Router",
         "tanstack-start" => "TanStack Start",
         "astro" => "Astro",
+        "laravel" => "Laravel",
         _ => "unknown",
     }
     .to_string()

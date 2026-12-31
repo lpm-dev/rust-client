@@ -2513,17 +2513,32 @@ fn suppressed_flag_takes_value(flag: &str) -> bool {
 }
 
 fn curated_npm_flag_hint(invalid_arg: &str, command_path: &[&str]) -> Option<&'static str> {
-    let is_install_like = matches!(
-        command_path.first().copied(),
-        Some("install" | "i" | "add" | "ci" | "upgrade" | "update")
-    );
-    if !is_install_like {
-        return None;
-    }
     let flag = invalid_arg
         .trim()
         .split_once('=')
         .map_or(invalid_arg.trim(), |(f, _)| f);
+    if command_path.first().copied() == Some("add") {
+        return match flag {
+            "-D" | "--dev" | "--save-dev" => Some(
+                "`lpm add` copies source files into your project. To install a dev dependency, run `lpm install -D <pkg>`.",
+            ),
+            "-w" | "--workspace-root" => Some(
+                "`lpm add` copies source files into your project. To install a workspace root dependency, run `lpm install -w <pkg>`.",
+            ),
+            "-E" | "--save-exact" | "--save" | "--no-save" | "-O" | "--save-optional"
+            | "--save-peer" => Some(
+                "`lpm add` copies source files into your project. To install package dependencies, run `lpm install <pkg>` (see `lpm install --help`).",
+            ),
+            _ => None,
+        };
+    }
+    let is_install_like = matches!(
+        command_path.first().copied(),
+        Some("install" | "i" | "ci" | "upgrade" | "update")
+    );
+    if !is_install_like {
+        return None;
+    }
     match flag {
         "--save-exact" | "-E" => Some(
             "Use `--exact` to save an exact version in package.json (or set `save-exact = true` in lpm.toml).",

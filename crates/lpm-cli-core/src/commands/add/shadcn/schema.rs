@@ -182,13 +182,6 @@ impl RegistryItem {
                 )
             )));
         }
-        if self.item_type.requires_shadcn_init() {
-            return Err(LpmError::SourcePackage(format!(
-                "shadcn item '{}' has type '{}', which requires project initialization; run `lpm dlx shadcn init` instead",
-                lpm_common::sanitize_terminal_inline(&self.name),
-                self.item_type.as_str()
-            )));
-        }
         if self.item_type == RegistryItemType::Unknown {
             return Err(LpmError::SourcePackage(format!(
                 "shadcn item '{}' from '{source_label}' has an unsupported registry item type",
@@ -238,6 +231,23 @@ impl RegistryItem {
                     lpm_common::sanitize_terminal_inline(&self.name)
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Enforces initialization-only item policy with graph context: direct
+    /// requests for `registry:theme`, `registry:style`, `registry:base`, or
+    /// `registry:font` are rejected, while a transitive `registry:style`
+    /// dependency carrying supported CSS/variables is permitted.
+    pub fn validate_init_policy(&self, direct: bool) -> Result<(), LpmError> {
+        if self.item_type.requires_shadcn_init()
+            && (direct || self.item_type != RegistryItemType::Style)
+        {
+            return Err(LpmError::SourcePackage(format!(
+                "shadcn item '{}' has type '{}', which requires project initialization; run `lpm dlx shadcn init` instead",
+                lpm_common::sanitize_terminal_inline(&self.name),
+                self.item_type.as_str()
+            )));
         }
         Ok(())
     }
@@ -359,6 +369,21 @@ impl RegistryItem {
         ))
     }
 
+    /// Returns `true` when this item carries `cssVars` or `css` eligible for
+    /// automatic Tailwind v4 stylesheet injection (i.e. has content and no
+    /// top-level `@import` rules).
+    pub fn has_injectable_css_payload(&self) -> bool {
+        let has_css_vars = self.css_vars.as_ref().is_some_and(|v| !v.is_empty());
+        let has_css = !self.css.is_empty();
+        if !has_css_vars && !has_css {
+            return false;
+        }
+        !self
+            .css
+            .keys()
+            .any(|k| k.trim_start().to_ascii_lowercase().starts_with("@import"))
+    }
+
     /// Renders `cssVars` (`@theme inline`, `:root`, `.dark`) and `css` rules
     /// into a deterministic CSS block suitable for reversible injection into a
     /// project's global CSS stylesheet. Returns `None` when the item declares
@@ -367,19 +392,19 @@ impl RegistryItem {
     /// 64 KiB automatic injection cap, so the caller falls back to
     /// `manual_style_warning()`.
     pub fn render_injectable_css(&self) -> Option<String> {
-        let has_css_vars = self.css_vars.as_ref().is_some_and(|v| !v.is_empty());
-        let has_css = !self.css.is_empty();
-        if !has_css_vars && !has_css {
-            return None;
-        }
+        self.render_injectable_css_for_stylesheet(None, true)
+    }
 
-        // CSS `@import` rules are invalid after non-import statements; fall back
-        // to the manual warning so the user places them at the top of the file.
-        if self
-            .css
-            .keys()
-            .any(|k| k.trim_start().to_ascii_lowercase().starts_with("@import"))
-        {
+    /// Selector-aware Tailwind v4 CSS renderer that omits variables already
+    /// declared in the target stylesheet's `@theme`, `:root`, or `.dark`
+    /// scopes and normalizes bare Tailwind v3 HSL triplets to `hsl(...)` when
+    /// `wrap_bare_hsl` is enabled.
+    pub fn render_injectable_css_for_stylesheet(
+        &self,
+        existing: Option<&crate::commands::add::css_inject::ExistingCssVariables>,
+        wrap_bare_hsl: bool,
+    ) -> Option<String> {
+        if !self.has_injectable_css_payload() {
             return None;
         }
 
@@ -387,7 +412,41 @@ impl RegistryItem {
         let mut truncated = false;
         let mut out = String::new();
         if let Some(vars) = self.css_vars.as_ref().filter(|v| !v.is_empty()) {
-            let mut theme_entries = vars.theme.clone();
+            let normalize_val = |raw: &str| -> String {
+                if wrap_bare_hsl
+                    && let Some(wrapped) =
+                        crate::commands::add::css_inject::normalize_bare_hsl_triplet(raw)
+                {
+                    wrapped
+                } else {
+                    raw.to_string()
+                }
+            };
+            let prefixed_prop = |k: &str| -> String {
+                if k.starts_with("--") {
+                    k.to_string()
+                } else {
+                    format!("--{k}")
+                }
+            };
+
+            let normalized_light: BTreeMap<String, String> = vars
+                .light
+                .iter()
+                .map(|(k, v)| (k.clone(), normalize_val(v)))
+                .collect();
+            let normalized_dark: BTreeMap<String, String> = vars
+                .dark
+                .iter()
+                .map(|(k, v)| (k.clone(), normalize_val(v)))
+                .collect();
+
+            let mut theme_entries: BTreeMap<String, String> = vars
+                .theme
+                .iter()
+                .map(|(k, v)| (k.clone(), normalize_val(v)))
+                .collect();
+
             // Map light/dark color tokens into `@theme inline` (`--color-<name>: var(--<name>)`)
             // so Tailwind v4 utility classes such as `bg-brand` resolve, matching shadcn v3.
             let is_color_value = |v: &str| {
@@ -412,7 +471,7 @@ impl RegistryItem {
                         "transparent" | "currentcolor" | "white" | "black"
                     )
             };
-            for (raw_key, raw_val) in vars.light.iter().chain(vars.dark.iter()) {
+            for (raw_key, raw_val) in normalized_light.iter().chain(normalized_dark.iter()) {
                 if !is_color_value(raw_val) {
                     continue;
                 }
@@ -436,6 +495,19 @@ impl RegistryItem {
                 }
             }
 
+            let filtered_theme: BTreeMap<String, String> = theme_entries
+                .into_iter()
+                .filter(|(k, _)| existing.is_none_or(|ex| !ex.theme.contains(&prefixed_prop(k))))
+                .collect();
+            let filtered_light: BTreeMap<String, String> = normalized_light
+                .into_iter()
+                .filter(|(k, _)| existing.is_none_or(|ex| !ex.root.contains(&prefixed_prop(k))))
+                .collect();
+            let filtered_dark: BTreeMap<String, String> = normalized_dark
+                .into_iter()
+                .filter(|(k, _)| existing.is_none_or(|ex| !ex.dark.contains(&prefixed_prop(k))))
+                .collect();
+
             let mut append_vars_block = |header: &str, entries: &BTreeMap<String, String>| {
                 if entries.is_empty() {
                     return;
@@ -453,9 +525,9 @@ impl RegistryItem {
                 }
                 push_bounded_str(&mut out, "}\n", MAX_INJECT_CSS_BYTES, &mut truncated);
             };
-            append_vars_block("@theme inline {\n", &theme_entries);
-            append_vars_block(":root {\n", &vars.light);
-            append_vars_block(".dark {\n", &vars.dark);
+            append_vars_block("@theme inline {\n", &filtered_theme);
+            append_vars_block(":root {\n", &filtered_light);
+            append_vars_block(".dark {\n", &filtered_dark);
         }
         if !self.css.is_empty() {
             if !out.trim().is_empty() {
@@ -884,11 +956,23 @@ mod tests {
             "registry:font",
         ] {
             let raw = format!(r#"{{"name":"x","type":"{kind}","files":[]}}"#);
-            let err = RegistryItem::parse_and_digest(raw.as_bytes(), "test").unwrap_err();
+            let (item, _) = RegistryItem::parse_and_digest(raw.as_bytes(), "test").unwrap();
+            let err = item.validate_init_policy(true).unwrap_err();
             assert!(
                 err.to_string().contains("lpm dlx shadcn init"),
-                "{kind}: {err}"
+                "direct {kind}: {err}"
             );
+            if kind == "registry:style" {
+                assert!(
+                    item.validate_init_policy(false).is_ok(),
+                    "transitive registry:style should be permitted"
+                );
+            } else {
+                assert!(
+                    item.validate_init_policy(false).is_err(),
+                    "transitive {kind} should still be refused"
+                );
+            }
         }
     }
 

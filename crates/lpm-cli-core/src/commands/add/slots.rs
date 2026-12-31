@@ -78,17 +78,18 @@ pub struct ComponentsJson {
     #[serde(default)]
     pub style: Option<String>,
     #[serde(default)]
-    #[expect(dead_code, reason = "staged for shadcn registry consumer")]
+    #[expect(dead_code, reason = "deserialized from components.json schema")]
     pub rsc: Option<bool>,
     #[serde(default)]
-    #[expect(dead_code, reason = "staged for shadcn registry consumer")]
     pub tsx: Option<bool>,
     #[serde(default)]
-    #[expect(dead_code, reason = "staged for shadcn registry consumer")]
     pub icon_library: Option<String>,
     #[serde(default)]
-    #[expect(dead_code, reason = "staged for shadcn registry consumer")]
     pub rtl: Option<bool>,
+    #[serde(default)]
+    pub menu_color: Option<String>,
+    #[serde(default)]
+    pub menu_accent: Option<String>,
     #[serde(default)]
     pub tailwind: Option<ComponentsTailwind>,
     #[serde(default)]
@@ -115,13 +116,10 @@ pub struct ComponentsTailwind {
     #[serde(default)]
     pub css: Option<String>,
     #[serde(default)]
-    #[expect(dead_code, reason = "staged for shadcn registry consumer")]
     pub base_color: Option<String>,
     #[serde(default)]
-    #[expect(dead_code, reason = "staged for shadcn registry consumer")]
     pub css_variables: Option<bool>,
     #[serde(default)]
-    #[expect(dead_code, reason = "staged for shadcn registry consumer")]
     pub prefix: Option<String>,
 }
 
@@ -322,10 +320,27 @@ pub(crate) fn load_components_json_for_paths(
                     None
                 }
             };
+            let base_color = match tw.get("baseColor") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) => Some(s.clone()),
+                Some(_) => None,
+            };
+            let css_variables = match tw.get("cssVariables") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::Bool(b)) => Some(*b),
+                Some(_) => None,
+            };
+            let prefix = match tw.get("prefix") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) => Some(s.clone()),
+                Some(_) => None,
+            };
             Some(ComponentsTailwind {
                 config,
                 css,
-                ..Default::default()
+                base_color,
+                css_variables,
+                prefix,
             })
         }
         Some(_) => {
@@ -341,6 +356,21 @@ pub(crate) fn load_components_json_for_paths(
             None
         }
     };
+    let rsc = obj.get("rsc").and_then(serde_json::Value::as_bool);
+    let tsx = obj.get("tsx").and_then(serde_json::Value::as_bool);
+    let icon_library = obj
+        .get("iconLibrary")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let rtl = obj.get("rtl").and_then(serde_json::Value::as_bool);
+    let menu_color = obj
+        .get("menuColor")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let menu_accent = obj
+        .get("menuAccent")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
     let mut registries = BTreeMap::new();
     let mut raw_registry_keys = BTreeSet::new();
     let mut registries_malformed = false;
@@ -371,12 +401,17 @@ pub(crate) fn load_components_json_for_paths(
     (
         Some(ComponentsJson {
             style,
+            rsc,
+            tsx,
+            icon_library,
+            rtl,
+            menu_color,
+            menu_accent,
             tailwind,
             aliases,
             registries,
             raw_registry_keys,
             registries_malformed,
-            ..Default::default()
         }),
         warning,
     )
@@ -1372,43 +1407,9 @@ fn default_slot_relative_dir(
     framework: &str,
     dir_exists: &impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
-    let base_prefix = match framework {
-        "next-app" => {
-            if dir_exists(&project_dir.join("components")) {
-                ""
-            } else {
-                "src"
-            }
-        }
-        "react-router" => {
-            if dir_exists(&project_dir.join("app")) {
-                "app"
-            } else {
-                "src"
-            }
-        }
-        "tanstack-start" => {
-            if dir_exists(&project_dir.join("src")) {
-                "src"
-            } else if dir_exists(&project_dir.join("app")) {
-                "app"
-            } else {
-                "src"
-            }
-        }
-        "next-pages" | "vite" | "remix" | "astro" => "src",
-        _ => {
-            if dir_exists(&project_dir.join("src/components")) {
-                "src"
-            } else if dir_exists(&project_dir.join("components")) {
-                ""
-            } else if dir_exists(&project_dir.join("src")) {
-                "src"
-            } else {
-                ""
-            }
-        }
-    };
+    let base_prefix =
+        super::project::detect_source_root_with_dir_check(project_dir, framework, dir_exists)
+            .unwrap_or("");
 
     let sub = match slot {
         DestinationSlot::Ui => "components/ui",

@@ -53,6 +53,10 @@ pub(in crate::commands::add) struct PlannedShadcnFile {
     pub display_rel: String,
     pub content: String,
     pub is_js_ts: bool,
+    /// Canonical root of the owning package/workspace member (`project_root_canonical`
+    /// in single-package projects, or a sibling member root when routed via a
+    /// monorepo workspace alias).
+    pub owner_root: PathBuf,
 }
 
 /// Virtual state and planned file digests produced by a shadcn dry-run so
@@ -139,6 +143,17 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         )?;
     }
 
+    // Resolve any monorepo cross-member aliases (`@workspace/ui/components`)
+    // and cross-member `tailwind.css` targets up front. Aliases resolving
+    // outside this project without landing in a declared sibling member of the
+    // same workspace fail closed here instead of silently copying into the app.
+    let workspace_routing = super::workspace::WorkspaceRoutingTable::build(
+        &project_root_canonical,
+        project_ctx.workspace_root.as_deref(),
+        project_ctx.components_json.as_ref(),
+        project_ctx.tsconfig.as_ref(),
+    )?;
+
     let (mut added_sources_state, added_sources_state_snapshot) =
         crate::added_sources_state::load_state_with_snapshot(project_dir)?;
 
@@ -177,11 +192,16 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
 
     for (idx, resolved) in graph.items.iter().enumerate() {
         let previous_record = added_sources_state.package(&resolved.key);
-        let has_external_dependent = previous_record.is_some_and(|rec| {
-            rec.required_by
-                .iter()
-                .any(|parent| !graph_keys.contains(parent.as_str()))
-        });
+        let external_dependents: Vec<String> = previous_record
+            .map(|rec| {
+                rec.required_by
+                    .iter()
+                    .filter(|parent| !graph_keys.contains(parent.as_str()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_external_dependent = !external_dependents.is_empty();
         // Preserve recorded `--path` / slot directories (and Next.js `app/`/`pages/`
         // `src/` auto-prefixing) when an item is already tracked and either:
         // - it is pulled in transitively while already direct or still required
@@ -217,30 +237,80 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             .then(|| previous_record.map(|record| &record.slot_paths))
             .flatten()
             .filter(|slots| !slots.is_empty());
-        let (planned_files, used_slots) = plan_item_destinations(
+        let (planned_files, used_slots, plan_warnings) = plan_item_destinations(
             &project_root_canonical,
             project_ctx,
+            &workspace_routing,
             &resolved.item,
             effective_target_override,
             preserved_previous_record,
             remembered_slot_paths,
         )?;
+        // Refuse an explicit `--path` relocation of a directly requested item
+        // that would move tracked files away from external `requiredBy`
+        // dependents (preventing broken imports).
+        if explicit_target_path.is_some()
+            && has_external_dependent
+            && let Some(prev) = previous_record
+            && !prev.files.is_empty()
+        {
+            let planned_manifests: HashSet<String> = planned_files
+                .iter()
+                .map(|f| {
+                    let mp = crate::added_sources_state::manifest_path_for_file(
+                        &f.owner_root,
+                        &f.dest_path,
+                    );
+                    portable_manifest_identity(&mp)
+                })
+                .collect();
+            let would_relocate = prev
+                .files
+                .keys()
+                .any(|old_path| !planned_manifests.contains(&portable_manifest_identity(old_path)));
+            if would_relocate {
+                return Err(LpmError::SourcePackage(format!(
+                    "cannot relocate '{}' with --path because it is still required by: {}; re-add those dependents together or remove them first",
+                    lpm_common::sanitize_terminal_inline(&resolved.key),
+                    external_dependents
+                        .iter()
+                        .map(|d| lpm_common::sanitize_terminal_inline(d).into_owned())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+        }
         let planned_deps =
             collect_shadcn_dependencies_with_policy(&resolved.item, !no_install_deps)?;
         total_planned_dep_count += planned_deps.len();
 
         let mut item_warnings = Vec::new();
+        for w in plan_warnings {
+            if !json_output {
+                output::warn(&w);
+            }
+            item_warnings.push(w);
+        }
         let mut injectable_css: Option<String> = None;
         let mut css_target_path: Option<String> = None;
         if let Some(rendered_css) = resolved.item.render_injectable_css() {
+            let ws_css = workspace_routing.check_css()?;
             let v4_target = css_v4_target_cache.get_or_insert_with(|| {
                 let configured_tailwind = project_ctx
                     .components_json
                     .as_ref()
                     .and_then(|cj| cj.tailwind.as_ref());
-                let raw_css_path = configured_tailwind.and_then(|tw| tw.css.as_deref())?;
                 let configured_tailwind_config =
                     configured_tailwind.and_then(|tw| tw.config.as_deref());
+                if let Some(ws_css) = ws_css {
+                    let css_bytes = std::fs::read(&ws_css.abs_path).ok()?;
+                    return crate::commands::add::css_inject::is_tailwind_v4_compatible(
+                        configured_tailwind_config,
+                        &css_bytes,
+                    )
+                    .then(|| ws_css.rel_in_member.to_string_lossy().replace('\\', "/"));
+                }
+                let raw_css_path = configured_tailwind.and_then(|tw| tw.css.as_deref())?;
                 let (_, abs_css_path) =
                     crate::commands::add::css_inject::resolve_existing_css_target(
                         &project_root_canonical,
@@ -257,7 +327,10 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             if let Some(raw_css_path) = v4_target {
                 injectable_css = Some(rendered_css);
                 css_target_path = Some(raw_css_path.clone());
-                if let Some(tw_warning) = resolved.item.manual_tailwind_config_warning() {
+                if project_ctx.effective_tailwind_version
+                    != crate::commands::add::EffectiveTailwindVersion::V4
+                    && let Some(tw_warning) = resolved.item.manual_tailwind_config_warning()
+                {
                     if !json_output {
                         emit_multiline_warning(&tw_warning);
                     }
@@ -351,34 +424,39 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         });
     }
 
-    // Check file-vs-directory ancestor collisions across the entire graph.
-    for dest in &all_dest_paths {
-        for ancestor in dest.ancestors().skip(1) {
-            if ancestor == project_root_canonical || !ancestor.starts_with(&project_root_canonical)
-            {
-                break;
-            }
-            let ancestor_id = portable_destination_identity(ancestor);
-            if let Some((_, colliding_file)) = global_dest_identities.get(&ancestor_id) {
-                return Err(LpmError::SourcePackage(format!(
-                    "source destination '{}' conflicts with file destination '{}'",
-                    display_install_path(&project_root_canonical, dest),
-                    display_install_path(&project_root_canonical, colliding_file)
-                )));
+    // Check file-vs-directory ancestor collisions across the entire graph,
+    // scoped to each file's owning workspace member root.
+    for planned in &planned_items {
+        for file in &planned.files {
+            for ancestor in file.dest_path.ancestors().skip(1) {
+                if ancestor == file.owner_root || !ancestor.starts_with(&file.owner_root) {
+                    break;
+                }
+                let ancestor_id = portable_destination_identity(ancestor);
+                if let Some((_, colliding_file)) = global_dest_identities.get(&ancestor_id) {
+                    return Err(LpmError::SourcePackage(format!(
+                        "source destination '{}' conflicts with file destination '{}'",
+                        workspace_routing.display_path(&project_root_canonical, &file.dest_path),
+                        workspace_routing.display_path(&project_root_canonical, colliding_file)
+                    )));
+                }
             }
         }
     }
 
-    // Build compiled O(1) graph-wide import rewriter once and rewrite all JS/TS files.
+    // Build compiled O(1) graph-wide import rewriter once and rewrite + transform all JS/TS files.
     let import_ctx = build_graph_import_context(
         &project_root_canonical,
         project_ctx,
+        &workspace_routing,
         &planned_items,
         alias_override,
     );
+    let transform_opts = super::transform::build_transform_options(project_ctx);
     for (item_idx, planned) in planned_items.iter_mut().enumerate() {
         let resolved = &graph.items[planned.resolved_idx];
         let mut unresolved_registry_imports: BTreeSet<String> = BTreeSet::new();
+        let mut added_icon_pkgs: BTreeSet<String> = BTreeSet::new();
         for file in &mut planned.files {
             if file.is_js_ts {
                 if let Some(rewritten) =
@@ -386,9 +464,37 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 {
                     file.content = rewritten;
                 }
+                let transformed = super::transform::apply_shadcn_source_transforms(
+                    &file.source_path,
+                    &file.content,
+                    &transform_opts,
+                )?;
+                if transformed.changed {
+                    file.content = transformed.code;
+                }
+                for pkg in transformed.added_packages {
+                    added_icon_pkgs.insert(pkg);
+                }
+                for w in transformed.warnings {
+                    if !json_output {
+                        output::warn(&w);
+                    }
+                    planned.warnings.push(w);
+                }
                 for spec in find_unresolved_registry_imports(&file.content) {
                     unresolved_registry_imports.insert(spec);
                 }
+            }
+        }
+        // Plan any icon package introduced by IconPlaceholder replacement.
+        for pkg in added_icon_pkgs {
+            if !planned.planned_deps.iter().any(|d| d.name == pkg) {
+                planned.planned_deps.push(PlannedDependency {
+                    name: pkg,
+                    intent: crate::save_spec::UserSaveIntent::Bare,
+                    kind: lpm_source_config::DependencyKind::Runtime,
+                });
+                total_planned_dep_count += 1;
             }
         }
         if !unresolved_registry_imports.is_empty() {
@@ -412,6 +518,164 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
     // across graph items when dependency installation is enabled, including `--dry-run`).
     let coalesced_deps = coalesce_graph_dependencies(graph, &planned_items, !no_install_deps)?;
     let desired_dep_names: HashSet<&str> = coalesced_deps.iter().map(|d| d.name.as_str()).collect();
+
+    let has_direct_cross_member = planned_items.iter().any(|p| {
+        p.files
+            .iter()
+            .any(|f| f.owner_root != project_root_canonical)
+    }) || (workspace_routing.css_target.is_some()
+        && planned_items.iter().any(|p| p.injectable_css.is_some()));
+    let mut preloaded_css_member_state: Option<(PathBuf, LoadedMemberState)> = None;
+    let has_prior_routed_css_record = if !has_direct_cross_member
+        && let Some(ws_css) = &workspace_routing.css_target
+        && ws_css.member_root != project_root_canonical
+        && let Ok((st, snap)) =
+            crate::added_sources_state::load_state_with_snapshot(&ws_css.member_root)
+    {
+        let matched = snap.exists()
+            && graph.items.iter().any(|resolved| {
+                st.package(&resolved.key).is_some_and(|rec| {
+                    rec.files.is_empty()
+                        && rec
+                            .css_injection
+                            .as_ref()
+                            .is_some_and(|css| css.file == ws_css.rel_in_member)
+                })
+            });
+        if matched {
+            let paths = crate::added_sources_state::state_paths(&ws_css.member_root);
+            preloaded_css_member_state = Some((ws_css.member_root.clone(), (st, snap, paths)));
+        }
+        matched
+    } else {
+        false
+    };
+    let has_cross_member_targets = has_direct_cross_member || has_prior_routed_css_record;
+    if has_cross_member_targets {
+        return deliver_cross_member_shadcn_graph(
+            client,
+            route_table,
+            project_dir,
+            &project_root_canonical,
+            project_ctx,
+            &workspace_routing,
+            graph,
+            &mut planned_items,
+            &coalesced_deps,
+            &combined_env_vars,
+            existing_env_file.as_ref(),
+            preloaded_css_member_state,
+            yes,
+            json_output,
+            force,
+            dry_run,
+            no_install_deps,
+            skills,
+            no_engine_strict,
+            collect_item_json,
+            emit_human_summary,
+            update_options,
+            firewall_bypass_report,
+            add_started,
+        )
+        .await;
+    }
+
+    // When `components.json` is absent, warn with actionable initialization
+    // guidance and check for missing utility modules and undeclared runtime deps.
+    if project_ctx.components_json.is_none()
+        && let Some(first_planned) = planned_items.first_mut()
+    {
+        let init_warning = "project is missing components.json (shadcn is not initialized); run `lpm dlx shadcn init` first to configure aliases, styles, and utilities".to_string();
+        if !json_output {
+            output::warn(&init_warning);
+        }
+        first_planned.warnings.push(init_warning);
+    }
+
+    if project_ctx.components_json.is_none() {
+        let declared_pkg_deps = read_declared_project_dependencies(&project_root_canonical);
+        let delivered_dest_set: HashSet<PathBuf> = planned_items
+            .iter()
+            .flat_map(|p| p.files.iter().map(|f| f.dest_path.clone()))
+            .collect();
+        let utils_resolved_base = crate::commands::add::slots::resolve_alias_to_project_path(
+            &project_root_canonical,
+            &import_ctx.buyer_utils,
+            project_ctx.tsconfig.as_ref(),
+        )
+        .map(|rel| project_root_canonical.join(rel));
+        let utils_module_exists = utils_resolved_base
+            .as_deref()
+            .is_some_and(|base| module_exists_on_disk_or_graph(base, &delivered_dest_set));
+
+        for planned in &mut planned_items {
+            let resolved = &graph.items[planned.resolved_idx];
+            let mut imports_missing_utils = false;
+            let mut missing_runtime_deps: BTreeSet<String> = BTreeSet::new();
+            for file in &planned.files {
+                if !file.is_js_ts {
+                    continue;
+                }
+                for spec in collect_js_ts_import_specifiers(&file.content) {
+                    if !utils_module_exists
+                        && (spec == import_ctx.buyer_utils
+                            || spec == "@/lib/utils"
+                            || spec == "~/lib/utils")
+                    {
+                        imports_missing_utils = true;
+                        continue;
+                    }
+                    if spec.starts_with('.')
+                        || spec.starts_with('/')
+                        || spec.starts_with('@')
+                            && (spec.starts_with("@/")
+                                || spec.starts_with("@ui/")
+                                || spec.starts_with("@components/")
+                                || spec.starts_with("@hooks/")
+                                || spec.starts_with("@lib/")
+                                || spec.starts_with("@utils"))
+                        || spec.starts_with("~/")
+                        || spec.starts_with('#')
+                        || lpm_common::node_builtins::is_node_builtin(&spec)
+                    {
+                        continue;
+                    }
+                    if let Some(pkg_name) = crate::intelligence::extract_package_name(&spec) {
+                        let will_install =
+                            !no_install_deps && desired_dep_names.contains(pkg_name.as_str());
+                        if !will_install && !declared_pkg_deps.contains(&pkg_name) {
+                            missing_runtime_deps.insert(pkg_name);
+                        }
+                    }
+                }
+            }
+            if imports_missing_utils {
+                let w = format!(
+                    "shadcn item '{}' imports '{}', which does not exist in this project; run `lpm dlx shadcn init` to set up project utilities",
+                    lpm_common::sanitize_terminal_inline(&resolved.key),
+                    lpm_common::sanitize_terminal_inline(&import_ctx.buyer_utils),
+                );
+                if !json_output {
+                    output::warn(&w);
+                }
+                planned.warnings.push(w);
+            }
+            if !missing_runtime_deps.is_empty() {
+                let list: Vec<String> = missing_runtime_deps.into_iter().collect();
+                let w = format!(
+                    "shadcn item '{}' imports packages not declared in package.json ({}); run `lpm install {}`",
+                    lpm_common::sanitize_terminal_inline(&resolved.key),
+                    list.join(", "),
+                    list.join(" "),
+                );
+                if !json_output {
+                    output::warn(&w);
+                }
+                planned.warnings.push(w);
+            }
+        }
+    }
 
     // Enforce sensitive-root protection now that final rewritten bytes are known.
     // Backfill layers on a temporary copy of any touched sensitive files so
@@ -927,23 +1191,24 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                     ) {
                         preview_merge_action = Some("overwrite");
                     } else {
-                        preview_merge_action = Some("skip");
+                        return Err(LpmError::SourcePackage(format!(
+                            "cannot 3-way merge '{}' (cached base unavailable); re-run with --update --theirs or --force to take upstream",
+                            file.display_rel
+                        )));
                     }
                 }
                 let action = if let Some(merged_act) = preview_merge_action {
                     merged_act
                 } else if current_digest.is_none() {
                     "create"
-                } else if managed && current_digest.as_deref() == Some(incoming_digest.as_str()) {
+                } else if force && !managed {
+                    "overwrite"
+                } else if current_digest.as_deref() == Some(incoming_digest.as_str()) {
                     "skip"
                 } else if force || managed {
                     "overwrite"
-                } else if current_digest.as_deref() == Some(incoming_digest.as_str())
-                    || yes
-                    || json_output
-                    || !is_tty
-                {
-                    "skip"
+                } else if yes || json_output || !is_tty {
+                    "kept_conflict"
                 } else {
                     "conflict"
                 };
@@ -2800,7 +3065,11 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                 LpmError::PackageJson("failed to read package.json".to_string())
                             }));
                     };
-                    dependencies_removed = plan::remove_unchanged_dependencies(manifest, &stale)?;
+                    dependencies_removed = plan::remove_unchanged_dependencies(
+                        manifest,
+                        &stale,
+                        Some(&mut preview_state),
+                    )?;
                     if !dependencies_removed.is_empty() {
                         if pkg_is_symlink {
                             return Err(LpmError::Io(std::io::Error::other(
@@ -3106,6 +3375,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                     spec: spec.clone(),
                                     section: sec.clone(),
                                     inserted,
+                                    created_section: false,
                                 },
                             );
                         } else {
@@ -4359,16 +4629,10 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         }
                         crate::commands::add::merge::MergeStrategy::Ours
                         | crate::commands::add::merge::MergeStrategy::Markers => {
-                            let warning = format!(
-                                "cannot 3-way merge '{}' (cached base unavailable); skipped — re-run with --update --theirs or --force to take upstream",
+                            return Err(LpmError::SourcePackage(format!(
+                                "cannot 3-way merge '{}' (cached base unavailable); re-run with --update --theirs or --force to take upstream",
                                 file.display_rel
-                            );
-                            if !json_output {
-                                output::warn(&warning);
-                            }
-                            item_extra_warnings.push(warning);
-                            item_had_unmerged_missing_base = true;
-                            merge_skip_no_change = true;
+                            )));
                         }
                     }
                 }
@@ -4405,11 +4669,26 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 match action {
                     ConflictAction::Overwrite => {}
                     ConflictAction::Unchanged | ConflictAction::Skip => {
+                        let is_kept_conflict = matches!(action, ConflictAction::Skip);
                         skipped += 1;
+                        if is_kept_conflict {
+                            let warning = format!(
+                                "kept {}: it differs from the package (use --force to overwrite)",
+                                file.display_rel
+                            );
+                            if !json_output {
+                                output::warn(&warning);
+                            }
+                            item_extra_warnings.push(warning);
+                        }
                         file_actions.push((
                             file.source_path.clone(),
                             file.display_rel.clone(),
-                            "skip",
+                            if is_kept_conflict {
+                                "kept_conflict"
+                            } else {
+                                "skip"
+                            },
                         ));
                         if let Some(prev) = direct_previous_file {
                             let kept_path = case_only_rename_from.unwrap_or(manifest_path);
@@ -6393,7 +6672,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 }
             }
 
-            let Some((body, rel, abs_path)) = new_target else {
+            let Some((_fallback_body, rel, abs_path)) = new_target else {
                 applied_css_by_item[item_idx] = prev_css_preserved_elsewhere;
                 continue;
             };
@@ -6404,6 +6683,79 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 let bytes = std::fs::read(&abs_path).map_err(LpmError::Io)?;
                 pending_css_files.insert(abs_path.clone(), (rel.clone(), bytes.clone(), bytes));
                 pending_css_files.get_mut(&abs_path).unwrap()
+            };
+            // Parse existing `@theme`, `:root`, and `.dark` declarations from
+            // the live stylesheet bytes, excluding:
+            // - this item's own block (unconditionally when `--force`, or when
+            //   unmodified otherwise), and
+            // - other tracked items' unmodified LPM blocks on the same stylesheet
+            //   so shared variables remain owned by each item and survive removing
+            //   any single owner while user-owned / user-edited vars are preserved.
+            let sanitized_own_marker =
+                crate::commands::add::css_inject::sanitize_marker(&resolved.key).ok();
+            let mut css_exclusions: Vec<(&str, Option<&str>)> = Vec::new();
+            if force {
+                if let Some(prev) = prev_for_same_file {
+                    css_exclusions.push((prev.marker.as_str(), None));
+                } else if let Some(marker) = sanitized_own_marker.as_deref() {
+                    css_exclusions.push((marker, None));
+                }
+            } else if let Some(prev) = prev_for_same_file {
+                css_exclusions.push((prev.marker.as_str(), Some(prev.digest.as_str())));
+            }
+            for other_rec in added_sources_state.packages.values() {
+                if let Some(other_css) = other_rec.css_injection.as_ref()
+                    && other_css.file == rel
+                {
+                    css_exclusions
+                        .push((other_css.marker.as_str(), Some(other_css.digest.as_str())));
+                }
+            }
+            for (other_idx, other_prev) in previous_records.iter().enumerate() {
+                if other_idx != item_idx
+                    && let Some(other_css) = other_prev
+                        .as_ref()
+                        .and_then(|rec| rec.css_injection.as_ref())
+                    && other_css.file == rel
+                {
+                    css_exclusions
+                        .push((other_css.marker.as_str(), Some(other_css.digest.as_str())));
+                }
+            }
+            for applied in applied_css_by_item.iter().flatten() {
+                if applied.file == rel {
+                    css_exclusions.push((applied.marker.as_str(), Some(applied.digest.as_str())));
+                }
+            }
+            let existing_vars = std::str::from_utf8(current_bytes).ok().map(|text| {
+                crate::commands::add::css_inject::parse_existing_css_variables(
+                    text,
+                    &css_exclusions,
+                )
+            });
+            let Some(body) = resolved
+                .item
+                .render_injectable_css_for_stylesheet(existing_vars.as_ref(), true)
+            else {
+                // Every variable declared by this item already exists in the
+                // stylesheet; clean up any stale unchanged previous block if
+                // one existed, otherwise leave the stylesheet untouched.
+                if let Some(old_css) = prev_for_same_file {
+                    match crate::commands::add::css_inject::remove_css_block_from_bytes(
+                        current_bytes,
+                        &rel,
+                        old_css,
+                    ) {
+                        crate::commands::add::css_inject::CssRemovalBytes::Removed(updated) => {
+                            *current_bytes = updated;
+                        }
+                        crate::commands::add::css_inject::CssRemovalBytes::PreserveEdited => {
+                            applied_css_by_item[item_idx] = Some(old_css.clone());
+                        }
+                        crate::commands::add::css_inject::CssRemovalBytes::AlreadyAbsent => {}
+                    }
+                }
+                continue;
             };
             match crate::commands::add::css_inject::apply_css_injection_to_bytes(
                 current_bytes,
@@ -6668,6 +7020,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                                 spec: rec.spec.clone(),
                                 section: rec.section.clone(),
                                 inserted,
+                                created_section: rec.created_section,
                             },
                         ))
                     })
@@ -6779,10 +7132,87 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         };
         if !orphan_record.transitive
             || !orphan_record.required_by.is_empty()
-            || orphan_record.files.is_empty()
-            || orphan_record.css_injection.is_some()
             || orphan_record.files.values().any(|f| f.action.is_none())
         {
+            continue;
+        }
+        // Handle CSS-only or file-less transitive records (e.g. a dropped
+        // transitive `registry:style` dependency): remove its unchanged CSS
+        // block, clean up any exclusive unchanged dependencies if needed, and
+        // prune the record cleanly while preserving user-edited CSS.
+        if orphan_record.files.is_empty() {
+            let mut css_cleaned = true;
+            if let Some(css_inj) = orphan_record.css_injection.clone() {
+                css_cleaned = false;
+                match crate::commands::add::css_inject::resolve_existing_css_target(
+                    &project_root_canonical,
+                    &css_inj.file.to_string_lossy(),
+                ) {
+                    Ok(None) => {
+                        css_cleaned = true;
+                    }
+                    Ok(Some((css_rel, css_abs))) => {
+                        if let Ok(orig_bytes) = std::fs::read(&css_abs) {
+                            match crate::commands::add::css_inject::remove_css_block_from_bytes(
+                                &orig_bytes,
+                                &css_rel,
+                                &css_inj,
+                            ) {
+                                crate::commands::add::css_inject::CssRemovalBytes::Removed(
+                                    updated,
+                                ) => {
+                                    tx.snapshot_path_with_bytes_if_unchanged(&css_abs, orig_bytes)
+                                        .map_err(LpmError::Io)?;
+                                    let mode =
+                                        crate::added_sources_state::source_delivery_mode(&css_abs)
+                                            .unwrap_or(None);
+                                    crate::install_recovery::write_source_with(
+                                        &css_abs,
+                                        mode,
+                                        |w| w.write_all(&updated),
+                                    )
+                                    .map_err(LpmError::Io)?;
+                                    tx.restore_only_if_unchanged(&css_abs, &updated)
+                                        .map_err(LpmError::Io)?;
+                                    css_cleaned = true;
+                                }
+                                crate::commands::add::css_inject::CssRemovalBytes::AlreadyAbsent => {
+                                    css_cleaned = true;
+                                }
+                                crate::commands::add::css_inject::CssRemovalBytes::PreserveEdited => {}
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            let orphan_has_exclusive_inserted_deps =
+                orphan_record.dependencies.iter().any(|(dep_name, dep)| {
+                    dep.inserted
+                        && !added_sources_state.packages.iter().any(|(k, rec)| {
+                            k != &orphan_key
+                                && rec.dependencies.get(dep_name).is_some_and(|d| d.inserted)
+                        })
+                });
+            if css_cleaned && !orphan_has_exclusive_inserted_deps {
+                added_sources_state.packages.remove(&orphan_key);
+                for (other_key, other_record) in &mut added_sources_state.packages {
+                    if other_record.required_by.remove(&orphan_key)
+                        && !graph_key_set.contains(other_key.as_str())
+                        && other_record.transitive
+                        && other_record.required_by.is_empty()
+                        && other_record
+                            .source
+                            .as_ref()
+                            .is_some_and(|src| src.kind == "shadcn")
+                    {
+                        newly_orphaned_transitive.push_back(other_key.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        if orphan_record.css_injection.is_some() {
             continue;
         }
 
@@ -7240,12 +7670,39 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             }
         }
         if emit_human_summary {
+            for stats in &per_item_stats {
+                for change in &stats.stale_changes {
+                    let shown = crate::added_sources_state::display_manifest_path(&change.path);
+                    match change.action {
+                        plan::StaleFileAction::Remove => {
+                            crate::commands::add::display::print_removed_file(&shown);
+                        }
+                        plan::StaleFileAction::Restore => {
+                            crate::commands::add::display::print_replaced_file(
+                                &shown,
+                                Some("your original restored"),
+                            );
+                        }
+                        plan::StaleFileAction::Preserve if change.changed_in_project => {
+                            install_ui::skipped_untrusted(&format!(
+                                "kept {shown}: it changed since lpm add delivered it"
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let total_added: usize = per_item_stats.iter().map(|s| s.copied).sum();
             let total_updated: usize = per_item_stats.iter().map(|s| s.updated).sum();
             let total_removed: usize = per_item_stats
                 .iter()
                 .flat_map(|s| &s.stale_changes)
                 .filter(|c| c.action == plan::StaleFileAction::Remove)
+                .count();
+            let total_kept_conflicts: usize = per_item_stats
+                .iter()
+                .flat_map(|s| &s.file_actions)
+                .filter(|(_, _, action)| *action == "kept_conflict")
                 .count();
             let total_skipped: usize = per_item_stats.iter().map(|s| s.skipped).sum();
             let counts = ChangeCounts {
@@ -7265,8 +7722,13 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 dependencies_removed: total_removed_stale_deps.len(),
             };
             let summary = counts.describe();
-            let detail = if summary.is_empty() {
-                if total_skipped > 0 {
+            let detail = if summary == "nothing changed" {
+                if total_kept_conflicts > 0 {
+                    format!(
+                        "kept {total_kept_conflicts} conflicting {} (use --force to overwrite)",
+                        files_word(total_kept_conflicts)
+                    )
+                } else if total_skipped > 0 {
                     format!("{total_skipped} {} unchanged", files_word(total_skipped))
                 } else {
                     "already up to date".to_string()
@@ -7384,6 +7846,2549 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
     })
 }
 
+fn validate_cross_member_dest_regular_no_symlinks(
+    member_root: &Path,
+    dest_path: &Path,
+    display_rel: &str,
+) -> Result<Option<std::fs::Metadata>, LpmError> {
+    let rel = dest_path.strip_prefix(member_root).map_err(|_| {
+        LpmError::SourcePackage(format!(
+            "destination '{}' escaped owning workspace member '{}'",
+            lpm_common::sanitize_terminal_inline(display_rel),
+            member_root.display()
+        ))
+    })?;
+    let components: Vec<_> = rel.components().collect();
+    let mut cur = member_root.to_path_buf();
+    for (idx, component) in components.iter().enumerate() {
+        match component {
+            Component::CurDir => continue,
+            Component::Normal(seg) => cur.push(seg),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(LpmError::SourcePackage(format!(
+                    "destination '{}' contains an invalid path component",
+                    lpm_common::sanitize_terminal_inline(display_rel)
+                )));
+            }
+        }
+        let is_leaf = idx + 1 == components.len();
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if lpm_common::is_symlink_or_junction(&meta) {
+                    return Err(LpmError::SourcePackage(format!(
+                        "refusing to overwrite non-regular destination '{}'",
+                        lpm_common::sanitize_terminal_inline(display_rel)
+                    )));
+                }
+                if is_leaf {
+                    if !meta.is_file() {
+                        return Err(LpmError::SourcePackage(format!(
+                            "refusing to overwrite non-regular destination '{}'",
+                            lpm_common::sanitize_terminal_inline(display_rel)
+                        )));
+                    }
+                    return Ok(Some(meta));
+                } else if !meta.is_dir() {
+                    return Err(LpmError::SourcePackage(format!(
+                        "refusing to write under non-directory parent for '{}'",
+                        lpm_common::sanitize_terminal_inline(display_rel)
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(LpmError::Io(err)),
+        }
+    }
+    Ok(None)
+}
+
+type LoadedMemberState = (
+    crate::added_sources_state::AddedSourcesState,
+    crate::added_sources_state::StateSnapshot,
+    [PathBuf; 2],
+);
+
+/// Delivers or previews a shadcn graph when one or more files or stylesheets
+/// are routed to a sibling workspace member (monorepo layout such as
+/// `apps/web` -> `packages/ui`). All member file writes, stylesheet updates,
+/// `.env.local` additions, stale-file / stale-dependency reconciliation,
+/// `package.json` dependency updates, and `lpm-sources.json` records execute
+/// inside ONE `ManifestTransaction` with full single-package safety parity so
+/// any failure rolls back every member atomically.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cross-member shadcn delivery mirrors deliver_resolved_shadcn_graph inputs"
+)]
+async fn deliver_cross_member_shadcn_graph(
+    client: &RegistryClient,
+    route_table: &RouteTable,
+    project_dir: &Path,
+    project_root_canonical: &Path,
+    project_ctx: &ProjectAddContext,
+    workspace_routing: &super::workspace::WorkspaceRoutingTable,
+    graph: &ResolvedShadcnGraph,
+    planned_items: &mut [PlannedShadcnItem],
+    coalesced_deps: &[PlannedDependency],
+    combined_env_vars: &BTreeMap<String, String>,
+    existing_env_file: Option<&ExistingEnvLocal>,
+    mut preloaded_css_member_state: Option<(PathBuf, LoadedMemberState)>,
+    yes: bool,
+    json_output: bool,
+    force: bool,
+    dry_run: bool,
+    no_install_deps: bool,
+    skills: crate::lpm_skills_config::LpmSkillsPreference,
+    no_engine_strict: bool,
+    collect_item_json: bool,
+    emit_human_summary: bool,
+    update_options: crate::commands::add::AddUpdateOptions,
+    firewall_bypass_report: &std::sync::Arc<crate::commands::install::FirewallBypassReport>,
+    add_started: std::time::Instant,
+) -> Result<ShadcnGraphOutcome, LpmError> {
+    let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::io::IsTerminal::is_terminal(&std::io::stderr());
+
+    // Determine primary owning member for each item (used for dependency
+    // ownership and CSS-only records).
+    let item_primary_owner = |planned: &PlannedShadcnItem| -> PathBuf {
+        let mut distinct_owners: BTreeSet<&Path> = planned
+            .files
+            .iter()
+            .map(|f| f.owner_root.as_path())
+            .collect();
+        if distinct_owners.is_empty()
+            && planned.injectable_css.is_some()
+            && let Some(ws_css) = &workspace_routing.css_target
+        {
+            distinct_owners.insert(ws_css.member_root.as_path());
+        }
+        if distinct_owners.len() == 1 {
+            distinct_owners
+                .into_iter()
+                .next()
+                .expect("checked len == 1")
+                .to_path_buf()
+        } else {
+            project_root_canonical.to_path_buf()
+        }
+    };
+
+    // Collect every unique workspace member touched by files, CSS (including
+    // configured sibling CSS target so dropped CSS blocks clean up), or deps.
+    let mut touched_members: BTreeSet<PathBuf> = BTreeSet::new();
+    touched_members.insert(project_root_canonical.to_path_buf());
+    if let Some(ws_css) = &workspace_routing.css_target {
+        touched_members.insert(ws_css.member_root.clone());
+    }
+    for planned in planned_items.iter() {
+        for file in &planned.files {
+            touched_members.insert(file.owner_root.clone());
+        }
+    }
+
+    // Load every touched member's `lpm-sources.json` upfront (for BOTH live and
+    // dry-run) so state-key conflict checks, sensitive-root allowlists, managed
+    // status, stale files, and stale deps match single-package semantics.
+    let mut loaded_member_states: BTreeMap<
+        PathBuf,
+        (
+            crate::added_sources_state::AddedSourcesState,
+            crate::added_sources_state::StateSnapshot,
+            [PathBuf; 2],
+        ),
+    > = BTreeMap::new();
+    for member_root in &touched_members {
+        let (state, snapshot, state_paths) = if preloaded_css_member_state
+            .as_ref()
+            .is_some_and(|(m, _)| m == member_root)
+        {
+            preloaded_css_member_state.take().expect("checked Some").1
+        } else {
+            let (state, snapshot) =
+                crate::added_sources_state::load_state_with_snapshot(member_root)?;
+            let state_paths = crate::added_sources_state::state_paths(member_root);
+            (state, snapshot, state_paths)
+        };
+        // Refuse overwriting an existing non-shadcn (npm / @lpm.dev) record in
+        // ANY touched workspace member.
+        for resolved in &graph.items {
+            if let Some(existing) = state.package(&resolved.key)
+                && existing.source.is_none()
+            {
+                return Err(LpmError::SourcePackage(format!(
+                    "'{}' is already tracked as an npm/LPM source package in '{}'; run `lpm remove {}` before adding a shadcn item under the same name",
+                    lpm_common::sanitize_terminal_inline(&resolved.key),
+                    workspace_routing.display_path(project_root_canonical, member_root),
+                    lpm_common::sanitize_terminal_inline(&resolved.key),
+                )));
+            }
+        }
+        loaded_member_states.insert(member_root.clone(), (state, snapshot, state_paths));
+    }
+
+    // Precompute per-item routing ownership and prior routed CSS state so
+    // sensitive-root, preflight, dry-run, and live passes share one consistent
+    // model and NEVER touch unrelated or independently installed sibling items.
+    let planned_item_keys: Vec<String> = planned_items
+        .iter()
+        .map(|p| graph.items[p.resolved_idx].key.clone())
+        .collect();
+    let coalesced_by_name: HashMap<&str, &PlannedDependency> = coalesced_deps
+        .iter()
+        .map(|d| (d.name.as_str(), d))
+        .collect();
+    let mut deps_by_member: BTreeMap<PathBuf, Vec<PlannedDependency>> = BTreeMap::new();
+    let mut desired_dep_names_by_member: BTreeMap<PathBuf, HashSet<String>> = BTreeMap::new();
+    let mut dep_item_owners: Vec<PathBuf> = Vec::with_capacity(planned_items.len());
+    for planned in planned_items.iter() {
+        let owner = item_primary_owner(planned);
+        if !no_install_deps && !planned.planned_deps.is_empty() {
+            let entry = deps_by_member.entry(owner.clone()).or_default();
+            let desired_set = desired_dep_names_by_member
+                .entry(owner.clone())
+                .or_default();
+            for dep in &planned.planned_deps {
+                let effective_dep = coalesced_by_name
+                    .get(dep.name.as_str())
+                    .copied()
+                    .unwrap_or(dep);
+                desired_set.insert(effective_dep.name.clone());
+                if !entry.iter().any(|d| d.name == effective_dep.name) {
+                    entry.push(effective_dep.clone());
+                }
+            }
+        }
+        dep_item_owners.push(owner);
+    }
+
+    let file_owners_by_item: Vec<HashSet<PathBuf>> = planned_items
+        .iter()
+        .map(|planned| {
+            planned
+                .files
+                .iter()
+                .map(|f| f.owner_root.clone())
+                .collect::<HashSet<_>>()
+        })
+        .collect();
+    let routed_css_member: Option<PathBuf> = workspace_routing
+        .css_target
+        .as_ref()
+        .map(|c| c.member_root.clone());
+    let routed_css_rel: Option<PathBuf> = workspace_routing
+        .css_target
+        .as_ref()
+        .map(|c| c.rel_in_member.clone());
+    let mut routed_slot_dirs_by_member: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    for slot_target in workspace_routing.slot_targets.values() {
+        if let Ok(rel) = slot_target.abs_dir.strip_prefix(&slot_target.member_root) {
+            routed_slot_dirs_by_member
+                .entry(slot_target.member_root.clone())
+                .or_default()
+                .push(rel.to_path_buf());
+        }
+    }
+    let css_owner_by_item: Vec<Option<PathBuf>> = planned_items
+        .iter()
+        .map(|planned| {
+            if planned.injectable_css.is_some() {
+                if let Some(ws_css) = &workspace_routing.css_target {
+                    Some(ws_css.member_root.clone())
+                } else if planned.css_target_path.is_some() {
+                    Some(project_root_canonical.to_path_buf())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .collect();
+    let has_planned_deps_by_item: Vec<bool> = planned_items
+        .iter()
+        .map(|planned| !planned.planned_deps.is_empty())
+        .collect();
+    let sibling_css_owned_by_run =
+        |item_idx: usize, member_root: &Path, rec: &AddedSourceRecord| -> bool {
+            let Some(css) = rec.css_injection.as_ref() else {
+                return false;
+            };
+            if member_root == project_root_canonical {
+                return true;
+            }
+            if routed_css_member.as_deref() != Some(member_root)
+                || routed_css_rel.as_deref() != Some(css.file.as_path())
+            {
+                return false;
+            }
+            rec.files.is_empty()
+                || (file_owners_by_item[item_idx].contains(member_root)
+                    && routed_slot_dirs_by_member
+                        .get(member_root)
+                        .is_some_and(|dirs| {
+                            rec.files
+                                .keys()
+                                .all(|mp| dirs.iter().any(|d| mp.starts_with(d)))
+                        }))
+        };
+    let had_routed_css_by_item: Vec<bool> = planned_item_keys
+        .iter()
+        .enumerate()
+        .map(|(item_idx, key)| {
+            routed_css_member
+                .as_deref()
+                .and_then(|m| {
+                    loaded_member_states
+                        .get(m)
+                        .and_then(|(st, _, _)| st.package(key))
+                        .map(|rec| sibling_css_owned_by_run(item_idx, m, rec))
+                })
+                .unwrap_or(false)
+        })
+        .collect();
+    let had_css_only_deps_by_item: Vec<bool> = planned_item_keys
+        .iter()
+        .map(|key| {
+            let (Some(m), Some(css_rel)) =
+                (routed_css_member.as_deref(), routed_css_rel.as_deref())
+            else {
+                return false;
+            };
+            loaded_member_states
+                .get(m)
+                .and_then(|(st, _, _)| st.package(key))
+                .is_some_and(|rec| {
+                    rec.files.is_empty()
+                        && !rec.dependencies.is_empty()
+                        && rec
+                            .css_injection
+                            .as_ref()
+                            .is_some_and(|css| css.file == css_rel)
+                })
+        })
+        .collect();
+
+    let item_routes_files_to = |item_idx: usize, member_root: &Path| -> bool {
+        member_root == project_root_canonical || file_owners_by_item[item_idx].contains(member_root)
+    };
+    let item_routes_deps_to = |item_idx: usize, member_root: &Path| -> bool {
+        let is_primary = dep_item_owners[item_idx].as_path() == member_root;
+        if member_root == project_root_canonical {
+            is_primary
+        } else {
+            (is_primary
+                && (file_owners_by_item[item_idx].contains(member_root)
+                    || (css_owner_by_item[item_idx].as_deref() == Some(member_root)
+                        && has_planned_deps_by_item[item_idx])))
+                || (routed_css_member.as_deref() == Some(member_root)
+                    && had_css_only_deps_by_item[item_idx])
+        }
+    };
+    let item_claims_member = |item_idx: usize, member_root: &Path| -> bool {
+        item_routes_files_to(item_idx, member_root)
+            || item_routes_deps_to(item_idx, member_root)
+            || css_owner_by_item[item_idx].as_deref() == Some(member_root)
+            || (routed_css_member.as_deref() == Some(member_root)
+                && had_routed_css_by_item[item_idx])
+    };
+    // Restrict provenance lookup strictly to items claimed for file delivery in
+    // THIS run so unrelated records in `member_states` go through normal
+    // conflict handling and are never silently overwritten or merged against.
+    let find_loaded_graph_prev_file =
+        |item_idx: usize, member_root: &Path, manifest_path: &Path| -> Option<&AddedSourceFile> {
+            let (st, _, _) = loaded_member_states.get(member_root)?;
+            if item_routes_files_to(item_idx, member_root)
+                && let Some(f) = st
+                    .package(&planned_item_keys[item_idx])
+                    .and_then(|rec| rec.files.get(manifest_path))
+            {
+                return Some(f);
+            }
+            planned_item_keys.iter().enumerate().find_map(|(oi, key)| {
+                if oi == item_idx || !item_routes_files_to(oi, member_root) {
+                    return None;
+                }
+                st.package(key).and_then(|rec| rec.files.get(manifest_path))
+            })
+        };
+
+    // Enforce symlink/non-regular destination checks AND sensitive-root
+    // protection for EVERY target file against its `owner_root` BEFORE branching
+    // into dry-run or live writes.
+    for (item_idx, planned) in planned_items.iter_mut().enumerate() {
+        for file in &planned.files {
+            let member_root = &file.owner_root;
+            let meta_opt = validate_cross_member_dest_regular_no_symlinks(
+                member_root,
+                &file.dest_path,
+                &file.display_rel,
+            )?;
+            validate_source_delivery_namespace(member_root, &file.dest_path)?;
+
+            if !force
+                && sensitive_root_target_reason_with_workspace(
+                    member_root,
+                    project_ctx.workspace_matcher.as_ref(),
+                    &file.dest_path,
+                )
+                .is_some()
+            {
+                let manifest_path = crate::added_sources_state::manifest_path_for_file(
+                    member_root,
+                    &file.dest_path,
+                );
+                let prev_file = find_loaded_graph_prev_file(item_idx, member_root, &manifest_path);
+                let is_unchanged = if let (Some(prev), Some(_)) = (prev_file, meta_opt.as_ref()) {
+                    let current_digest = crate::added_sources_state::digest_file(&file.dest_path)?;
+                    let incoming_digest =
+                        crate::added_sources_state::digest_bytes(file.content.as_bytes());
+                    plan::managed_file_matches(Some(prev), Some(current_digest.as_str()))
+                        && prev.installed_digest.as_deref() == Some(incoming_digest.as_str())
+                } else {
+                    false
+                };
+                if is_unchanged {
+                    planned.owned_unchanged_sensitive.insert(manifest_path);
+                } else {
+                    check_sensitive_root_action(
+                        member_root,
+                        project_ctx.workspace_matcher.as_ref(),
+                        &file.dest_path,
+                        "write",
+                        force,
+                    )?;
+                }
+            }
+        }
+    }
+
+    // Preflight missing `--update` merge bases across ALL touched members BEFORE
+    // mutating any sibling member on disk (for both live and dry-run).
+    if update_options.enabled
+        && !force
+        && update_options.strategy != crate::commands::add::merge::MergeStrategy::Theirs
+    {
+        for (item_idx, planned) in planned_items.iter().enumerate() {
+            for file in &planned.files {
+                let member_root = &file.owner_root;
+                let dest_path = &file.dest_path;
+                let Some(meta) = dest_path.symlink_metadata().ok() else {
+                    continue;
+                };
+                if lpm_common::is_symlink_or_junction(&meta) || !meta.is_file() {
+                    continue;
+                }
+                let manifest_path =
+                    crate::added_sources_state::manifest_path_for_file(member_root, dest_path);
+                let prev_file = find_loaded_graph_prev_file(item_idx, member_root, &manifest_path);
+                let current_digest = crate::added_sources_state::digest_file(dest_path)?;
+                let incoming_digest =
+                    crate::added_sources_state::digest_bytes(file.content.as_bytes());
+                let managed = plan::managed_file_matches(prev_file, Some(current_digest.as_str()));
+                if !managed
+                    && let Some(prev_digest) = prev_file.and_then(|p| p.installed_digest.as_deref())
+                    && incoming_digest != prev_digest
+                {
+                    let ours_opt = crate::commands::add::merge::read_bounded_text_file(dest_path);
+                    if ours_opt
+                        .as_deref()
+                        .is_some_and(crate::commands::add::merge::contains_conflict_markers)
+                    {
+                        continue;
+                    }
+                    if crate::commands::add::merge::read_cached_base(member_root, prev_digest)
+                        .is_none()
+                    {
+                        return Err(LpmError::SourcePackage(format!(
+                            "cannot 3-way merge '{}' (cached base unavailable); re-run with --update --theirs or --force to take upstream",
+                            file.display_rel
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    // Dry-run preview using loaded `member_states` so actions, stale files,
+    // and stale dependencies match live delivery.
+    if dry_run {
+        for (member_root, deps) in &deps_by_member {
+            preflight_no_manifest_with_deps(member_root, no_install_deps, deps.len())?;
+        }
+        let mut declared_by_member: BTreeMap<PathBuf, HashSet<PathBuf>> = BTreeMap::new();
+        for planned in planned_items.iter() {
+            for file in &planned.files {
+                let mp = crate::added_sources_state::manifest_path_for_file(
+                    &file.owner_root,
+                    &file.dest_path,
+                );
+                declared_by_member
+                    .entry(file.owner_root.clone())
+                    .or_default()
+                    .insert(mp);
+            }
+        }
+
+        let mut previews = Vec::with_capacity(planned_items.len());
+        let mut all_warnings = Vec::new();
+        for (item_idx, planned) in planned_items.iter().enumerate() {
+            let resolved = &graph.items[planned.resolved_idx];
+            all_warnings.extend(planned.warnings.iter().cloned());
+            let mut file_actions = Vec::with_capacity(planned.files.len());
+            for file in &planned.files {
+                let member_root = &file.owner_root;
+                let manifest_path = crate::added_sources_state::manifest_path_for_file(
+                    member_root,
+                    &file.dest_path,
+                );
+                let prev_file = find_loaded_graph_prev_file(item_idx, member_root, &manifest_path);
+                let incoming_digest =
+                    crate::added_sources_state::digest_bytes(file.content.as_bytes());
+                let current_digest = match std::fs::symlink_metadata(&file.dest_path) {
+                    Ok(_) => Some(crate::added_sources_state::digest_file(&file.dest_path)?),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(err) => return Err(LpmError::Io(err)),
+                };
+                let managed = plan::managed_file_matches(prev_file, current_digest.as_deref());
+                let mut preview_merge_action: Option<&'static str> = None;
+                if current_digest.is_some()
+                    && !managed
+                    && update_options.enabled
+                    && !force
+                    && let Some(prev_digest) = prev_file.and_then(|p| p.installed_digest.as_deref())
+                {
+                    let ours_opt =
+                        crate::commands::add::merge::read_bounded_text_file(&file.dest_path);
+                    if ours_opt
+                        .as_deref()
+                        .is_some_and(crate::commands::add::merge::contains_conflict_markers)
+                    {
+                        preview_merge_action = Some("conflict");
+                    } else if incoming_digest == prev_digest {
+                        preview_merge_action = Some("skip");
+                    } else if let Some(base_bytes) =
+                        crate::commands::add::merge::read_cached_base(member_root, prev_digest)
+                    {
+                        if let Some(ours_bytes) = ours_opt {
+                            preview_merge_action = Some(
+                                match crate::commands::add::merge::three_way_merge(
+                                    &base_bytes,
+                                    &ours_bytes,
+                                    file.content.as_bytes(),
+                                    update_options.strategy,
+                                ) {
+                                    crate::commands::add::merge::ThreeWayMergeResult::NoChange => {
+                                        "skip"
+                                    }
+                                    crate::commands::add::merge::ThreeWayMergeResult::Clean(_)
+                                    | crate::commands::add::merge::ThreeWayMergeResult::ResolvedOurs(
+                                        _,
+                                    ) => "merged",
+                                    crate::commands::add::merge::ThreeWayMergeResult::ResolvedTheirs(
+                                        _,
+                                    ) => "overwrite",
+                                    crate::commands::add::merge::ThreeWayMergeResult::Conflicted(
+                                        _,
+                                    )
+                                    | crate::commands::add::merge::ThreeWayMergeResult::AlreadyConflicted => {
+                                        "conflict"
+                                    }
+                                    crate::commands::add::merge::ThreeWayMergeResult::BinaryFallback => {
+                                        if matches!(
+                                            update_options.strategy,
+                                            crate::commands::add::merge::MergeStrategy::Theirs
+                                        ) {
+                                            "overwrite"
+                                        } else {
+                                            return Err(LpmError::SourcePackage(format!(
+                                                "cannot 3-way merge '{}' (binary or exceeds merge size limit); re-run with --update --theirs or --force to take upstream",
+                                                file.display_rel
+                                            )));
+                                        }
+                                    }
+                                },
+                            );
+                        } else if matches!(
+                            update_options.strategy,
+                            crate::commands::add::merge::MergeStrategy::Theirs
+                        ) {
+                            preview_merge_action = Some("overwrite");
+                        } else {
+                            return Err(LpmError::SourcePackage(format!(
+                                "cannot 3-way merge '{}' (binary or exceeds merge size limit); re-run with --update --theirs or --force to take upstream",
+                                file.display_rel
+                            )));
+                        }
+                    } else if matches!(
+                        update_options.strategy,
+                        crate::commands::add::merge::MergeStrategy::Theirs
+                    ) {
+                        preview_merge_action = Some("overwrite");
+                    }
+                }
+                let action = if let Some(merge_act) = preview_merge_action {
+                    merge_act
+                } else if current_digest.is_none() {
+                    "create"
+                } else if force && !managed {
+                    "overwrite"
+                } else if current_digest.as_deref() == Some(incoming_digest.as_str()) {
+                    "skip"
+                } else if managed || force {
+                    "overwrite"
+                } else if yes || json_output || !is_tty {
+                    "kept_conflict"
+                } else {
+                    "conflict"
+                };
+                file_actions.push(FileAction {
+                    path: file.display_rel.clone(),
+                    action,
+                });
+            }
+
+            if !planned.missing_env_keys.is_empty() {
+                file_actions.push(FileAction {
+                    path: ".env.local".to_string(),
+                    action: if existing_env_file.is_some() {
+                        "append"
+                    } else {
+                        "create"
+                    },
+                });
+            }
+
+            // Compute stale files ONLY for members where this item routes files.
+            let mut stale_files = Vec::new();
+            for (member_root, (st, _, _)) in &loaded_member_states {
+                if !item_routes_files_to(item_idx, member_root) {
+                    continue;
+                }
+                let Some(prev_rec) = st.package(&resolved.key) else {
+                    continue;
+                };
+                let empty_set = HashSet::new();
+                let member_declared = declared_by_member.get(member_root).unwrap_or(&empty_set);
+                for (old_mp, old_file) in &prev_rec.files {
+                    if member_declared.contains(old_mp) {
+                        continue;
+                    }
+                    let abs = member_root.join(old_mp);
+                    let cur_digest = abs
+                        .symlink_metadata()
+                        .ok()
+                        .filter(|m| !lpm_common::is_symlink_or_junction(m) && m.is_file())
+                        .and_then(|_| crate::added_sources_state::digest_file(&abs).ok());
+                    let is_managed =
+                        plan::managed_file_matches(Some(old_file), cur_digest.as_deref());
+                    let stale_action = if cur_digest.is_none() {
+                        if old_file.action == Some(AddedSourceFileAction::Overwrite)
+                            && old_file
+                                .backup_path
+                                .as_ref()
+                                .is_some_and(|bp| member_root.join(bp).is_file())
+                        {
+                            "restore"
+                        } else {
+                            "forget"
+                        }
+                    } else if !is_managed {
+                        "preserve"
+                    } else if old_file.action == Some(AddedSourceFileAction::Overwrite) {
+                        "restore"
+                    } else {
+                        "remove"
+                    };
+                    stale_files.push(FileAction {
+                        path: workspace_routing.display_path(project_root_canonical, &abs),
+                        action: stale_action,
+                    });
+                }
+            }
+
+            // Compute stale dependencies across every member where this item
+            // routes dependencies (matching live Pass 4 identically).
+            let mut dependencies_removed = Vec::new();
+            if !no_install_deps {
+                let empty_desired = HashSet::new();
+                for (member_root, (st, _, _)) in &loaded_member_states {
+                    if !item_routes_deps_to(item_idx, member_root) {
+                        continue;
+                    }
+                    if st.package(&resolved.key).is_none() {
+                        continue;
+                    }
+                    let mut tmp_state = st.clone();
+                    let taken = tmp_state.take_package(&resolved.key);
+                    let desired_owned = desired_dep_names_by_member
+                        .get(member_root)
+                        .unwrap_or(&empty_desired);
+                    let desired_refs: HashSet<&str> =
+                        desired_owned.iter().map(String::as_str).collect();
+                    let stale = plan::stale_dependency_candidates(
+                        &mut tmp_state,
+                        taken.as_ref(),
+                        &desired_refs,
+                    );
+                    if !stale.is_empty()
+                        && let Ok(raw) = lpm_common::read_text_file_capped(
+                            &member_root.join("package.json"),
+                            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                        )
+                        && let Ok(mut manifest) = serde_json::from_str::<serde_json::Value>(
+                            lpm_common::strip_utf8_bom_str(&raw),
+                        )
+                    {
+                        dependencies_removed.extend(plan::remove_unchanged_dependencies(
+                            &mut manifest,
+                            &stale,
+                            Some(&mut tmp_state),
+                        )?);
+                    }
+                }
+            }
+
+            let target_dir = planned
+                .files
+                .first()
+                .and_then(|f| f.dest_path.parent())
+                .unwrap_or(project_root_canonical);
+            previews.push(PackagePreview {
+                success: true,
+                dry_run: true,
+                package: resolved.key.clone(),
+                version: resolved.item_digest.clone(),
+                target: workspace_routing.display_path(project_root_canonical, target_dir),
+                files: file_actions,
+                stale_files,
+                dependencies_count: if no_install_deps {
+                    0
+                } else {
+                    planned.planned_deps.len()
+                },
+                dependencies_removed,
+                source_dependencies: Vec::new(),
+                firewall: None,
+                socket_firewall: None,
+                security: None,
+            });
+        }
+        return Ok(ShadcnGraphOutcome {
+            completion: crate::commands::install::InstallCompletion::confirmed(),
+            item_jsons: Vec::new(),
+            dry_run_previews: previews,
+            dry_run_handoff: None,
+            warnings: all_warnings,
+            ran_dependency_install: false,
+            merge_conflicts: Vec::new(),
+        });
+    }
+
+    // Preflight `package.json` presence for every member that needs dependencies.
+    for (member_root, deps) in &deps_by_member {
+        preflight_no_manifest_with_deps(member_root, no_install_deps, deps.len())?;
+    }
+
+    // Open ONE transaction spanning all touched workspace members and enable
+    // crash recovery so partial failures or hard kills leave every member recoverable.
+    let mut tx = crate::manifest_tx::ManifestTransaction::snapshot_install_state(&[], &[], &[])
+        .map_err(|error| {
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("failed to snapshot monorepo source delivery state: {error}"),
+            ))
+        })?;
+    let mut member_states: BTreeMap<
+        PathBuf,
+        (
+            crate::added_sources_state::AddedSourcesState,
+            [PathBuf; 2],
+            bool,
+        ),
+    > = BTreeMap::new();
+    for (member_root, (state, snapshot, state_paths)) in loaded_member_states {
+        let mut had_legacy = false;
+        for (path, bytes) in snapshot.files {
+            if path == state_paths[1] && bytes.is_some() {
+                had_legacy = true;
+            }
+            match bytes {
+                Some(b) => {
+                    tx.snapshot_path_with_bytes_if_unchanged(&path, b.clone())
+                        .map_err(LpmError::Io)?;
+                    tx.restore_only_if_unchanged(&path, &b)
+                        .map_err(LpmError::Io)?;
+                }
+                None => {
+                    tx.snapshot_missing_path_if_unchanged(&path)
+                        .map_err(LpmError::Io)?;
+                }
+            }
+        }
+        member_states.insert(member_root, (state, state_paths, had_legacy));
+    }
+
+    crate::install_recovery::enable_source_recovery();
+
+    // Pass 0: Pre-record missing directories across all touched members and
+    // safely prepare canonical parent directories BEFORE writing any file.
+    let mut missing_directories: Vec<PathBuf> = planned_items
+        .iter()
+        .flat_map(|p| p.files.iter())
+        .filter_map(|f| {
+            f.dest_path
+                .parent()
+                .map(|parent| directories_to_create(&f.owner_root, parent))
+        })
+        .flatten()
+        .collect();
+    missing_directories.sort_unstable();
+    missing_directories.dedup();
+    crate::install_recovery::record_source_directories(&missing_directories)?;
+
+    let mut member_dir_rollbacks: BTreeMap<PathBuf, CreatedDirectoryRollback> = BTreeMap::new();
+    for member_root in &touched_members {
+        member_dir_rollbacks.insert(
+            member_root.clone(),
+            CreatedDirectoryRollback::new(member_root)?,
+        );
+    }
+    let mut created_canonical_dirs: Vec<PathBuf> = Vec::new();
+    let mut created_dirs_by_item: Vec<BTreeMap<PathBuf, BTreeSet<PathBuf>>> =
+        vec![BTreeMap::new(); planned_items.len()];
+    let mut final_dests_by_item: Vec<Vec<PathBuf>> = Vec::with_capacity(planned_items.len());
+    let mut canonical_parents: HashMap<(PathBuf, PathBuf), PathBuf> = HashMap::new();
+
+    let prepare_result = (|| -> Result<(), LpmError> {
+        for (item_idx, planned) in planned_items.iter().enumerate() {
+            let mut item_finals = Vec::with_capacity(planned.files.len());
+            for file in &planned.files {
+                let member_root = &file.owner_root;
+                let parent = file.dest_path.parent().ok_or_else(|| {
+                    LpmError::SourcePackage(format!(
+                        "destination '{}' has no parent",
+                        file.dest_path.display()
+                    ))
+                })?;
+                let key = (member_root.clone(), parent.to_path_buf());
+                let canonical_parent = if let Some(cached) = canonical_parents.get(&key) {
+                    cached.clone()
+                } else {
+                    let rb = member_dir_rollbacks
+                        .get_mut(member_root)
+                        .expect("member rollback initialized");
+                    let canonical =
+                        prepare_safe_dest_parent_tracked(parent, member_root, rb, |dir| {
+                            created_canonical_dirs.push(dir.to_path_buf());
+                            let rel_dir = crate::added_sources_state::manifest_path_for_file(
+                                member_root,
+                                dir,
+                            );
+                            if !rel_dir.as_os_str().is_empty() {
+                                created_dirs_by_item[item_idx]
+                                    .entry(member_root.clone())
+                                    .or_default()
+                                    .insert(rel_dir);
+                            }
+                        })?;
+                    canonical_parents.insert(key, canonical.clone());
+                    canonical
+                };
+                let file_name = file.dest_path.file_name().ok_or_else(|| {
+                    LpmError::SourcePackage(format!(
+                        "destination '{}' has no file name",
+                        file.dest_path.display()
+                    ))
+                })?;
+                let final_dest = canonical_parent.join(file_name);
+                if let Ok(meta) = final_dest.symlink_metadata()
+                    && (lpm_common::is_symlink_or_junction(&meta) || !meta.is_file())
+                {
+                    return Err(LpmError::SourcePackage(format!(
+                        "refusing to overwrite non-regular destination '{}'",
+                        lpm_common::sanitize_terminal_inline(&file.display_rel)
+                    )));
+                }
+                validate_source_delivery_namespace(member_root, &final_dest)?;
+                let manifest_path =
+                    crate::added_sources_state::manifest_path_for_file(member_root, &final_dest);
+                if !planned.owned_unchanged_sensitive.contains(&manifest_path) {
+                    check_sensitive_root_action(
+                        member_root,
+                        project_ctx.workspace_matcher.as_ref(),
+                        &final_dest,
+                        "write",
+                        force,
+                    )?;
+                }
+                item_finals.push(final_dest);
+            }
+            final_dests_by_item.push(item_finals);
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = prepare_result {
+        for (_, mut rb) in member_dir_rollbacks {
+            rb.rollback_best_effort();
+        }
+        return Err(error);
+    }
+    if !created_canonical_dirs.is_empty() {
+        created_canonical_dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+        created_canonical_dirs.dedup();
+        crate::install_recovery::record_source_directories(&created_canonical_dirs)?;
+        tx.remove_dirs_on_rollback(created_canonical_dirs);
+    }
+
+    // Take previous records ONLY for `(member_root, item_idx)` pairs that this
+    // run actually claims (files, deps, or CSS), so independently installed
+    // sibling records stay untouched in `member_states`. When a sibling record
+    // is claimed only for CSS (not files/deps), re-insert a preserved-holder
+    // entry into `member_states` so co-graph items' stale-file and dependency
+    // ownership checks still see the sibling's preserved files and deps.
+    let mut prev_records_by_member: BTreeMap<PathBuf, Vec<Option<AddedSourceRecord>>> =
+        BTreeMap::new();
+    for (member_root, (state, _, _)) in &mut member_states {
+        let mut prevs = Vec::with_capacity(planned_items.len());
+        for (item_idx, planned) in planned_items.iter().enumerate() {
+            let resolved = &graph.items[planned.resolved_idx];
+            if item_claims_member(item_idx, member_root) {
+                let taken = state.take_package(&resolved.key);
+                if let Some(prev) = taken.as_ref() {
+                    let preserve_files =
+                        !item_routes_files_to(item_idx, member_root) && !prev.files.is_empty();
+                    let preserve_deps = !item_routes_deps_to(item_idx, member_root)
+                        && !prev.dependencies.is_empty();
+                    if preserve_files || preserve_deps {
+                        let mut holder = AddedSourceRecord::default();
+                        if preserve_files {
+                            holder.files = prev.files.clone();
+                            holder.created_directories = prev.created_directories.clone();
+                        }
+                        if preserve_deps {
+                            holder.dependencies = prev.dependencies.clone();
+                        }
+                        holder.source = prev.source.clone();
+                        state.packages.insert(resolved.key.clone(), holder);
+                    }
+                }
+                prevs.push(taken);
+            } else {
+                prevs.push(None);
+            }
+        }
+        prev_records_by_member.insert(member_root.clone(), prevs);
+    }
+
+    let mut obsolete_transferred_backups: Vec<PathBuf> = Vec::new();
+    let mut total_added = 0usize;
+    let mut total_updated = 0usize;
+    let mut total_removed_files = 0usize;
+    let mut total_skipped = 0usize;
+    let mut total_kept_conflicts = 0usize;
+    let mut merge_conflicts: Vec<String> = Vec::new();
+    let mut item_jsons = Vec::new();
+    let mut all_warnings = Vec::new();
+
+    struct CrossMemberItemStats {
+        copied: usize,
+        updated: usize,
+        skipped: usize,
+        file_actions: Vec<(String, String, &'static str)>,
+        css_injected: Option<String>,
+        tracked_by_member: BTreeMap<PathBuf, Vec<(PathBuf, AddedSourceFile)>>,
+        stale_dirs_by_member: BTreeMap<PathBuf, Vec<PathBuf>>,
+        had_unmerged_missing_base: bool,
+        removed_deps: Vec<plan::RemovedDependency>,
+        added_env_keys: Vec<String>,
+    }
+    let mut per_item_stats: Vec<CrossMemberItemStats> = Vec::with_capacity(planned_items.len());
+
+    // Pass 1: Deliver files per item across owning members.
+    for (item_idx, planned) in planned_items.iter_mut().enumerate() {
+        let resolved = &graph.items[planned.resolved_idx];
+        let mut copied = 0usize;
+        let mut updated = 0usize;
+        let mut skipped = 0usize;
+        let mut file_actions: Vec<(String, String, &'static str)> = Vec::new();
+        let mut tracked_by_member: BTreeMap<PathBuf, Vec<(PathBuf, AddedSourceFile)>> =
+            BTreeMap::new();
+        let mut had_unmerged_missing_base = false;
+
+        for (file_idx, file) in planned.files.iter().enumerate() {
+            let member_root = &file.owner_root;
+            let dest_path = &final_dests_by_item[item_idx][file_idx];
+            let manifest_path =
+                crate::added_sources_state::manifest_path_for_file(member_root, dest_path);
+            let incoming_bytes = file.content.as_bytes();
+            let incoming_digest = crate::added_sources_state::digest_bytes(incoming_bytes);
+            let dest_existed = match dest_path.symlink_metadata() {
+                Ok(meta) => {
+                    if lpm_common::is_symlink_or_junction(&meta) || !meta.is_file() {
+                        return Err(LpmError::SourcePackage(format!(
+                            "refusing to overwrite non-regular destination '{}'",
+                            lpm_common::sanitize_terminal_inline(&file.display_rel)
+                        )));
+                    }
+                    true
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => return Err(LpmError::Io(err)),
+            };
+            // Look up previous file provenance first on the current item, then
+            // ONLY across other graph items taken for file delivery in THIS run
+            // (never arbitrary unrelated records in `member_states`), so
+            // unrelated owners go through normal conflict handling while batch
+            // ownership transfers preserve the user's original backup.
+            let own_prev_file = prev_records_by_member
+                .get(member_root)
+                .and_then(|v| v[item_idx].as_ref())
+                .and_then(|rec| rec.files.get(&manifest_path))
+                .cloned();
+            let (prev_owner_key, prev_file): (String, Option<AddedSourceFile>) =
+                if let Some(pf) = own_prev_file {
+                    (resolved.key.clone(), Some(pf))
+                } else if let Some((other_key, other_file)) =
+                    prev_records_by_member.get(member_root).and_then(|prevs| {
+                        prevs.iter().enumerate().find_map(|(oi, rec_opt)| {
+                            if oi == item_idx || !item_routes_files_to(oi, member_root) {
+                                return None;
+                            }
+                            let rec = rec_opt.as_ref()?;
+                            let f = rec.files.get(&manifest_path)?;
+                            let key = planned_item_keys[oi].clone();
+                            Some((key, f.clone()))
+                        })
+                    })
+                {
+                    (other_key, Some(other_file))
+                } else {
+                    (resolved.key.clone(), None)
+                };
+            let current_digest = dest_existed
+                .then(|| crate::added_sources_state::digest_file(dest_path))
+                .transpose()?;
+            let managed = plan::managed_file_matches(prev_file.as_ref(), current_digest.as_deref());
+
+            // Managed unchanged file: validate provenance (transferring backup if
+            // ownership moved from another item) and skip cleanly.
+            if dest_existed
+                && managed
+                && current_digest.as_deref() == Some(incoming_digest.as_str())
+            {
+                if let Some(prev) = prev_file {
+                    let kept = if prev_owner_key != resolved.key && prev.action.is_some() {
+                        transfer_file_provenance(
+                            member_root,
+                            &prev_owner_key,
+                            &resolved.key,
+                            &manifest_path,
+                            &manifest_path,
+                            Some(Path::new(&file.source_path)),
+                            &prev,
+                            &mut tx,
+                            &mut obsolete_transferred_backups,
+                        )?
+                    } else {
+                        let _ = validate_previous_file_provenance(
+                            member_root,
+                            &prev_owner_key,
+                            &manifest_path,
+                            &prev,
+                        )?;
+                        let mut k = prev;
+                        k.source = Some(PathBuf::from(&file.source_path));
+                        k
+                    };
+                    tracked_by_member
+                        .entry(member_root.clone())
+                        .or_default()
+                        .push((manifest_path, kept));
+                }
+                skipped += 1;
+                total_skipped += 1;
+                file_actions.push((file.source_path.clone(), file.display_rel.clone(), "skip"));
+                continue;
+            }
+
+            // Defense-in-depth TOCTOU check on sensitive roots.
+            if !force && planned.owned_unchanged_sensitive.contains(&manifest_path) {
+                check_sensitive_root_action(
+                    member_root,
+                    project_ctx.workspace_matcher.as_ref(),
+                    dest_path,
+                    "write",
+                    force,
+                )?;
+            }
+
+            let mut merged_write_override: Option<(Vec<u8>, &'static str)> = None;
+            if dest_existed && !managed {
+                if update_options.enabled
+                    && !force
+                    && let Some(prev_digest) = prev_file
+                        .as_ref()
+                        .and_then(|p| p.installed_digest.as_deref())
+                {
+                    let ours_opt = crate::commands::add::merge::read_bounded_text_file(dest_path);
+                    if ours_opt
+                        .as_deref()
+                        .is_some_and(crate::commands::add::merge::contains_conflict_markers)
+                    {
+                        merge_conflicts.push(file.display_rel.clone());
+                        let w = format!(
+                            "'{}' already contains unresolved conflict markers; resolve them or pass --force",
+                            file.display_rel
+                        );
+                        if !json_output {
+                            output::warn(&w);
+                        }
+                        planned.warnings.push(w);
+                        had_unmerged_missing_base = true;
+                        skipped += 1;
+                        total_skipped += 1;
+                        if let Some(prev) = prev_file {
+                            let kept = if prev_owner_key != resolved.key && prev.action.is_some() {
+                                transfer_file_provenance(
+                                    member_root,
+                                    &prev_owner_key,
+                                    &resolved.key,
+                                    &manifest_path,
+                                    &manifest_path,
+                                    Some(Path::new(&file.source_path)),
+                                    &prev,
+                                    &mut tx,
+                                    &mut obsolete_transferred_backups,
+                                )?
+                            } else {
+                                prev
+                            };
+                            tracked_by_member
+                                .entry(member_root.clone())
+                                .or_default()
+                                .push((manifest_path, kept));
+                        }
+                        file_actions.push((
+                            file.source_path.clone(),
+                            file.display_rel.clone(),
+                            "conflict",
+                        ));
+                        continue;
+                    }
+                    if incoming_digest == prev_digest {
+                        let _ = crate::commands::add::merge::write_cached_base(
+                            member_root,
+                            incoming_bytes,
+                        );
+                        skipped += 1;
+                        total_skipped += 1;
+                        if let Some(prev) = prev_file {
+                            let kept = if prev_owner_key != resolved.key && prev.action.is_some() {
+                                transfer_file_provenance(
+                                    member_root,
+                                    &prev_owner_key,
+                                    &resolved.key,
+                                    &manifest_path,
+                                    &manifest_path,
+                                    Some(Path::new(&file.source_path)),
+                                    &prev,
+                                    &mut tx,
+                                    &mut obsolete_transferred_backups,
+                                )?
+                            } else {
+                                prev
+                            };
+                            tracked_by_member
+                                .entry(member_root.clone())
+                                .or_default()
+                                .push((manifest_path, kept));
+                        }
+                        file_actions.push((
+                            file.source_path.clone(),
+                            file.display_rel.clone(),
+                            "skip",
+                        ));
+                        continue;
+                    }
+                    if let Some(base_bytes) =
+                        crate::commands::add::merge::read_cached_base(member_root, prev_digest)
+                    {
+                        if let Some(ours_bytes) = ours_opt {
+                            match crate::commands::add::merge::three_way_merge(
+                                &base_bytes,
+                                &ours_bytes,
+                                incoming_bytes,
+                                update_options.strategy,
+                            ) {
+                                crate::commands::add::merge::ThreeWayMergeResult::NoChange => {
+                                    let _ = crate::commands::add::merge::write_cached_base(
+                                        member_root,
+                                        incoming_bytes,
+                                    );
+                                    skipped += 1;
+                                    total_skipped += 1;
+                                    if let Some(prev) = prev_file {
+                                        let mut kept = if prev_owner_key != resolved.key
+                                            && prev.action.is_some()
+                                        {
+                                            transfer_file_provenance(
+                                                member_root,
+                                                &prev_owner_key,
+                                                &resolved.key,
+                                                &manifest_path,
+                                                &manifest_path,
+                                                Some(Path::new(&file.source_path)),
+                                                &prev,
+                                                &mut tx,
+                                                &mut obsolete_transferred_backups,
+                                            )?
+                                        } else {
+                                            prev
+                                        };
+                                        kept.installed_digest = Some(incoming_digest);
+                                        tracked_by_member
+                                            .entry(member_root.clone())
+                                            .or_default()
+                                            .push((manifest_path, kept));
+                                    }
+                                    file_actions.push((
+                                        file.source_path.clone(),
+                                        file.display_rel.clone(),
+                                        "skip",
+                                    ));
+                                    continue;
+                                }
+                                crate::commands::add::merge::ThreeWayMergeResult::Clean(merged)
+                                | crate::commands::add::merge::ThreeWayMergeResult::ResolvedOurs(
+                                    merged,
+                                ) => {
+                                    merged_write_override = Some((merged, "merged"));
+                                }
+                                crate::commands::add::merge::ThreeWayMergeResult::ResolvedTheirs(
+                                    theirs,
+                                ) => {
+                                    merged_write_override = Some((theirs, "overwrite"));
+                                }
+                                crate::commands::add::merge::ThreeWayMergeResult::Conflicted(
+                                    conflicted,
+                                ) => {
+                                    merge_conflicts.push(file.display_rel.clone());
+                                    merged_write_override = Some((conflicted, "conflict"));
+                                }
+                                crate::commands::add::merge::ThreeWayMergeResult::AlreadyConflicted => {
+                                    merge_conflicts.push(file.display_rel.clone());
+                                    had_unmerged_missing_base = true;
+                                    skipped += 1;
+                                    total_skipped += 1;
+                                    if let Some(prev) = prev_file {
+                                        let kept = if prev_owner_key != resolved.key
+                                            && prev.action.is_some()
+                                        {
+                                            transfer_file_provenance(
+                                                member_root,
+                                                &prev_owner_key,
+                                                &resolved.key,
+                                                &manifest_path,
+                                                &manifest_path,
+                                                Some(Path::new(&file.source_path)),
+                                                &prev,
+                                                &mut tx,
+                                                &mut obsolete_transferred_backups,
+                                            )?
+                                        } else {
+                                            prev
+                                        };
+                                        tracked_by_member
+                                            .entry(member_root.clone())
+                                            .or_default()
+                                            .push((manifest_path, kept));
+                                    }
+                                    file_actions.push((
+                                        file.source_path.clone(),
+                                        file.display_rel.clone(),
+                                        "conflict",
+                                    ));
+                                    continue;
+                                }
+                                crate::commands::add::merge::ThreeWayMergeResult::BinaryFallback => {
+                                    if !matches!(
+                                        update_options.strategy,
+                                        crate::commands::add::merge::MergeStrategy::Theirs
+                                    ) {
+                                        return Err(LpmError::SourcePackage(format!(
+                                            "cannot 3-way merge '{}' (binary or exceeds merge size limit); re-run with --update --theirs or --force to take upstream",
+                                            file.display_rel
+                                        )));
+                                    }
+                                }
+                            }
+                        } else if !matches!(
+                            update_options.strategy,
+                            crate::commands::add::merge::MergeStrategy::Theirs
+                        ) {
+                            return Err(LpmError::SourcePackage(format!(
+                                "cannot 3-way merge '{}' (binary or exceeds merge size limit); re-run with --update --theirs or --force to take upstream",
+                                file.display_rel
+                            )));
+                        }
+                    } else if !matches!(
+                        update_options.strategy,
+                        crate::commands::add::merge::MergeStrategy::Theirs
+                    ) {
+                        return Err(LpmError::SourcePackage(format!(
+                            "cannot 3-way merge '{}' (cached base unavailable); re-run with --update --theirs or --force to take upstream",
+                            file.display_rel
+                        )));
+                    }
+                } else {
+                    let action = handle_file_conflict(
+                        dest_path,
+                        dest_path,
+                        Some(&file.content),
+                        force,
+                        yes,
+                        json_output,
+                    )?;
+                    match action {
+                        ConflictAction::Unchanged => {
+                            skipped += 1;
+                            total_skipped += 1;
+                            file_actions.push((
+                                file.source_path.clone(),
+                                file.display_rel.clone(),
+                                "skip",
+                            ));
+                            if let Some(prev) = prev_file {
+                                let mut kept =
+                                    if prev_owner_key != resolved.key && prev.action.is_some() {
+                                        transfer_file_provenance(
+                                            member_root,
+                                            &prev_owner_key,
+                                            &resolved.key,
+                                            &manifest_path,
+                                            &manifest_path,
+                                            Some(Path::new(&file.source_path)),
+                                            &prev,
+                                            &mut tx,
+                                            &mut obsolete_transferred_backups,
+                                        )?
+                                    } else {
+                                        prev
+                                    };
+                                if kept.action.is_some() {
+                                    kept.installed_digest = Some(incoming_digest);
+                                }
+                                tracked_by_member
+                                    .entry(member_root.clone())
+                                    .or_default()
+                                    .push((manifest_path, kept));
+                            } else {
+                                let active_owners: Vec<&AddedSourceFile> = member_states
+                                    .get(member_root)
+                                    .into_iter()
+                                    .flat_map(|(st, _, _)| st.packages.values())
+                                    .filter_map(|r| r.files.get(&manifest_path))
+                                    .chain(
+                                        per_item_stats
+                                            .iter()
+                                            .filter_map(|s| s.tracked_by_member.get(member_root))
+                                            .flatten()
+                                            .filter(|(mp, _)| mp == &manifest_path)
+                                            .map(|(_, f)| f),
+                                    )
+                                    .filter(|f| f.action.is_some())
+                                    .collect();
+                                let top_layer = active_owners.iter().map(|f| f.layer).max();
+                                if let Some(top_layer) = top_layer
+                                    && active_owners.iter().any(|f| {
+                                        f.layer == top_layer
+                                            && f.installed_digest.as_deref()
+                                                == Some(incoming_digest.as_str())
+                                    })
+                                {
+                                    tracked_by_member
+                                        .entry(member_root.clone())
+                                        .or_default()
+                                        .push((
+                                            manifest_path,
+                                            AddedSourceFile {
+                                                source: Some(PathBuf::from(&file.source_path)),
+                                                installed_digest: Some(incoming_digest),
+                                                action: Some(AddedSourceFileAction::Create),
+                                                backup_path: None,
+                                                backup_digest: None,
+                                                backup_mode: None,
+                                                layer: top_layer,
+                                            },
+                                        ));
+                                }
+                            }
+                            continue;
+                        }
+                        ConflictAction::Skip => {
+                            skipped += 1;
+                            total_skipped += 1;
+                            total_kept_conflicts += 1;
+                            let msg = format!(
+                                "kept {}: it differs from the package (use --force to overwrite)",
+                                file.display_rel
+                            );
+                            if !json_output {
+                                output::warn(&msg);
+                            }
+                            planned.warnings.push(msg);
+                            file_actions.push((
+                                file.source_path.clone(),
+                                file.display_rel.clone(),
+                                "kept_conflict",
+                            ));
+                            if let Some(prev) = prev_file {
+                                let kept =
+                                    if prev_owner_key != resolved.key && prev.action.is_some() {
+                                        transfer_file_provenance(
+                                            member_root,
+                                            &prev_owner_key,
+                                            &resolved.key,
+                                            &manifest_path,
+                                            &manifest_path,
+                                            Some(Path::new(&file.source_path)),
+                                            &prev,
+                                            &mut tx,
+                                            &mut obsolete_transferred_backups,
+                                        )?
+                                    } else {
+                                        prev
+                                    };
+                                tracked_by_member
+                                    .entry(member_root.clone())
+                                    .or_default()
+                                    .push((manifest_path, kept));
+                            }
+                            continue;
+                        }
+                        ConflictAction::Overwrite => {}
+                    }
+                }
+            }
+
+            // Preserve original backup & `Create` vs `Overwrite` provenance on
+            // managed/owned updates (including cross-item ownership transfers);
+            // only create a brand-new backup (registered on `tx` for rollback!)
+            // when overwriting an unowned file.
+            let (action_enum, backup_path, backup_digest, backup_mode) = if let Some(prev) =
+                prev_file.as_ref().filter(|p| p.action.is_some())
+            {
+                if prev_owner_key != resolved.key {
+                    let transferred = transfer_file_provenance(
+                        member_root,
+                        &prev_owner_key,
+                        &resolved.key,
+                        &manifest_path,
+                        &manifest_path,
+                        Some(Path::new(&file.source_path)),
+                        prev,
+                        &mut tx,
+                        &mut obsolete_transferred_backups,
+                    )?;
+                    (
+                        transferred.action.unwrap_or(AddedSourceFileAction::Create),
+                        transferred.backup_path,
+                        transferred.backup_digest,
+                        transferred.backup_mode,
+                    )
+                } else {
+                    validate_previous_file_provenance(
+                        member_root,
+                        &prev_owner_key,
+                        &manifest_path,
+                        prev,
+                    )?
+                }
+            } else if dest_existed {
+                let bpath =
+                    crate::added_sources_state::backup_path_for_file(&resolved.key, &manifest_path);
+                let backup_abs = member_root.join(&bpath);
+                if let Some(parent) = backup_abs.parent() {
+                    let backup_dirs = directories_to_create(member_root, parent);
+                    crate::install_recovery::record_source_directories(&backup_dirs)?;
+                    tx.remove_dirs_on_rollback(backup_dirs);
+                }
+                tx.snapshot_optional_path(&backup_abs).map_err(|error| {
+                    LpmError::Io(std::io::Error::new(
+                        error.kind(),
+                        format!(
+                            "failed to snapshot source backup '{}': {error}",
+                            backup_abs.display()
+                        ),
+                    ))
+                })?;
+                let written_bak =
+                    crate::added_sources_state::write_backup(member_root, &bpath, dest_path)?;
+                (
+                    AddedSourceFileAction::Overwrite,
+                    Some(bpath),
+                    Some(written_bak.digest),
+                    written_bak.original_mode,
+                )
+            } else {
+                (AddedSourceFileAction::Create, None, None, None)
+            };
+
+            if dest_existed {
+                let existing_bytes = std::fs::read(dest_path).map_err(LpmError::Io)?;
+                tx.snapshot_path_with_bytes_if_unchanged(dest_path, existing_bytes)
+                    .map_err(LpmError::Io)?;
+            } else {
+                tx.snapshot_missing_path_if_unchanged(dest_path)
+                    .map_err(LpmError::Io)?;
+            }
+
+            let (bytes_to_write, custom_label) = match &merged_write_override {
+                Some((merged_bytes, label)) => (merged_bytes.as_slice(), Some(*label)),
+                None => (incoming_bytes, None),
+            };
+            let mode = crate::added_sources_state::source_delivery_mode(dest_path).unwrap_or(None);
+            crate::install_recovery::write_source_with(dest_path, mode, |writer| {
+                writer.write_all(bytes_to_write)
+            })
+            .map_err(LpmError::Io)?;
+            tx.restore_only_if_unchanged(dest_path, bytes_to_write)
+                .map_err(LpmError::Io)?;
+            let _ = crate::commands::add::merge::write_cached_base(member_root, incoming_bytes);
+
+            let action_label = if let Some(label) = custom_label {
+                updated += 1;
+                total_updated += 1;
+                label
+            } else if dest_existed {
+                updated += 1;
+                total_updated += 1;
+                "overwrite"
+            } else {
+                copied += 1;
+                total_added += 1;
+                if !json_output {
+                    print_add_file(&file.display_rel);
+                }
+                "create"
+            };
+            file_actions.push((
+                file.source_path.clone(),
+                file.display_rel.clone(),
+                action_label,
+            ));
+            let recorded_digest = if custom_label == Some("conflict") {
+                prev_file
+                    .as_ref()
+                    .and_then(|p| p.installed_digest.clone())
+                    .unwrap_or_else(|| incoming_digest.clone())
+            } else {
+                incoming_digest
+            };
+            tracked_by_member
+                .entry(member_root.clone())
+                .or_default()
+                .push((
+                    manifest_path,
+                    AddedSourceFile {
+                        source: Some(PathBuf::from(&file.source_path)),
+                        installed_digest: Some(recorded_digest),
+                        action: Some(action_enum),
+                        backup_path,
+                        backup_digest,
+                        backup_mode,
+                        layer: prev_file.as_ref().and_then(|p| p.layer),
+                    },
+                ));
+        }
+
+        per_item_stats.push(CrossMemberItemStats {
+            copied,
+            updated,
+            skipped,
+            file_actions,
+            css_injected: None,
+            tracked_by_member,
+            stale_dirs_by_member: BTreeMap::new(),
+            had_unmerged_missing_base,
+            removed_deps: Vec::new(),
+            added_env_keys: Vec::new(),
+        });
+    }
+
+    // Pass 2: Reconcile stale dropped files & track empty owned directories ONLY
+    // on members where `item_idx` actually routes files; preserve any sibling's
+    // independently installed files intact. Build the declared-path set per
+    // member from paths actually tracked in Pass 1 as defense-in-depth.
+    let mut tracked_paths_by_member: BTreeMap<PathBuf, HashSet<PathBuf>> = BTreeMap::new();
+    for stats in &per_item_stats {
+        for (member_root, files) in &stats.tracked_by_member {
+            let entry = tracked_paths_by_member
+                .entry(member_root.clone())
+                .or_default();
+            for (mp, _) in files {
+                entry.insert(mp.clone());
+            }
+        }
+    }
+    for (item_idx, planned) in planned_items.iter().enumerate() {
+        let resolved = &graph.items[planned.resolved_idx];
+        let stats = &mut per_item_stats[item_idx];
+        for (member_root, prevs) in &prev_records_by_member {
+            let Some(prev_rec) = prevs[item_idx].as_ref() else {
+                continue;
+            };
+            if prev_rec.files.is_empty() {
+                continue;
+            }
+            if !item_routes_files_to(item_idx, member_root) {
+                let tracked_entry = stats
+                    .tracked_by_member
+                    .entry(member_root.clone())
+                    .or_default();
+                for (mp, f) in &prev_rec.files {
+                    tracked_entry.push((mp.clone(), f.clone()));
+                }
+                continue;
+            }
+            let empty_set = HashSet::new();
+            let member_declared = tracked_paths_by_member
+                .get(member_root)
+                .unwrap_or(&empty_set);
+            let member_state = &member_states[member_root].0;
+            let tracked_entry = stats
+                .tracked_by_member
+                .entry(member_root.clone())
+                .or_default();
+            let stale_changes = reconcile_stale_source_files(
+                member_root,
+                project_ctx.workspace_matcher.as_ref(),
+                &resolved.key,
+                member_state,
+                Some(prev_rec),
+                member_declared,
+                &HashSet::new(),
+                force,
+                &mut tx,
+                tracked_entry,
+            )?;
+            for change in &stale_changes {
+                if matches!(
+                    change.action,
+                    plan::StaleFileAction::Remove | plan::StaleFileAction::Restore
+                ) {
+                    total_removed_files += 1;
+                }
+            }
+            let tracked_ancestors = crate::added_sources_state::tracked_file_ancestor_directories(
+                tracked_entry.iter().map(|(p, _)| p.as_path()),
+            );
+            let reconciled_ancestors =
+                crate::added_sources_state::tracked_file_ancestor_directories(
+                    stale_changes
+                        .iter()
+                        .filter(|c| c.action != plan::StaleFileAction::Preserve)
+                        .map(|c| c.path.as_path()),
+                );
+            let stale_dirs: Vec<PathBuf> = prev_rec
+                .created_directories
+                .iter()
+                .filter(|d| !tracked_ancestors.contains(*d) && reconciled_ancestors.contains(*d))
+                .cloned()
+                .collect();
+            if !stale_dirs.is_empty() {
+                stats
+                    .stale_dirs_by_member
+                    .entry(member_root.clone())
+                    .or_default()
+                    .extend(stale_dirs);
+            }
+        }
+    }
+
+    // Deliver non-overwriting `.env.local` additions once across the graph.
+    if !combined_env_vars.is_empty() {
+        let missing_combined: Vec<(String, String)> = combined_env_vars
+            .iter()
+            .filter(|(k, _)| {
+                !existing_env_file
+                    .as_ref()
+                    .is_some_and(|env| env.keys.contains(k.as_str()))
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let existing_bytes = existing_env_file.as_ref().map(|env| env.bytes.as_slice());
+        let added_all = apply_env_local_additions(
+            project_root_canonical,
+            existing_bytes,
+            &missing_combined,
+            &mut tx,
+        )?;
+        let added_set: HashSet<&str> = added_all.iter().map(String::as_str).collect();
+        for (item_idx, planned) in planned_items.iter().enumerate() {
+            for k in &planned.missing_env_keys {
+                if added_set.contains(k.as_str()) {
+                    per_item_stats[item_idx].added_env_keys.push(k.clone());
+                }
+            }
+        }
+        if !added_all.is_empty() && !json_output {
+            install_ui::detail_line(crate::install_ui::terminal_line!(
+                "{} Added {} to {}",
+                install_ui::green("+"),
+                added_all.join(", "),
+                install_ui::dim(".env.local")
+            ));
+        }
+    }
+
+    // Apply selector-aware Tailwind v4 CSS injections (and remove stale
+    // previous CSS blocks when dropped, moved, or superseded by existing vars).
+    let mut pending_css_files: BTreeMap<PathBuf, (PathBuf, PathBuf, Vec<u8>, Vec<u8>)> =
+        BTreeMap::new();
+    let mut applied_css_by_item: Vec<
+        BTreeMap<PathBuf, crate::added_sources_state::AddedSourceCssInjection>,
+    > = vec![BTreeMap::new(); planned_items.len()];
+
+    for (item_idx, planned) in planned_items.iter_mut().enumerate() {
+        let resolved = &graph.items[planned.resolved_idx];
+        // Collect every prior CSS injection recorded for this item across all
+        // touched members, noting whether this run actually owns each block.
+        let prev_css_entries: Vec<(
+            PathBuf,
+            crate::added_sources_state::AddedSourceCssInjection,
+            bool,
+        )> = prev_records_by_member
+            .iter()
+            .filter_map(|(member_root, prevs)| {
+                let rec = prevs[item_idx].as_ref()?;
+                let css = rec.css_injection.clone()?;
+                let owned_by_run = sibling_css_owned_by_run(item_idx, member_root, rec);
+                Some((member_root.clone(), css, owned_by_run))
+            })
+            .collect();
+
+        let new_target = if planned.injectable_css.is_some() {
+            if let Some(ws_css) = &workspace_routing.css_target {
+                Some((
+                    ws_css.member_root.clone(),
+                    ws_css.rel_in_member.clone(),
+                    ws_css.abs_path.clone(),
+                ))
+            } else if let Some(raw_css) = planned.css_target_path.as_deref()
+                && let Ok(Some((rel, abs))) =
+                    crate::commands::add::css_inject::resolve_existing_css_target(
+                        project_root_canonical,
+                        raw_css,
+                    )
+            {
+                Some((project_root_canonical.to_path_buf(), rel, abs))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Remove stale previous CSS blocks if target changed or item dropped
+        // CSS, ONLY when this run actually owns that prior CSS block. Unowned
+        // sibling CSS metadata is preserved per-member unconditionally.
+        for (old_owner, old_css, owned_by_run) in &prev_css_entries {
+            let target_changed_or_dropped = match &new_target {
+                Some((new_owner, new_rel, _)) => new_owner != old_owner || *new_rel != old_css.file,
+                None => true,
+            };
+            if !*owned_by_run {
+                applied_css_by_item[item_idx].insert(old_owner.clone(), old_css.clone());
+                continue;
+            }
+            if target_changed_or_dropped
+                && let Ok(Some((old_rel, old_abs))) =
+                    crate::commands::add::css_inject::resolve_existing_css_target(
+                        old_owner,
+                        &old_css.file.to_string_lossy(),
+                    )
+            {
+                let maybe_bytes = if let Some(entry) = pending_css_files.get_mut(&old_abs) {
+                    Some(&mut entry.3)
+                } else if let Ok(bytes) = std::fs::read(&old_abs) {
+                    pending_css_files.insert(
+                        old_abs.clone(),
+                        (old_owner.clone(), old_rel.clone(), bytes.clone(), bytes),
+                    );
+                    Some(&mut pending_css_files.get_mut(&old_abs).unwrap().3)
+                } else {
+                    applied_css_by_item[item_idx].insert(old_owner.clone(), old_css.clone());
+                    None
+                };
+                if let Some(current_bytes) = maybe_bytes {
+                    match crate::commands::add::css_inject::remove_css_block_from_bytes(
+                        current_bytes,
+                        &old_rel,
+                        old_css,
+                    ) {
+                        crate::commands::add::css_inject::CssRemovalBytes::Removed(updated) => {
+                            *current_bytes = updated;
+                        }
+                        crate::commands::add::css_inject::CssRemovalBytes::PreserveEdited => {
+                            applied_css_by_item[item_idx]
+                                .insert(old_owner.clone(), old_css.clone());
+                        }
+                        crate::commands::add::css_inject::CssRemovalBytes::AlreadyAbsent => {}
+                    }
+                }
+            }
+        }
+
+        let Some((css_owner, css_rel, css_abs)) = new_target else {
+            continue;
+        };
+        // Never overwrite an independently owned sibling CSS injection on the
+        // target member (whether same stylesheet or a private stylesheet).
+        if prev_css_entries
+            .iter()
+            .any(|(o, _, owned)| o == &css_owner && !*owned)
+        {
+            continue;
+        }
+        let prev_for_same_file = prev_css_entries
+            .iter()
+            .find(|(o, c, owned)| o == &css_owner && c.file == css_rel && *owned)
+            .map(|(_, c, _)| c);
+        let (_, _, _, current_bytes) = if let Some(entry) = pending_css_files.get_mut(&css_abs) {
+            entry
+        } else {
+            let bytes = std::fs::read(&css_abs).map_err(LpmError::Io)?;
+            pending_css_files.insert(
+                css_abs.clone(),
+                (css_owner.clone(), css_rel.clone(), bytes.clone(), bytes),
+            );
+            pending_css_files.get_mut(&css_abs).unwrap()
+        };
+
+        let sanitized_own_marker =
+            crate::commands::add::css_inject::sanitize_marker(&resolved.key).ok();
+        let mut css_exclusions: Vec<(&str, Option<&str>)> = Vec::new();
+        if force {
+            if let Some(prev) = prev_for_same_file {
+                css_exclusions.push((prev.marker.as_str(), None));
+            } else if let Some(marker) = sanitized_own_marker.as_deref() {
+                css_exclusions.push((marker, None));
+            }
+        } else if let Some(prev) = prev_for_same_file {
+            css_exclusions.push((prev.marker.as_str(), Some(prev.digest.as_str())));
+        }
+        if let Some((owner_state, _, _)) = member_states.get(&css_owner) {
+            for other_rec in owner_state.packages.values() {
+                if let Some(other_css) = other_rec.css_injection.as_ref()
+                    && other_css.file == css_rel
+                {
+                    css_exclusions
+                        .push((other_css.marker.as_str(), Some(other_css.digest.as_str())));
+                }
+            }
+        }
+        if let Some(owner_prevs) = prev_records_by_member.get(&css_owner) {
+            for (other_idx, other_prev) in owner_prevs.iter().enumerate() {
+                if other_idx != item_idx
+                    && let Some(other_css) = other_prev
+                        .as_ref()
+                        .and_then(|rec| rec.css_injection.as_ref())
+                    && other_css.file == css_rel
+                {
+                    css_exclusions
+                        .push((other_css.marker.as_str(), Some(other_css.digest.as_str())));
+                }
+            }
+        }
+        for applied_map in &applied_css_by_item {
+            if let Some(applied_css) = applied_map.get(&css_owner)
+                && applied_css.file == css_rel
+            {
+                css_exclusions.push((
+                    applied_css.marker.as_str(),
+                    Some(applied_css.digest.as_str()),
+                ));
+            }
+        }
+
+        let existing_vars = std::str::from_utf8(current_bytes).ok().map(|text| {
+            crate::commands::add::css_inject::parse_existing_css_variables(text, &css_exclusions)
+        });
+        let Some(body) = resolved
+            .item
+            .render_injectable_css_for_stylesheet(existing_vars.as_ref(), true)
+        else {
+            // Every variable declared by this item already exists in the
+            // stylesheet; clean up any stale unchanged previous block.
+            if let Some(old_css) = prev_for_same_file {
+                match crate::commands::add::css_inject::remove_css_block_from_bytes(
+                    current_bytes,
+                    &css_rel,
+                    old_css,
+                ) {
+                    crate::commands::add::css_inject::CssRemovalBytes::Removed(updated) => {
+                        *current_bytes = updated;
+                    }
+                    crate::commands::add::css_inject::CssRemovalBytes::PreserveEdited => {
+                        applied_css_by_item[item_idx].insert(css_owner.clone(), old_css.clone());
+                    }
+                    crate::commands::add::css_inject::CssRemovalBytes::AlreadyAbsent => {}
+                }
+            }
+            continue;
+        };
+        match crate::commands::add::css_inject::apply_css_injection_to_bytes(
+            current_bytes,
+            &css_rel,
+            &resolved.key,
+            &body,
+            prev_for_same_file,
+            force,
+        ) {
+            Ok(crate::commands::add::css_inject::CssInjectionBytes::Applied {
+                updated_bytes,
+                record,
+                action,
+            }) => {
+                *current_bytes = updated_bytes;
+                applied_css_by_item[item_idx].insert(css_owner.clone(), record);
+                if action != crate::commands::add::css_inject::CssInjectionAction::Unchanged {
+                    let shown = workspace_routing.display_path(project_root_canonical, &css_abs);
+                    per_item_stats[item_idx].css_injected = Some(shown.clone());
+                    if !json_output {
+                        install_ui::detail_line(crate::install_ui::terminal_line!(
+                            "{} Injected CSS for {} into {}",
+                            install_ui::green("+"),
+                            lpm_common::sanitize_terminal_inline(&resolved.key),
+                            install_ui::dim(&shown)
+                        ));
+                    }
+                }
+            }
+            Ok(crate::commands::add::css_inject::CssInjectionBytes::PreserveEdited) => {
+                if let Some(p) = prev_for_same_file {
+                    applied_css_by_item[item_idx].insert(css_owner.clone(), p.clone());
+                }
+                let shown = workspace_routing.display_path(project_root_canonical, &css_abs);
+                let w = format!(
+                    "preserved user-edited CSS block for '{}' in '{}' (use --force to overwrite)",
+                    lpm_common::sanitize_terminal_inline(&resolved.key),
+                    shown
+                );
+                if !json_output {
+                    output::warn(&w);
+                }
+                planned.warnings.push(w);
+            }
+            Err(err) => {
+                if let Some(p) = prev_for_same_file {
+                    applied_css_by_item[item_idx].insert(css_owner.clone(), p.clone());
+                }
+                let fallback = resolved
+                    .item
+                    .manual_style_warning()
+                    .unwrap_or_else(|| format!("skipped CSS injection: {err}"));
+                if !json_output {
+                    emit_multiline_warning(&fallback);
+                }
+                planned.warnings.push(fallback);
+            }
+        }
+    }
+
+    for (css_abs, (_, _, original_bytes, updated_bytes)) in pending_css_files {
+        if updated_bytes != original_bytes {
+            tx.snapshot_path_with_bytes_if_unchanged(&css_abs, original_bytes)
+                .map_err(LpmError::Io)?;
+            let mode = crate::added_sources_state::source_delivery_mode(&css_abs).unwrap_or(None);
+            crate::install_recovery::write_source_with(&css_abs, mode, |writer| {
+                writer.write_all(&updated_bytes)
+            })
+            .map_err(LpmError::Io)?;
+            tx.restore_only_if_unchanged(&css_abs, &updated_bytes)
+                .map_err(LpmError::Io)?;
+        }
+    }
+
+    // Reconcile stale dependencies & install desired dependencies per owning
+    // workspace member inside the SAME transaction with proper `owned` vs
+    // `held_by_others` ownership.
+    let mut completion = crate::commands::install::InstallCompletion::confirmed();
+    let mut ran_dependency_install = false;
+    let mut total_deps_added = 0usize;
+    let mut total_deps_updated = 0usize;
+    let mut total_deps_removed = 0usize;
+    let mut written_deps_by_member: BTreeMap<PathBuf, HashMap<String, DependencyChange>> =
+        BTreeMap::new();
+    let mut reqs_by_member: BTreeMap<PathBuf, HashMap<String, AddedSourceDependency>> =
+        BTreeMap::new();
+
+    if !no_install_deps {
+        let member_roots_list: Vec<PathBuf> = member_states.keys().cloned().collect();
+        for member_root in member_roots_list {
+            let prevs = &prev_records_by_member[&member_root];
+            let empty_desired = HashSet::new();
+            let desired_for_member = desired_dep_names_by_member
+                .get(&member_root)
+                .unwrap_or(&empty_desired);
+            let desired_refs: HashSet<&str> =
+                desired_for_member.iter().map(String::as_str).collect();
+
+            let mut member_removed_stale = Vec::new();
+            {
+                let (member_state, _, _) = member_states.get_mut(&member_root).unwrap();
+                for (item_idx, prev) in prevs.iter().enumerate() {
+                    if prev.is_none() || !item_routes_deps_to(item_idx, &member_root) {
+                        continue;
+                    }
+                    let removed = reconcile_stale_dependencies(
+                        &member_root,
+                        member_state,
+                        prev.as_ref(),
+                        &desired_refs,
+                        &mut tx,
+                    )?;
+                    total_deps_removed += removed.len();
+                    per_item_stats[item_idx]
+                        .removed_deps
+                        .extend(removed.iter().cloned());
+                    member_removed_stale.extend(removed);
+                }
+            }
+
+            let member_deps = deps_by_member
+                .get(&member_root)
+                .map_or(&[][..], Vec::as_slice);
+            let mut member_ran_install = false;
+            if !member_deps.is_empty() {
+                let mut combined_owned: HashMap<String, AddedSourceDependency> = HashMap::new();
+                {
+                    let member_state = &member_states[&member_root].0;
+                    for (item_idx, prev) in prevs.iter().enumerate() {
+                        if let Some(prev) = prev.as_ref()
+                            && item_routes_deps_to(item_idx, &member_root)
+                        {
+                            combined_owned
+                                .extend(exclusively_owned_dependencies(member_state, Some(prev)));
+                        }
+                    }
+                }
+                let outcome = {
+                    let member_state = &member_states[&member_root].0;
+                    handle_dependencies(
+                        client,
+                        route_table,
+                        &member_root,
+                        member_deps,
+                        &DependencyOwnership {
+                            owned: &combined_owned,
+                            held_by_others: member_state
+                                .packages
+                                .values()
+                                .flat_map(|r| r.dependencies.keys().cloned())
+                                .collect(),
+                            placed_dev_by_others: member_state
+                                .packages
+                                .values()
+                                .flat_map(|r| &r.dependencies)
+                                .filter(|(_, d)| d.inserted && d.section == "devDependencies")
+                                .map(|(n, d)| (n.clone(), d.spec.clone()))
+                                .collect(),
+                        },
+                        "js",
+                        yes,
+                        json_output,
+                        no_engine_strict,
+                        skills,
+                        &mut tx,
+                        firewall_bypass_report,
+                    )
+                    .await?
+                };
+                if let Some((member_state, _, _)) = member_states.get_mut(&member_root) {
+                    for moved in &outcome.moved {
+                        for record in member_state.packages.values_mut() {
+                            if let Some(dep) = record.dependencies.get_mut(&moved.name) {
+                                dep.spec.clone_from(&moved.spec);
+                                moved.section.clone_into(&mut dep.section);
+                            }
+                        }
+                    }
+                }
+                member_ran_install = outcome.ran_install;
+                ran_dependency_install |= outcome.ran_install;
+                completion.merge(outcome.completion);
+                for w in &outcome.written {
+                    match w.change {
+                        DependencyChange::Added => total_deps_added += 1,
+                        DependencyChange::Updated => total_deps_updated += 1,
+                    }
+                    written_deps_by_member
+                        .entry(member_root.clone())
+                        .or_default()
+                        .insert(w.name.clone(), w.change);
+                }
+                for yielded in &outcome.yielded {
+                    total_deps_removed += 1;
+                    if let Some(item_idx) = prevs.iter().enumerate().find_map(|(i, p)| {
+                        p.as_ref()
+                            .is_some_and(|r| r.dependencies.contains_key(&yielded.name))
+                            .then_some(i)
+                    }) {
+                        per_item_stats[item_idx].removed_deps.push(yielded.clone());
+                    }
+                }
+                for req in outcome.requirements {
+                    reqs_by_member
+                        .entry(member_root.clone())
+                        .or_default()
+                        .insert(
+                            req.name,
+                            AddedSourceDependency {
+                                spec: req.spec,
+                                section: req.section,
+                                inserted: req.inserted,
+                                created_section: req.created_section,
+                            },
+                        );
+                }
+            }
+
+            if !member_removed_stale.is_empty() && !member_ran_install {
+                ran_dependency_install = true;
+                let lockfile_paths = snapshot_lockfiles_for_install(&member_root, &mut tx)?;
+                completion.merge(
+                    refresh_dependency_install(
+                        client,
+                        &member_root,
+                        json_output,
+                        no_engine_strict,
+                        skills,
+                        firewall_bypass_report,
+                    )
+                    .await?,
+                );
+                guard_lockfiles_after_install(&lockfile_paths, &mut tx)?;
+            }
+        }
+    }
+
+    // Record durable ownership in each owning member's `lpm-sources.json`,
+    // preserving prior `requiredBy` edges, `previously_direct`, and stale-dir pruning.
+    let mut claimed_inserted_deps_by_member: BTreeMap<PathBuf, HashSet<String>> = BTreeMap::new();
+    let mut all_stale_dirs_by_member: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    for (item_idx, planned) in planned_items.iter().enumerate() {
+        let resolved = &graph.items[planned.resolved_idx];
+        let dep_owner = &dep_item_owners[item_idx];
+        let stats = &per_item_stats[item_idx];
+
+        let mut item_members: BTreeSet<PathBuf> = stats
+            .tracked_by_member
+            .iter()
+            .filter(|(_, files)| !files.is_empty())
+            .map(|(m, _)| m.clone())
+            .collect();
+        for css_owner in applied_css_by_item[item_idx].keys() {
+            item_members.insert(css_owner.clone());
+        }
+        let dep_owner_has_preserved_deps = no_install_deps
+            && prev_records_by_member
+                .get(dep_owner)
+                .and_then(|v| v[item_idx].as_ref())
+                .is_some_and(|r| !r.dependencies.is_empty());
+        if (!no_install_deps && !planned.planned_deps.is_empty()) || dep_owner_has_preserved_deps {
+            item_members.insert(dep_owner.clone());
+        }
+        // Also retain any member whose prior record was taken solely for CSS
+        // while still holding independent deps (or preserved deps under `--no-install-deps`).
+        for (member_root, prevs) in &prev_records_by_member {
+            if let Some(prev) = prevs[item_idx].as_ref()
+                && (no_install_deps || !item_routes_deps_to(item_idx, member_root))
+                && !prev.dependencies.is_empty()
+            {
+                item_members.insert(member_root.clone());
+            }
+        }
+
+        for (member_root, dirs) in &stats.stale_dirs_by_member {
+            all_stale_dirs_by_member
+                .entry(member_root.clone())
+                .or_default()
+                .extend(dirs.iter().cloned());
+        }
+
+        for member_root in item_members {
+            let previous = prev_records_by_member
+                .get(&member_root)
+                .and_then(|v| v[item_idx].as_ref());
+            let (state, _, _) = member_states.get_mut(&member_root).expect("member loaded");
+            let files = stats
+                .tracked_by_member
+                .get(&member_root)
+                .cloned()
+                .unwrap_or_default();
+            let tracked_ancestors = crate::added_sources_state::tracked_file_ancestor_directories(
+                files.iter().map(|(p, _)| p.as_path()),
+            );
+            let mut created_dirs = previous
+                .map(|r| r.created_directories.clone())
+                .unwrap_or_default();
+            if let Some(new_dirs) = created_dirs_by_item[item_idx].get(&member_root) {
+                created_dirs.extend(new_dirs.iter().cloned());
+            }
+            created_dirs.retain(|d| tracked_ancestors.contains(d));
+
+            let deps_for_member = if item_routes_deps_to(item_idx, &member_root) {
+                if no_install_deps {
+                    previous.map(|r| {
+                        r.dependencies
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect::<Vec<_>>()
+                    })
+                } else if dep_item_owners[item_idx] == member_root
+                    && !planned.planned_deps.is_empty()
+                {
+                    let claimed = claimed_inserted_deps_by_member
+                        .entry(member_root.clone())
+                        .or_default();
+                    Some(
+                        planned
+                            .planned_deps
+                            .iter()
+                            .filter_map(|d| {
+                                let rec = reqs_by_member
+                                    .get(&member_root)
+                                    .and_then(|m| m.get(&d.name))?;
+                                let inserted = rec.inserted && claimed.insert(d.name.clone());
+                                Some((
+                                    d.name.clone(),
+                                    AddedSourceDependency {
+                                        spec: rec.spec.clone(),
+                                        section: rec.section.clone(),
+                                        inserted,
+                                        created_section: inserted && rec.created_section,
+                                    },
+                                ))
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                } else {
+                    Some(Vec::new())
+                }
+            } else {
+                // Preserve any independently installed sibling dependencies untouched
+                // (preferring the live holder in `state` so any `outcome.moved`
+                // section/spec updates applied by co-graph items are retained).
+                state
+                    .package(&resolved.key)
+                    .filter(|r| !r.dependencies.is_empty())
+                    .or_else(|| previous.filter(|r| !r.dependencies.is_empty()))
+                    .map(|r| {
+                        r.dependencies
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect::<Vec<_>>()
+                    })
+            };
+
+            let persisted_digest = if stats.had_unmerged_missing_base {
+                previous
+                    .and_then(|r| r.source.as_ref())
+                    .map_or_else(|| resolved.item_digest.clone(), |s| s.item_digest.clone())
+            } else {
+                resolved.item_digest.clone()
+            };
+
+            state.record_package_delivery(
+                &resolved.key,
+                &persisted_digest,
+                files,
+                created_dirs,
+                deps_for_member,
+                None,
+                lpm_source_config::Answers::new(),
+            );
+            let mut merged_required_by: BTreeSet<String> =
+                previous.map(|r| r.required_by.clone()).unwrap_or_default();
+            merged_required_by.extend(resolved.required_by.iter().cloned());
+            let previously_direct = previous.is_some_and(|r| !r.transitive);
+            let persisted_item_name = {
+                let trimmed = resolved.item.name.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            };
+            state.record_source_origin(
+                &resolved.key,
+                AddedSourceOrigin {
+                    kind: "shadcn".to_string(),
+                    url: resolved.redacted_url.clone(),
+                    item_digest: persisted_digest,
+                    item_name: persisted_item_name,
+                },
+                merged_required_by,
+                resolved.direct,
+                previously_direct,
+            );
+            let css_for_member = applied_css_by_item[item_idx].get(&member_root).cloned();
+            state.record_css_injection(&resolved.key, css_for_member);
+        }
+    }
+
+    // Prune obsolete `requiredBy` edges and orphaned CSS-only transitive records
+    // in every touched workspace member.
+    let graph_key_set: HashSet<&str> = graph.items.iter().map(|i| i.key.as_str()).collect();
+    for (member_root, (state, _, _)) in &mut member_states {
+        let mut orphaned: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        for resolved in &graph.items {
+            for (other_key, other_rec) in &mut state.packages {
+                if other_key != &resolved.key
+                    && !resolved.resolved_dependencies.contains(other_key)
+                    && other_rec.required_by.remove(&resolved.key)
+                    && !graph_key_set.contains(other_key.as_str())
+                    && other_rec.transitive
+                    && other_rec.required_by.is_empty()
+                    && other_rec
+                        .source
+                        .as_ref()
+                        .is_some_and(|src| src.kind == "shadcn")
+                {
+                    orphaned.push_back(other_key.clone());
+                }
+            }
+        }
+        let mut visited: HashSet<String> = HashSet::new();
+        while let Some(orphan_key) = orphaned.pop_front() {
+            if !visited.insert(orphan_key.clone()) {
+                continue;
+            }
+            let Some(orphan_rec) = state.packages.get(&orphan_key) else {
+                continue;
+            };
+            if !orphan_rec.transitive
+                || !orphan_rec.required_by.is_empty()
+                || !orphan_rec.files.is_empty()
+            {
+                continue;
+            }
+            let mut css_cleaned = true;
+            if let Some(css_inj) = orphan_rec.css_injection.clone() {
+                css_cleaned = false;
+                match crate::commands::add::css_inject::resolve_existing_css_target(
+                    member_root,
+                    &css_inj.file.to_string_lossy(),
+                ) {
+                    Ok(None) => css_cleaned = true,
+                    Ok(Some((css_rel, css_abs))) => {
+                        if let Ok(orig_bytes) = std::fs::read(&css_abs) {
+                            match crate::commands::add::css_inject::remove_css_block_from_bytes(
+                                &orig_bytes,
+                                &css_rel,
+                                &css_inj,
+                            ) {
+                                crate::commands::add::css_inject::CssRemovalBytes::Removed(
+                                    updated,
+                                ) => {
+                                    tx.snapshot_path_with_bytes_if_unchanged(&css_abs, orig_bytes)
+                                        .map_err(LpmError::Io)?;
+                                    let mode =
+                                        crate::added_sources_state::source_delivery_mode(&css_abs)
+                                            .unwrap_or(None);
+                                    crate::install_recovery::write_source_with(
+                                        &css_abs,
+                                        mode,
+                                        |w| w.write_all(&updated),
+                                    )
+                                    .map_err(LpmError::Io)?;
+                                    tx.restore_only_if_unchanged(&css_abs, &updated)
+                                        .map_err(LpmError::Io)?;
+                                    css_cleaned = true;
+                                }
+                                crate::commands::add::css_inject::CssRemovalBytes::AlreadyAbsent => {
+                                    css_cleaned = true;
+                                }
+                                crate::commands::add::css_inject::CssRemovalBytes::PreserveEdited => {}
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            let has_exclusive_deps = orphan_rec.dependencies.iter().any(|(name, dep)| {
+                dep.inserted
+                    && !state.packages.iter().any(|(k, rec)| {
+                        k != &orphan_key && rec.dependencies.get(name).is_some_and(|d| d.inserted)
+                    })
+            });
+            if css_cleaned && !has_exclusive_deps {
+                state.packages.remove(&orphan_key);
+                for (other_key, other_rec) in &mut state.packages {
+                    if other_rec.required_by.remove(&orphan_key)
+                        && !graph_key_set.contains(other_key.as_str())
+                        && other_rec.transitive
+                        && other_rec.required_by.is_empty()
+                        && other_rec
+                            .source
+                            .as_ref()
+                            .is_some_and(|src| src.kind == "shadcn")
+                    {
+                        orphaned.push_back(other_key.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // Write and guard `lpm-sources.json` and stage empty-dir cleanup for every
+    // touched member, then commit ONCE.
+    for (member_root, (state, state_paths, had_legacy)) in &mut member_states {
+        if !state.packages.is_empty() || state_paths[0].exists() || *had_legacy {
+            for path in state_paths.iter() {
+                tx.verify_guarded_path(path).map_err(|error| {
+                    LpmError::ProjectFile(format!(
+                        "project files changed during the transaction: {error}"
+                    ))
+                })?;
+            }
+            write_and_guard_source_state(member_root, state, state_paths, had_legacy, &mut tx)?;
+        }
+        if let Some(stale_dirs) = all_stale_dirs_by_member.remove(member_root)
+            && !stale_dirs.is_empty()
+        {
+            let cleanup =
+                crate::commands::remove::prune_owned_empty_directories(member_root, stale_dirs)?;
+            cleanup.stage_in(&mut tx);
+        }
+    }
+    crate::commands::install::workspace_lockfile::commit_manifest_transaction_checked(tx)?;
+
+    if !obsolete_transferred_backups.is_empty() {
+        let referenced_backups: HashSet<PathBuf> = member_states
+            .iter()
+            .flat_map(|(member_root, (st, _, _))| {
+                st.packages.values().flat_map(move |rec| {
+                    rec.files
+                        .values()
+                        .filter_map(move |f| f.backup_path.as_ref().map(|bp| member_root.join(bp)))
+                })
+            })
+            .collect();
+        for old_backup in obsolete_transferred_backups {
+            if !referenced_backups.contains(&old_backup) {
+                let _ = std::fs::remove_file(&old_backup);
+            }
+        }
+    }
+
+    let _ = project_dir;
+    if !json_output && emit_human_summary {
+        let counts = ChangeCounts {
+            files_added: total_added,
+            files_updated: total_updated,
+            files_removed: total_removed_files,
+            dependencies_added: total_deps_added,
+            dependencies_updated: total_deps_updated,
+            dependencies_removed: total_deps_removed,
+        };
+        let summary = counts.describe();
+        let detail = if summary == "nothing changed" {
+            if total_kept_conflicts > 0 {
+                format!(
+                    "kept {total_kept_conflicts} conflicting {} unchanged (use --force to overwrite)",
+                    files_word(total_kept_conflicts)
+                )
+            } else if total_skipped > 0 {
+                format!("{total_skipped} {} unchanged", files_word(total_skipped))
+            } else {
+                "already up to date".to_string()
+            }
+        } else {
+            summary
+        };
+        let elapsed = install_ui::green(&install_ui::format_duration(add_started.elapsed()));
+        install_ui::done_line(crate::install_ui::terminal_line!(
+            "Done · {} in {}",
+            detail,
+            elapsed
+        ));
+    }
+
+    for (item_idx, planned) in planned_items.iter().enumerate() {
+        let resolved = &graph.items[planned.resolved_idx];
+        all_warnings.extend(planned.warnings.iter().cloned());
+        if collect_item_json {
+            let stats = &per_item_stats[item_idx];
+            let json_files: Vec<serde_json::Value> = stats
+                .file_actions
+                .iter()
+                .map(|(src, dest, action)| {
+                    serde_json::json!({
+                        "src": src,
+                        "dest": dest,
+                        "action": action,
+                    })
+                })
+                .collect();
+            let dep_owner = &dep_item_owners[item_idx];
+            let item_deps_installed = planned
+                .planned_deps
+                .iter()
+                .filter(|d| {
+                    written_deps_by_member
+                        .get(dep_owner)
+                        .is_some_and(|m| m.contains_key(&d.name))
+                })
+                .count();
+            let target_dir = planned
+                .files
+                .first()
+                .and_then(|f| f.dest_path.parent())
+                .unwrap_or(project_root_canonical);
+            let mut obj = serde_json::json!({
+                "success": true,
+                "package": {
+                    "name": resolved.key,
+                    "version": resolved.item_digest,
+                    "ecosystem": "js",
+                    "source": {
+                        "kind": "shadcn",
+                        "url": resolved.redacted_url,
+                        "item_digest": resolved.item_digest,
+                    }
+                },
+                "install_path": workspace_routing.display_path(project_root_canonical, target_dir),
+                "files_copied": stats.copied + stats.updated,
+                "files_skipped": stats.skipped,
+                "files": json_files,
+                "dependencies_installed": item_deps_installed,
+                "warnings": planned.warnings,
+                "errors": Vec::<String>::new(),
+            });
+            if let Some(css_file) = &stats.css_injected {
+                obj["css_injected"] = serde_json::json!(css_file);
+            }
+            if !stats.removed_deps.is_empty() {
+                obj["dependencies_removed"] = serde_json::json!(stats.removed_deps);
+            }
+            if !stats.added_env_keys.is_empty() {
+                obj["env_vars_added"] = serde_json::json!(stats.added_env_keys);
+            }
+            item_jsons.push(obj);
+        }
+    }
+
+    Ok(ShadcnGraphOutcome {
+        completion,
+        item_jsons,
+        dry_run_previews: Vec::new(),
+        dry_run_handoff: None,
+        warnings: all_warnings,
+        ran_dependency_install,
+        merge_conflicts,
+    })
+}
+
 fn emit_multiline_warning(warning: &str) {
     if let Some((headline, body)) = warning.split_once('\n') {
         output::warn(headline);
@@ -7439,26 +10444,35 @@ fn split_preserved_manifest_path(
     Some((base_rel, PathBuf::from(file_name)))
 }
 
+type PlannedItemDestinations = (
+    Vec<PlannedShadcnFile>,
+    BTreeMap<String, PathBuf>,
+    Vec<String>,
+);
+
 /// Resolves all files declared by `item` into validated project destination
 /// paths (portability, containment, namespace, intra-item dedup).
 fn plan_item_destinations(
     project_root_canonical: &Path,
     project_ctx: &ProjectAddContext,
+    workspace_routing: &super::workspace::WorkspaceRoutingTable,
     item: &RegistryItem,
     explicit_target_path: Option<&Path>,
     preserved_previous_record: Option<&AddedSourceRecord>,
     remembered_slot_paths: Option<&BTreeMap<String, PathBuf>>,
-) -> Result<(Vec<PlannedShadcnFile>, BTreeMap<String, PathBuf>), LpmError> {
+) -> Result<PlannedItemDestinations, LpmError> {
     struct DefaultFilePlan<'a> {
         file: &'a RegistryItemFile,
         content: &'a str,
         normalized_source_path: String,
         slot: DestinationSlot,
+        owner_root: PathBuf,
         default_slot_base_dir: PathBuf,
         default_rel_inside_slot: PathBuf,
     }
 
     let mut default_plans: Vec<DefaultFilePlan<'_>> = Vec::with_capacity(item.files.len());
+    let mut plan_warnings: Vec<String> = Vec::new();
     for file in &item.files {
         let content = file.content.as_deref().ok_or_else(|| {
             LpmError::SourcePackage(format!(
@@ -7467,24 +10481,41 @@ fn plan_item_destinations(
                 lpm_common::sanitize_terminal_inline(&file.path)
             ))
         })?;
-        // Normalize `file.path` to a clean project-relative path upfront so
-        // preserved-location lookup, `--dry-run`, and `lpm-sources.json` agree.
-        let normalized_source_path = validate_relative_file_path(&file.path, &item.name)?
-            .to_string_lossy()
-            .replace('\\', "/");
-        let (slot, default_slot_base_dir, default_rel_inside_slot) = resolve_file_destination(
-            project_root_canonical,
-            project_ctx,
-            item,
-            file,
-            explicit_target_path,
-            remembered_slot_paths,
-        )?;
+        let has_explicit_target = file
+            .target
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        // Normalize `file.path` as a registry source identifier (allowing one
+        // leading `/` when an independently validated `target` determines
+        // delivery) so preserved-location lookup, `--dry-run`, and
+        // `lpm-sources.json` agree.
+        let normalized_source_path =
+            normalize_registry_source_path(&file.path, &item.name, has_explicit_target)?
+                .to_string_lossy()
+                .replace('\\', "/");
+        let Some((slot, owner_root, default_slot_base_dir, raw_rel_inside_slot)) =
+            resolve_file_destination(
+                project_root_canonical,
+                project_ctx,
+                workspace_routing,
+                item,
+                file,
+                explicit_target_path,
+                remembered_slot_paths,
+                &mut plan_warnings,
+            )?
+        else {
+            continue;
+        };
+        let default_rel_inside_slot =
+            super::transform::map_dest_path_for_tsx_setting(raw_rel_inside_slot, project_ctx);
         default_plans.push(DefaultFilePlan {
             file,
             content,
             normalized_source_path,
             slot,
+            owner_root,
             default_slot_base_dir,
             default_rel_inside_slot,
         });
@@ -7862,9 +10893,9 @@ fn plan_item_destinations(
         }
     }
 
-    let mut planned = Vec::with_capacity(default_plans.len());
+    let mut planned: Vec<PlannedShadcnFile> = Vec::with_capacity(default_plans.len());
     let mut used_slots: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut seen_destinations: HashSet<String> = HashSet::new();
+    let mut seen_destinations: HashMap<String, usize> = HashMap::new();
     let mut portability_pairs: Vec<(String, String)> = Vec::with_capacity(default_plans.len());
 
     for (dp, chosen_prev_path) in default_plans.into_iter().zip(chosen_prev_paths) {
@@ -7893,12 +10924,12 @@ fn plan_item_destinations(
                 )
         };
 
+        let owner_root = dp.owner_root;
         let slot_base_planned = planned_target_root(&slot_base_dir).unwrap_or(slot_base_dir);
         let rel_str = rel_inside_slot.to_string_lossy().replace('\\', "/");
 
-        // Validate containment, symlinks, and traversal BEFORE any file reads.
-        let validated_dest =
-            resolve_safe_dest_validate(project_root_canonical, &slot_base_planned, &rel_str)?;
+        // Validate containment, symlinks, and traversal against the owning member root BEFORE any file reads.
+        let validated_dest = resolve_safe_dest_validate(&owner_root, &slot_base_planned, &rel_str)?;
         let planned_dest = if let (Some(parent), Some(file_name)) =
             (validated_dest.parent(), validated_dest.file_name())
         {
@@ -7907,24 +10938,28 @@ fn plan_item_destinations(
         } else {
             planned_target_root(&validated_dest)?
         };
-        validate_source_delivery_namespace(project_root_canonical, &planned_dest)?;
+        validate_source_delivery_namespace(&owner_root, &planned_dest)?;
 
-        let display_rel = planned_dest
-            .strip_prefix(project_root_canonical)
-            .unwrap_or(&planned_dest)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let display_rel = workspace_routing.display_path(project_root_canonical, &planned_dest);
 
         portability_pairs.push((dp.file.path.clone(), display_rel.clone()));
 
         let dedup_key = portable_destination_identity(&planned_dest);
-        if !seen_destinations.insert(dedup_key) {
+        if let Some(&existing_idx) = seen_destinations.get(&dedup_key) {
+            let existing = &planned[existing_idx];
+            if existing.content == dp.content
+                && existing.slot == dp.slot
+                && existing.dest_path == planned_dest
+            {
+                continue;
+            }
             return Err(LpmError::SourcePackage(format!(
                 "shadcn item '{}' maps multiple files to '{}'",
                 lpm_common::sanitize_terminal_inline(&item.name),
                 lpm_common::sanitize_terminal_inline(&display_rel)
             )));
         }
+        seen_destinations.insert(dedup_key, planned.len());
 
         // Only record `slotPaths` for files whose slot directory was NOT
         // overridden by `--path` (implicit `--path` files already restore from
@@ -7938,7 +10973,7 @@ fn plan_item_destinations(
             .is_some_and(|s| !s.is_empty());
         if dp.slot != DestinationSlot::Root
             && (explicit_target_path.is_none() || has_explicit_target)
-            && let Ok(slot_rel) = slot_base_planned.strip_prefix(project_root_canonical)
+            && let Ok(slot_rel) = slot_base_planned.strip_prefix(&owner_root)
         {
             let slot_rel_buf = if slot_rel.as_os_str().is_empty() {
                 PathBuf::from(".")
@@ -7959,12 +10994,13 @@ fn plan_item_destinations(
             display_rel,
             content: dp.content.to_string(),
             is_js_ts,
+            owner_root,
         });
     }
 
     ensure_portable_destinations(&portability_pairs)?;
 
-    Ok((planned, used_slots))
+    Ok((planned, used_slots, plan_warnings))
 }
 
 /// Parses `dependencies` and `devDependencies` from a shadcn `RegistryItem`
@@ -8025,34 +11061,73 @@ fn collect_shadcn_dependencies_with_policy(
     Ok(deps)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "destination planning threads project context, workspace routing, and warning sink"
+)]
 fn resolve_file_destination(
     project_root_canonical: &Path,
     project_ctx: &ProjectAddContext,
+    workspace_routing: &super::workspace::WorkspaceRoutingTable,
     item: &RegistryItem,
     file: &RegistryItemFile,
     explicit_target_path: Option<&Path>,
     remembered_slot_paths: Option<&BTreeMap<String, PathBuf>>,
-) -> Result<(DestinationSlot, PathBuf, PathBuf), LpmError> {
+    warnings: &mut Vec<String>,
+) -> Result<Option<(DestinationSlot, PathBuf, PathBuf, PathBuf)>, LpmError> {
     let target = file
         .target
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if let Some(target_raw) = target {
-        return resolve_explicit_file_target(
-            project_root_canonical,
-            project_ctx,
-            item,
-            target_raw,
-            explicit_target_path,
-            remembered_slot_paths,
-        );
-    }
-
     let effective_type = match file.file_type {
         RegistryItemType::Unknown => &item.item_type,
         _ => &file.file_type,
     };
+
+    // Route or skip framework-specific `registry:page` targets BEFORE generic
+    // explicit-target resolution so Vite/Astro/TanStack/Laravel projects never
+    // receive unused Next.js `app/.../page.tsx` files, while React Router maps
+    // them into `app/routes/<route>.tsx`.
+    if *effective_type == RegistryItemType::Page && !target.is_some_and(|t| t.starts_with("~/")) {
+        match project_ctx.framework.as_str() {
+            "react-router" => {
+                let raw_page = target.unwrap_or(&file.path);
+                let route_rel = map_page_to_react_router_route(raw_page, &item.name)?;
+                return Ok(Some((
+                    DestinationSlot::Root,
+                    project_root_canonical.to_path_buf(),
+                    project_root_canonical.to_path_buf(),
+                    route_rel,
+                )));
+            }
+            "vite" | "astro" | "tanstack-start" | "laravel" | "remix" => {
+                let shown = target.unwrap_or(&file.path);
+                warnings.push(format!(
+                    "skipped framework-specific page '{}' from '{}' in {} project",
+                    lpm_common::sanitize_terminal_inline(shown),
+                    lpm_common::sanitize_terminal_inline(&item.name),
+                    project_ctx.framework
+                ));
+                return Ok(None);
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(target_raw) = target {
+        return resolve_explicit_file_target(
+            project_root_canonical,
+            project_ctx,
+            workspace_routing,
+            item,
+            target_raw,
+            explicit_target_path,
+            remembered_slot_paths,
+        )
+        .map(Some);
+    }
+
     if *effective_type == RegistryItemType::File {
         return Err(LpmError::SourcePackage(format!(
             "shadcn item '{}' file '{}' has type 'registry:file' without a 'target' path",
@@ -8065,22 +11140,24 @@ fn resolve_file_destination(
     let stripped_rel =
         strip_registry_prefix(&file.path, slot, effective_type, project_root_canonical)?;
 
-    let slot_dir = if let Some(override_path) = explicit_target_path {
-        if slot == DestinationSlot::Root || override_path == Path::new(".") {
+    let has_explicit_add_path = slot != DestinationSlot::Root
+        && project_ctx
+            .add_paths
+            .as_ref()
+            .and_then(|p| p.get(slot.as_str()))
+            .is_some();
+
+    let (owner_root, slot_dir) = if let Some(override_path) = explicit_target_path {
+        let dir = if slot == DestinationSlot::Root || override_path == Path::new(".") {
             project_root_canonical.to_path_buf()
         } else {
             project_root_canonical.join(override_path)
-        }
-    } else if slot != DestinationSlot::Root
-        && let Some(remembered) = remembered_slot_paths.and_then(|s| s.get(slot.as_str()))
-    {
-        if remembered == Path::new(".") {
-            project_root_canonical.to_path_buf()
-        } else {
-            project_root_canonical.join(remembered)
-        }
-    } else {
-        resolve_slot_dir_with_tsconfig(
+        };
+        (project_root_canonical.to_path_buf(), dir)
+    } else if has_explicit_add_path {
+        // Explicit `[add.paths]` overrides cross-member aliases without
+        // failing on an overridden alias.
+        let dir = resolve_slot_dir_with_tsconfig(
             project_root_canonical,
             slot,
             project_ctx.add_paths.as_ref(),
@@ -8088,20 +11165,89 @@ fn resolve_file_destination(
             project_ctx.tsconfig.as_ref(),
             &project_ctx.framework,
             &project_ctx.default_js_install_dir,
-        )
+        );
+        (project_root_canonical.to_path_buf(), dir)
+    } else if slot != DestinationSlot::Root
+        && let Some(ws_slot) = workspace_routing.check_slot(slot)?
+    {
+        (ws_slot.member_root.clone(), ws_slot.abs_dir.clone())
+    } else if slot != DestinationSlot::Root
+        && let Some(remembered) = remembered_slot_paths.and_then(|s| s.get(slot.as_str()))
+    {
+        let dir = if remembered == Path::new(".") {
+            project_root_canonical.to_path_buf()
+        } else {
+            project_root_canonical.join(remembered)
+        };
+        (project_root_canonical.to_path_buf(), dir)
+    } else {
+        let dir = resolve_slot_dir_with_tsconfig(
+            project_root_canonical,
+            slot,
+            project_ctx.add_paths.as_ref(),
+            project_ctx.components_json.as_ref(),
+            project_ctx.tsconfig.as_ref(),
+            &project_ctx.framework,
+            &project_ctx.default_js_install_dir,
+        );
+        (project_root_canonical.to_path_buf(), dir)
     };
 
-    Ok((slot, slot_dir, stripped_rel))
+    Ok(Some((slot, owner_root, slot_dir, stripped_rel)))
+}
+
+fn map_page_to_react_router_route(raw_page: &str, item_name: &str) -> Result<PathBuf, LpmError> {
+    let clean = validate_relative_file_path(raw_page, item_name)?;
+    let ext = clean
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .unwrap_or("tsx");
+    let parts: Vec<&str> = clean
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    let mut route_parts: Vec<&str> = Vec::new();
+    let start_idx = parts
+        .iter()
+        .rposition(|&s| s == "app" || s == "pages" || s == "blocks")
+        .map_or(0, |idx| idx + 1);
+    for (offset, &seg) in parts[start_idx..].iter().enumerate() {
+        let is_last = start_idx + offset + 1 == parts.len();
+        if is_last {
+            let stem = Path::new(seg)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(seg);
+            if stem != "page" && stem != "index" {
+                route_parts.push(stem);
+            }
+        } else {
+            route_parts.push(seg);
+        }
+    }
+    let route_name = if route_parts.is_empty() {
+        "home".to_string()
+    } else {
+        route_parts.join(".")
+    };
+    Ok(PathBuf::from("app")
+        .join("routes")
+        .join(format!("{route_name}.{ext}")))
 }
 
 fn resolve_explicit_file_target(
     project_root_canonical: &Path,
     project_ctx: &ProjectAddContext,
+    workspace_routing: &super::workspace::WorkspaceRoutingTable,
     item: &RegistryItem,
     target_raw: &str,
     explicit_target_path: Option<&Path>,
     remembered_slot_paths: Option<&BTreeMap<String, PathBuf>>,
-) -> Result<(DestinationSlot, PathBuf, PathBuf), LpmError> {
+) -> Result<(DestinationSlot, PathBuf, PathBuf, PathBuf), LpmError> {
     let fallback_dir = explicit_target_path.map_or_else(
         || project_ctx.default_js_install_dir.clone(),
         |p| {
@@ -8130,31 +11276,57 @@ fn resolve_explicit_file_target(
     };
 
     let mut rel = validate_relative_file_path(remainder, &item.name)?;
-    // Next.js `src/` apps: a plain `app/...` or `pages/...` target (without
-    // explicit `~/`) routes into `src/app/...` or `src/pages/...` when those
-    // directories exist.
+    // Ordinary explicit targets (without explicit `~/`) follow the project's
+    // source root (`src/` in Vite/Astro/TanStack/Next-with-src, `resources/js/`
+    // in Laravel) without doubling an existing prefix, while preserving root
+    // Next.js `app/` or `pages/` directories when `src/app/` (`src/pages/`)
+    // does not exist.
     if slot == DestinationSlot::Root && !explicit_tilde {
         let first = rel.components().next().and_then(|c| match c {
             Component::Normal(s) => s.to_str(),
             _ => None,
         });
-        if (first == Some("app") && project_root_canonical.join("src/app").is_dir())
+        let has_root_app_only = first == Some("app")
+            && project_root_canonical.join("app").is_dir()
+            && !project_root_canonical.join("src/app").is_dir();
+        let has_root_pages_only = first == Some("pages")
+            && project_root_canonical.join("pages").is_dir()
+            && !project_root_canonical.join("src/pages").is_dir();
+        let source_prefix: Option<&Path> = if has_root_app_only || has_root_pages_only {
+            None
+        } else if (first == Some("app") && project_root_canonical.join("src/app").is_dir())
             || (first == Some("pages") && project_root_canonical.join("src/pages").is_dir())
         {
-            rel = PathBuf::from("src").join(rel);
+            Some(Path::new("src"))
+        } else if matches!(
+            project_ctx.source_root.as_deref(),
+            Some(p) if p == Path::new("src") || p == Path::new("resources/js")
+        ) {
+            project_ctx.source_root.as_deref()
+        } else {
+            None
+        };
+        if let Some(prefix) = source_prefix
+            && !rel.starts_with(prefix)
+        {
+            rel = prefix.join(rel);
         }
     }
 
-    let base_dir = if slot == DestinationSlot::Root {
-        project_root_canonical.to_path_buf()
-    } else if let Some(remembered) = remembered_slot_paths.and_then(|s| s.get(slot.as_str())) {
-        if remembered == Path::new(".") {
-            project_root_canonical.to_path_buf()
-        } else {
-            project_root_canonical.join(remembered)
-        }
-    } else {
-        resolve_slot_dir_with_tsconfig(
+    let has_explicit_add_path = slot != DestinationSlot::Root
+        && project_ctx
+            .add_paths
+            .as_ref()
+            .and_then(|p| p.get(slot.as_str()))
+            .is_some();
+
+    let (owner_root, base_dir) = if slot == DestinationSlot::Root {
+        (
+            project_root_canonical.to_path_buf(),
+            project_root_canonical.to_path_buf(),
+        )
+    } else if has_explicit_add_path {
+        let dir = resolve_slot_dir_with_tsconfig(
             project_root_canonical,
             slot,
             project_ctx.add_paths.as_ref(),
@@ -8162,10 +11334,31 @@ fn resolve_explicit_file_target(
             project_ctx.tsconfig.as_ref(),
             &project_ctx.framework,
             &fallback_dir,
-        )
+        );
+        (project_root_canonical.to_path_buf(), dir)
+    } else if let Some(ws_slot) = workspace_routing.check_slot(slot)? {
+        (ws_slot.member_root.clone(), ws_slot.abs_dir.clone())
+    } else if let Some(remembered) = remembered_slot_paths.and_then(|s| s.get(slot.as_str())) {
+        let dir = if remembered == Path::new(".") {
+            project_root_canonical.to_path_buf()
+        } else {
+            project_root_canonical.join(remembered)
+        };
+        (project_root_canonical.to_path_buf(), dir)
+    } else {
+        let dir = resolve_slot_dir_with_tsconfig(
+            project_root_canonical,
+            slot,
+            project_ctx.add_paths.as_ref(),
+            project_ctx.components_json.as_ref(),
+            project_ctx.tsconfig.as_ref(),
+            &project_ctx.framework,
+            &fallback_dir,
+        );
+        (project_root_canonical.to_path_buf(), dir)
     };
 
-    Ok((slot, base_dir, rel))
+    Ok((slot, owner_root, base_dir, rel))
 }
 
 fn slot_for_registry_type(ty: &RegistryItemType) -> DestinationSlot {
@@ -8197,34 +11390,64 @@ fn strip_registry_prefix(
         })
         .collect();
 
-    // Strip leading `registry/<style>/...` or `src/...` or `<slot>/...` prefixes.
     let mut slice: &[&str] = &parts[..];
-    if slice.len() >= 4 && slice[0] == "registry" {
-        let third = slice[2];
-        if matches!(
-            third,
-            "ui" | "components" | "hooks" | "lib" | "blocks" | "examples"
-        ) {
-            slice = &slice[3..];
-        } else {
-            slice = &slice[2..];
-        }
-    } else if slice.len() >= 3 && slice[0] == "registry" {
-        slice = &slice[2..];
-    } else if slice.len() >= 2 && slice[0] == "src" {
-        slice = &slice[1..];
-    }
+    // For slotted registry files, take the suffix following the FIRST matching
+    // slot directory segment so nested subdirectories sharing the slot name
+    // (such as `components/editor/components/toolbar.tsx`) keep their full
+    // nested path while arbitrary registry prefixes (`src/registry/ui/`,
+    // `registry/default/clients/react/lib/`, `registry/new-york-v4/blocks/login-01/components/`)
+    // are still discarded.
+    let matched_first_slot = if slot != DestinationSlot::Root && parts.len() >= 2 {
+        let parent_dirs = &parts[..parts.len() - 1];
+        parent_dirs
+            .iter()
+            .position(|&seg| matches_slot_dir_name(seg, slot))
+    } else {
+        None
+    };
 
-    // For `registry:ui`, strip `components/ui/...` or `ui/...` so files never
-    // double-nest into `components/ui/components/ui/...`.
-    if slot == DestinationSlot::Ui
-        && slice.len() >= 3
-        && slice[0] == "components"
-        && slice[1] == "ui"
-    {
-        slice = &slice[2..];
-    } else if slice.len() >= 2 && matches_slot_dir_name(slice[0], slot) {
-        slice = &slice[1..];
+    if let Some(first_slot_idx) = matched_first_slot {
+        slice = &parts[first_slot_idx + 1..];
+    } else {
+        // Strip leading `registry/<style>/...` or `src/...` prefixes when no
+        // matching slot directory segment appeared in the source path.
+        if slice.len() >= 4 && slice[0] == "registry" {
+            let third = slice[2];
+            if matches!(
+                third,
+                "ui" | "components"
+                    | "hooks"
+                    | "lib"
+                    | "blocks"
+                    | "examples"
+                    | "base-ui"
+                    | "radix-ui"
+            ) {
+                slice = &slice[3..];
+            } else {
+                slice = &slice[2..];
+            }
+        } else if slice.len() >= 3 && slice[0] == "registry" {
+            slice = &slice[2..];
+        } else if slice.len() >= 2 && slice[0] == "src" {
+            slice = &slice[1..];
+        }
+
+        if slice.len() >= 2 && matches!(slice[0], "base-ui" | "radix-ui") {
+            slice = &slice[1..];
+        }
+
+        // For `registry:ui`, strip `components/ui/...` or `ui/...` so files never
+        // double-nest into `components/ui/components/ui/...`.
+        if slot == DestinationSlot::Ui
+            && slice.len() >= 3
+            && slice[0] == "components"
+            && slice[1] == "ui"
+        {
+            slice = &slice[2..];
+        } else if slice.len() >= 2 && matches_slot_dir_name(slice[0], slot) {
+            slice = &slice[1..];
+        }
     }
 
     let mut out = PathBuf::new();
@@ -8252,10 +11475,28 @@ fn matches_slot_dir_name(segment: &str, slot: DestinationSlot) -> bool {
         DestinationSlot::Components => segment == "components",
         DestinationSlot::Hooks => segment == "hooks",
         DestinationSlot::Lib => segment == "lib",
-        DestinationSlot::Utils => segment == "utils",
+        DestinationSlot::Utils => segment == "utils" || segment == "lib",
         DestinationSlot::Styles => segment == "styles",
         DestinationSlot::Root => false,
     }
+}
+
+/// Normalizes a registry item's source `path` identifier. Permits a single
+/// leading `/` (registry-root notation) ONLY when an independently validated
+/// explicit `target` determines the destination path; continues rejecting `//`,
+/// backslashes, traversal, drive prefixes, and empty paths.
+fn normalize_registry_source_path(
+    raw: &str,
+    item_name: &str,
+    has_explicit_target: bool,
+) -> Result<PathBuf, LpmError> {
+    if has_explicit_target
+        && let Some(stripped) = raw.strip_prefix('/')
+        && !stripped.starts_with('/')
+    {
+        return validate_relative_file_path(stripped, item_name);
+    }
+    validate_relative_file_path(raw, item_name)
 }
 
 fn validate_relative_file_path(raw: &str, item_name: &str) -> Result<PathBuf, LpmError> {
@@ -8889,28 +12130,71 @@ impl GraphImportContext {
                         preserved_ext,
                     ));
                 }
-                // Handle any third-party `@/registry/<ns>/...` or `~/registry/<ns>/...`
-                // import in O(1) without expanding the prefix table per namespace.
+                // Handle any third-party `@/registry/<...>/<slot>/...` or
+                // `~/registry/<...>/<slot>/...` import with a bounded
+                // segment-aware scan (no Cartesian prefix expansion).
                 if let Some(after_reg) = specifier
                     .strip_prefix("@/registry/")
                     .or_else(|| specifier.strip_prefix("~/registry/"))
-                    && let Some((ns, rest)) = after_reg.split_once('/')
-                    && !ns.is_empty()
                 {
+                    let segments: Vec<&str> = after_reg.split('/').take(12).collect();
+                    let rest_candidates: Vec<&str> = {
+                        let mut cands = Vec::new();
+                        if let Some((ns, rest)) = after_reg.split_once('/')
+                            && !ns.is_empty()
+                        {
+                            cands.push(rest);
+                        }
+                        // Bounded scan for nested prefixes like `bases/base/ui/separator`
+                        // or `clients/react/lib/supabase/client`.
+                        let mut byte_off = 0usize;
+                        for (idx, seg) in segments.iter().enumerate() {
+                            if idx > 0 && idx < 8 {
+                                let tail = &after_reg[byte_off..];
+                                if matches!(*seg, "ui" | "components" | "hooks" | "lib")
+                                    && !cands.contains(&tail)
+                                {
+                                    cands.push(tail);
+                                }
+                            }
+                            byte_off += seg.len() + 1;
+                            if byte_off >= after_reg.len() {
+                                break;
+                            }
+                        }
+                        cands
+                    };
+
                     // Always consult in-graph exact file targets FIRST so custom
                     // `--path` / `[add.paths]` destinations take precedence over
                     // default `buyer_*` aliases for arbitrary registry namespaces.
-                    let rest_key = format!("@/{rest}");
-                    if let Some((target_dest, preserve_index, preserved_ext)) =
-                        self.lookup_exact_target(item_idx, &rest_key)
-                    {
-                        return Some(self.buyer_specifier_for_dest(
-                            from_dest_path,
-                            target_dest,
-                            preserve_index,
-                            preserved_ext,
-                        ));
+                    for &rest in &rest_candidates {
+                        let rest_key = format!("@/{rest}");
+                        if let Some((target_dest, preserve_index, preserved_ext)) =
+                            self.lookup_exact_target(item_idx, &rest_key)
+                        {
+                            return Some(self.buyer_specifier_for_dest(
+                                from_dest_path,
+                                target_dest,
+                                preserve_index,
+                                preserved_ext,
+                            ));
+                        }
+                        if let Some(ui_sub) = rest.strip_prefix("ui/") {
+                            let comp_ui_key = format!("@/components/ui/{ui_sub}");
+                            if let Some((target_dest, preserve_index, preserved_ext)) =
+                                self.lookup_exact_target(item_idx, &comp_ui_key)
+                            {
+                                return Some(self.buyer_specifier_for_dest(
+                                    from_dest_path,
+                                    target_dest,
+                                    preserve_index,
+                                    preserved_ext,
+                                ));
+                            }
+                        }
                     }
+
                     let format_fallback = |prefix: &str, sub: &str| {
                         if sub.is_empty() {
                             format!("{prefix}/index")
@@ -8925,31 +12209,6 @@ impl GraphImportContext {
                             format!("{prefix}/{sub}")
                         }
                     };
-                    let (rest_no_ext, rest_ext) = split_js_ts_extension(rest);
-                    if rest_no_ext == "lib/utils" {
-                        return Some(match rest_ext {
-                            Some(ext) => format_utils_alias_with_ext(
-                                &self.buyer_utils,
-                                self.utils_alias_is_exact,
-                                self.utils_can_import_bare,
-                                ext,
-                            ),
-                            None if !self.utils_can_import_bare => {
-                                format!("{}/index", self.buyer_utils)
-                            }
-                            None => self.buyer_utils.clone(),
-                        });
-                    }
-                    if let Some(sub) = rest.strip_prefix("lib/utils/") {
-                        let (sub_no_ext, _) = split_js_ts_extension(sub);
-                        if sub_no_ext == "index"
-                            && (self.utils_alias_is_exact
-                                || split_js_ts_extension(&self.buyer_utils).1.is_some())
-                        {
-                            return Some(self.buyer_utils.clone());
-                        }
-                        return Some(format_fallback(&self.buyer_utils, sub));
-                    }
                     let barrel_for = |alias: &str, can_bare: bool| {
                         if can_bare {
                             alias.to_string()
@@ -8957,38 +12216,70 @@ impl GraphImportContext {
                             format!("{alias}/index")
                         }
                     };
-                    match rest {
-                        "ui" | "components/ui" => {
-                            return Some(barrel_for(&self.buyer_ui, self.buyer_ui_can_bare));
+                    // Prefer the last matching slot segment (e.g. `bases/base/ui/separator`
+                    // or `blocks/login/components/form`).
+                    for &rest in rest_candidates.iter().rev() {
+                        let (rest_no_ext, rest_ext) = split_js_ts_extension(rest);
+                        if rest_no_ext == "lib/utils" {
+                            return Some(match rest_ext {
+                                Some(ext) => format_utils_alias_with_ext(
+                                    &self.buyer_utils,
+                                    self.utils_alias_is_exact,
+                                    self.utils_can_import_bare,
+                                    ext,
+                                ),
+                                None if !self.utils_can_import_bare => {
+                                    format!("{}/index", self.buyer_utils)
+                                }
+                                None => self.buyer_utils.clone(),
+                            });
                         }
-                        "components" => {
-                            return Some(barrel_for(
-                                &self.buyer_components,
-                                self.buyer_components_can_bare,
-                            ));
+                        if let Some(sub) = rest.strip_prefix("lib/utils/") {
+                            let (sub_no_ext, _) = split_js_ts_extension(sub);
+                            if sub_no_ext == "index"
+                                && (self.utils_alias_is_exact
+                                    || split_js_ts_extension(&self.buyer_utils).1.is_some())
+                            {
+                                return Some(self.buyer_utils.clone());
+                            }
+                            return Some(format_fallback(&self.buyer_utils, sub));
                         }
-                        "hooks" => {
-                            return Some(barrel_for(&self.buyer_hooks, self.buyer_hooks_can_bare));
+                        match rest {
+                            "ui" | "components/ui" => {
+                                return Some(barrel_for(&self.buyer_ui, self.buyer_ui_can_bare));
+                            }
+                            "components" => {
+                                return Some(barrel_for(
+                                    &self.buyer_components,
+                                    self.buyer_components_can_bare,
+                                ));
+                            }
+                            "hooks" => {
+                                return Some(barrel_for(
+                                    &self.buyer_hooks,
+                                    self.buyer_hooks_can_bare,
+                                ));
+                            }
+                            "lib" => {
+                                return Some(barrel_for(&self.buyer_lib, self.buyer_lib_can_bare));
+                            }
+                            _ => {}
                         }
-                        "lib" => {
-                            return Some(barrel_for(&self.buyer_lib, self.buyer_lib_can_bare));
+                        if let Some(sub) = rest.strip_prefix("ui/") {
+                            return Some(format_fallback(&self.buyer_ui, sub));
                         }
-                        _ => {}
-                    }
-                    if let Some(sub) = rest.strip_prefix("ui/") {
-                        return Some(format_fallback(&self.buyer_ui, sub));
-                    }
-                    if let Some(sub) = rest.strip_prefix("components/ui/") {
-                        return Some(format_fallback(&self.buyer_ui, sub));
-                    }
-                    if let Some(sub) = rest.strip_prefix("components/") {
-                        return Some(format_fallback(&self.buyer_components, sub));
-                    }
-                    if let Some(sub) = rest.strip_prefix("hooks/") {
-                        return Some(format_fallback(&self.buyer_hooks, sub));
-                    }
-                    if let Some(sub) = rest.strip_prefix("lib/") {
-                        return Some(format_fallback(&self.buyer_lib, sub));
+                        if let Some(sub) = rest.strip_prefix("components/ui/") {
+                            return Some(format_fallback(&self.buyer_ui, sub));
+                        }
+                        if let Some(sub) = rest.strip_prefix("components/") {
+                            return Some(format_fallback(&self.buyer_components, sub));
+                        }
+                        if let Some(sub) = rest.strip_prefix("hooks/") {
+                            return Some(format_fallback(&self.buyer_hooks, sub));
+                        }
+                        if let Some(sub) = rest.strip_prefix("lib/") {
+                            return Some(format_fallback(&self.buyer_lib, sub));
+                        }
                     }
                 }
                 if !self.buyer_ui_can_bare
@@ -9155,6 +12446,7 @@ impl GraphImportContext {
 fn build_graph_import_context(
     project_root_canonical: &Path,
     project_ctx: &ProjectAddContext,
+    workspace_routing: &super::workspace::WorkspaceRoutingTable,
     planned_items: &[PlannedShadcnItem],
     alias_override: Option<&str>,
 ) -> GraphImportContext {
@@ -9280,6 +12572,13 @@ fn build_graph_import_context(
         alias_matches_dir.then_some((planned, alias, can_import_bare))
     })
     .collect();
+    for (&slot, ws_slot) in &workspace_routing.slot_targets {
+        if slot != DestinationSlot::Utils {
+            let planned =
+                planned_target_root(&ws_slot.abs_dir).unwrap_or_else(|_| ws_slot.abs_dir.clone());
+            slot_alias_dirs.push((planned, ws_slot.alias.clone(), true));
+        }
+    }
     slot_alias_dirs.sort_by_key(|a| std::cmp::Reverse(a.0.components().count()));
 
     let buyer_ui_can_bare = alias_can_import_bare(&buyer_ui, tsconfig);
@@ -9288,18 +12587,29 @@ fn build_graph_import_context(
     let buyer_lib_can_bare = alias_can_import_bare(&buyer_lib, tsconfig);
     let utils_can_import_bare = alias_can_import_bare(&buyer_utils, tsconfig);
 
-    let utils_file_alias = crate::commands::add::slots::resolve_alias_to_project_path(
-        project_root_canonical,
-        &buyer_utils,
-        tsconfig,
-    )
-    .map(|rel| {
-        let abs = project_root_canonical.join(rel);
-        (
-            planned_target_root(&abs).unwrap_or(abs),
-            buyer_utils.clone(),
-        )
-    });
+    let utils_file_alias = workspace_routing
+        .slot_target(DestinationSlot::Utils)
+        .map(|ws_utils| {
+            let abs = ws_utils.member_root.join(&ws_utils.exact_rel_in_member);
+            (
+                planned_target_root(&abs).unwrap_or(abs),
+                ws_utils.alias.clone(),
+            )
+        })
+        .or_else(|| {
+            crate::commands::add::slots::resolve_alias_to_project_path(
+                project_root_canonical,
+                &buyer_utils,
+                tsconfig,
+            )
+            .map(|rel| {
+                let abs = project_root_canonical.join(rel);
+                (
+                    planned_target_root(&abs).unwrap_or(abs),
+                    buyer_utils.clone(),
+                )
+            })
+        });
     let utils_alias_is_exact = (!buyer_utils.contains('/') && buyer_utils.starts_with('#'))
         || tsconfig.is_some_and(|cfg| {
             cfg.paths
@@ -12870,6 +16180,10 @@ fn find_unresolved_registry_imports(content: &str) -> Vec<String> {
         "'@/registry/",
         "\"~/registry/",
         "'~/registry/",
+        "\"@/app/(create)/components/icon-placeholder",
+        "'@/app/(create)/components/icon-placeholder",
+        "\"~/app/(create)/components/icon-placeholder",
+        "'~/app/(create)/components/icon-placeholder",
     ] {
         let quote = needle.chars().next().unwrap_or('"');
         let mut rest = content;
@@ -12884,6 +16198,59 @@ fn find_unresolved_registry_imports(content: &str) -> Vec<String> {
         }
     }
     found
+}
+
+fn read_declared_project_dependencies(project_dir: &Path) -> HashSet<String> {
+    let mut declared = HashSet::new();
+    let pkg_path = project_dir.join("package.json");
+    if let Ok(raw) =
+        lpm_common::read_text_file_capped(&pkg_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+        && let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        for section in [
+            "dependencies",
+            "devDependencies",
+            "peerDependencies",
+            "optionalDependencies",
+        ] {
+            if let Some(obj) = doc.get(section).and_then(serde_json::Value::as_object) {
+                declared.extend(obj.keys().cloned());
+            }
+        }
+    }
+    declared
+}
+
+fn module_exists_on_disk_or_graph(base: &Path, delivered: &HashSet<PathBuf>) -> bool {
+    const EXTS: &[&str] = &[
+        "", ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs",
+    ];
+    let base_str = base.to_string_lossy();
+    for ext in EXTS {
+        let candidate = PathBuf::from(format!("{base_str}{ext}"));
+        if candidate.is_file() || delivered.contains(&candidate) {
+            return true;
+        }
+        if !ext.is_empty() {
+            let index_cand = base.join(format!("index{ext}"));
+            if index_cand.is_file() || delivered.contains(&index_cand) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_js_ts_import_specifiers(content: &str) -> Vec<String> {
+    let mut specifiers = Vec::new();
+    let empty_prefixes = crate::import_rewriter::CompiledPrefixRewriter::new(Vec::new());
+    let _ = empty_prefixes.rewrite_with_exact_resolver(content, |spec| {
+        if !spec.is_empty() {
+            specifiers.push(spec.to_string());
+        }
+        None
+    });
+    specifiers
 }
 
 fn is_js_ts_path(path: &Path) -> bool {

@@ -5,6 +5,7 @@
 pub mod edges;
 pub mod phantom;
 pub mod scanner;
+pub mod source_transform;
 
 pub use edges::{
     DiscoveredSymlink, EdgeResolutionVia, EdgeScanOptions, MemberEdgeScan, ModuleEdge,

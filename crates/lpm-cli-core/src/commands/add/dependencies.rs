@@ -11,6 +11,7 @@ pub(super) struct DependencyRequirement {
     pub spec: String,
     pub section: String,
     pub inserted: bool,
+    pub created_section: bool,
 }
 
 /// Whether an add wrote a new package.json entry or changed one.
@@ -655,6 +656,11 @@ pub(super) async fn handle_dependencies(
         let object = doc.as_object_mut().ok_or_else(|| {
             LpmError::PackageJson("package.json root must be a JSON object".to_string())
         })?;
+        let preexisting_sections: HashSet<&'static str> = ["dependencies", "devDependencies"]
+            .into_iter()
+            .filter(|&section| object.contains_key(section))
+            .collect();
+        let mut emptied_created_sections: HashSet<String> = HashSet::new();
         let mut doc_mutated = false;
         for entry in planned {
             match entry {
@@ -668,6 +674,7 @@ pub(super) async fn handle_dependencies(
                         spec,
                         section,
                         inserted: false,
+                        created_section: false,
                     });
                 }
                 PlannedEntry::UpdateOwned {
@@ -678,6 +685,10 @@ pub(super) async fn handle_dependencies(
                     shared,
                 } => {
                     let (name, desired_spec) = &decisions[decision_index];
+                    let prev_created_section = ownership
+                        .owned
+                        .get(name)
+                        .is_some_and(|o| o.created_section && o.section == section);
                     if shared && (section != desired_section || previous_spec != *desired_spec) {
                         moved.push(MovedDependency {
                             name: name.clone(),
@@ -685,12 +696,15 @@ pub(super) async fn handle_dependencies(
                             section: desired_section,
                         });
                     }
-                    if section != desired_section {
+                    let created_section = if section != desired_section {
                         object
                             .get_mut(&section)
                             .and_then(serde_json::Value::as_object_mut)
                             .expect("existing dependency section was validated above")
-                            .remove(name);
+                            .shift_remove(name);
+                        if prev_created_section {
+                            emptied_created_sections.insert(section.clone());
+                        }
                         dependency_section(object, desired_section)?.insert(
                             name.clone(),
                             serde_json::Value::String(desired_spec.clone()),
@@ -702,28 +716,33 @@ pub(super) async fn handle_dependencies(
                             section: desired_section,
                             change: DependencyChange::Updated,
                         });
-                    } else if previous_spec != *desired_spec {
-                        object
-                            .get_mut(&section)
-                            .and_then(serde_json::Value::as_object_mut)
-                            .expect("existing dependency section was validated above")
-                            .insert(
-                                name.clone(),
-                                serde_json::Value::String(desired_spec.clone()),
-                            );
-                        doc_mutated = true;
-                        written.push(WrittenDependency {
-                            name: name.clone(),
-                            spec: desired_spec.clone(),
-                            section: desired_section,
-                            change: DependencyChange::Updated,
-                        });
-                    }
+                        !preexisting_sections.contains(desired_section)
+                    } else {
+                        if previous_spec != *desired_spec {
+                            object
+                                .get_mut(&section)
+                                .and_then(serde_json::Value::as_object_mut)
+                                .expect("existing dependency section was validated above")
+                                .insert(
+                                    name.clone(),
+                                    serde_json::Value::String(desired_spec.clone()),
+                                );
+                            doc_mutated = true;
+                            written.push(WrittenDependency {
+                                name: name.clone(),
+                                spec: desired_spec.clone(),
+                                section: desired_section,
+                                change: DependencyChange::Updated,
+                            });
+                        }
+                        prev_created_section
+                    };
                     requirements.push(DependencyRequirement {
                         name: name.clone(),
                         spec: desired_spec.clone(),
                         section: desired_section.to_string(),
                         inserted: true,
+                        created_section,
                     });
                 }
                 PlannedEntry::Promote { name, spec } => {
@@ -731,7 +750,7 @@ pub(super) async fn handle_dependencies(
                         .get_mut("devDependencies")
                         .and_then(serde_json::Value::as_object_mut)
                         .expect("the promoted entry was found in devDependencies")
-                        .remove(&name);
+                        .shift_remove(&name);
                     dependency_section(object, "dependencies")?
                         .insert(name.clone(), serde_json::Value::String(spec.clone()));
                     doc_mutated = true;
@@ -751,6 +770,7 @@ pub(super) async fn handle_dependencies(
                         spec,
                         section: "dependencies".to_string(),
                         inserted: false,
+                        created_section: !preexisting_sections.contains("dependencies"),
                     });
                 }
                 PlannedEntry::YieldToProject {
@@ -761,6 +781,13 @@ pub(super) async fn handle_dependencies(
                     kept_spec,
                     shared,
                 } => {
+                    if ownership
+                        .owned
+                        .get(&name)
+                        .is_some_and(|o| o.created_section && o.section == section)
+                    {
+                        emptied_created_sections.insert(section.clone());
+                    }
                     if shared {
                         moved.push(MovedDependency {
                             name: name.clone(),
@@ -772,7 +799,7 @@ pub(super) async fn handle_dependencies(
                         .get_mut(&section)
                         .and_then(serde_json::Value::as_object_mut)
                         .expect("the owned entry was found in its section")
-                        .remove(&name);
+                        .shift_remove(&name);
                     doc_mutated = true;
                     yielded.push(super::plan::RemovedDependency {
                         name: name.clone(),
@@ -784,6 +811,7 @@ pub(super) async fn handle_dependencies(
                         spec: kept_spec,
                         section: kept_section.to_string(),
                         inserted: false,
+                        created_section: false,
                     });
                 }
                 PlannedEntry::InsertNew {
@@ -807,8 +835,19 @@ pub(super) async fn handle_dependencies(
                         spec: desired_spec.clone(),
                         section: section.to_string(),
                         inserted: true,
+                        created_section: !preexisting_sections.contains(section),
                     });
                 }
+            }
+        }
+        for section in emptied_created_sections {
+            if object
+                .get(&section)
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(serde_json::Map::is_empty)
+            {
+                object.shift_remove(&section);
+                doc_mutated = true;
             }
         }
 

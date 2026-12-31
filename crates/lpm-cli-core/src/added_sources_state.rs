@@ -177,6 +177,11 @@ pub struct AddedSourceDependency {
     pub spec: String,
     pub section: String,
     pub inserted: bool,
+    /// Whether LPM created `section` in `package.json` when inserting this
+    /// dependency, so removing the last owned entry can remove the empty
+    /// section while preserving pre-existing empty user sections.
+    #[serde(default, rename = "createdSection", skip_serializing_if = "is_false")]
+    pub created_section: bool,
 }
 
 #[derive(Deserialize)]
@@ -248,14 +253,20 @@ impl AddedSourcesState {
             entry.dependencies = dependencies
                 .into_iter()
                 .map(|(name, mut dependency)| {
-                    if !dependency.inserted
-                        && entry.dependencies.get(&name).is_some_and(|previous| {
-                            previous.inserted
-                                && previous.spec == dependency.spec
-                                && previous.section == dependency.section
-                        })
-                    {
-                        dependency.inserted = true;
+                    if let Some(previous) = entry.dependencies.get(&name) {
+                        if !dependency.inserted
+                            && previous.inserted
+                            && previous.spec == dependency.spec
+                            && previous.section == dependency.section
+                        {
+                            dependency.inserted = true;
+                        }
+                        if !dependency.created_section
+                            && previous.created_section
+                            && previous.section == dependency.section
+                        {
+                            dependency.created_section = true;
+                        }
                     }
                     (name, dependency)
                 })

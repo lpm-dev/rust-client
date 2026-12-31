@@ -1076,12 +1076,12 @@ async fn shadcn_block_rewrites_registry_internal_imports_routes_src_app_and_stri
         "block import should be rewritten out of @/registry/: {page}"
     );
     assert!(
-        page.contains(r#"from "~/components/dashboard/components/app-sidebar""#),
+        page.contains(r#"from "~/components/app-sidebar""#),
         "expected exact block sidebar rewrite, got: {page}"
     );
     assert!(page.contains(r#"from "~/components/ui/badge""#), "{page}");
 
-    let sidebar = project.read_file("src/components/dashboard/components/app-sidebar.tsx");
+    let sidebar = project.read_file("src/components/app-sidebar.tsx");
     assert!(sidebar.contains(r#"from "~/lib/utils""#), "{sidebar}");
 }
 
@@ -1180,7 +1180,7 @@ async fn shadcn_dry_run_matches_real_conflict_skip_and_from_npm_suppresses_shadc
     project.write_file("src/components/ui/btn.tsx", "export const Btn = 'local';\n");
 
     let btn_url = format!("{}/r/btn.json", shadcn_server.uri());
-    // Dry-run with --yes (without --force) must report "skip", matching real delivery.
+    // Dry-run with --yes (without --force) must report "kept_conflict", matching real delivery.
     let dry = lpm(&project)
         .args([
             "add",
@@ -1195,7 +1195,7 @@ async fn shadcn_dry_run_matches_real_conflict_skip_and_from_npm_suppresses_shadc
         .unwrap();
     assert!(dry.status.success());
     let dry_body: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
-    assert_eq!(dry_body["files"][0]["action"], "skip");
+    assert_eq!(dry_body["files"][0]["action"], "kept_conflict");
 
     // Dry-run with --force must report "overwrite".
     let dry_force = lpm(&project)
@@ -14269,8 +14269,8 @@ async fn cascade_missing_delete_and_native_dry_run_shadowing_and_corrupt_dry_run
     assert!(dry_native.status.success());
     let dry_native_json: serde_json::Value = serde_json::from_slice(&dry_native.stdout).unwrap();
     assert_eq!(
-        dry_native_json["files"][0]["action"], "skip",
-        "native dry-run must predict skip when shadowed by higher shadcn layer: {dry_native_json}"
+        dry_native_json["files"][0]["action"], "kept_conflict",
+        "native dry-run must predict kept_conflict when shadowed by higher shadcn layer: {dry_native_json}"
     );
 
     // Part C: Shadcn `--dry-run` fails closed on `u64::MAX` layer overflow and corrupt Overwrite missing originalDigest.
@@ -19506,7 +19506,10 @@ async fn shadcn_backfill_prefix_budget_ranked_detours_create_split_buried_multih
         assert!(dry_mix.status.success());
         let dry_mix_json: serde_json::Value = serde_json::from_slice(&dry_mix.stdout).unwrap();
         assert_eq!(dry_mix_json["items"][0]["files"][0]["action"], "create");
-        assert_eq!(dry_mix_json["items"][1]["files"][0]["action"], "skip");
+        assert_eq!(
+            dry_mix_json["items"][1]["files"][0]["action"],
+            "kept_conflict"
+        );
     }
 }
 
@@ -25141,5 +25144,3668 @@ async fn shadcn_update_three_way_merges_clean_edits_marks_conflicts_and_supports
     assert_eq!(
         project.read_file("src/components/ui/card.tsx"),
         "export const HEADER = 'local-custom';\nexport const BODY = 'v1';\nexport const FOOTER = 'v4-upstream';\n"
+    );
+}
+
+#[tokio::test]
+async fn shadcn_dialog_replaces_icon_placeholders_with_the_configured_library() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/dialog.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "dialog",
+            "type": "registry:ui",
+            "files": [{
+                "path": "registry/base-nova/ui/dialog.tsx",
+                "type": "registry:ui",
+                "content": "import * as React from \"react\"\nimport { IconPlaceholder } from \"@/app/(create)/components/icon-placeholder\"\nexport function DialogClose() {\n  return <button className=\"cn-font-heading text-sm\"><IconPlaceholder lucide=\"XIcon\" tabler=\"IconX\" className=\"size-4\" /></button>\n}\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    project.write_file(
+        "components.json",
+        &serde_json::to_string_pretty(&json!({
+            "style": "base-nova",
+            "tsx": true,
+            "iconLibrary": "tabler",
+            "aliases": {
+                "components": "@/components",
+                "utils": "@/lib/utils",
+                "ui": "@/components/ui",
+                "lib": "@/lib",
+                "hooks": "@/hooks"
+            }
+        }))
+        .unwrap(),
+    );
+
+    let url = format!("{}/r/dialog.json", shadcn_server.uri());
+    let out = lpm(&project)
+        .args([
+            "add",
+            &url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["success"], true);
+    assert_eq!(body["warnings"], json!([]));
+    insta::with_settings!({
+        filters => vec![
+            (r"http://127\.0\.0\.1:\d+", "<SHADCN_URL>"),
+            (r"sha256-[0-9a-f]{64}", "sha256-<DIGEST>"),
+        ]
+    }, {
+        insta::assert_json_snapshot!(body, @r#"
+        {
+          "success": true,
+          "package": {
+            "name": "<SHADCN_URL>/r/dialog.json",
+            "version": "sha256-<DIGEST>",
+            "ecosystem": "js",
+            "source": {
+              "kind": "shadcn",
+              "url": "<SHADCN_URL>/r/dialog.json",
+              "item_digest": "sha256-<DIGEST>"
+            }
+          },
+          "install_path": "src/components",
+          "files_copied": 1,
+          "files_skipped": 0,
+          "files": [
+            {
+              "src": "registry/base-nova/ui/dialog.tsx",
+              "dest": "src/components/ui/dialog.tsx",
+              "action": "create"
+            }
+          ],
+          "dependencies_installed": 0,
+          "warnings": [],
+          "errors": []
+        }
+        "#);
+    });
+
+    let written = project.read_file("src/components/ui/dialog.tsx");
+    assert!(!written.contains("icon-placeholder"), "{written}");
+    assert!(
+        written.contains(r#"from "@tabler/icons-react""#),
+        "{written}"
+    );
+    assert!(
+        written.contains(r#"<IconX className="size-4" />"#),
+        "{written}"
+    );
+    assert!(
+        written.contains(r#"className="font-heading text-sm""#),
+        "{written}"
+    );
+}
+
+#[tokio::test]
+async fn plain_registry_targets_follow_the_project_source_root() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/list.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "list",
+            "type": "registry:ui",
+            "files": [{
+                "path": "index.tsx",
+                "type": "registry:ui",
+                "target": "components/kibo-ui/list/index.tsx",
+                "content": "export const List = () => null;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"vite-app","version":"1.0.0","devDependencies":{"vite":"^8","tailwindcss":"^4"}}"#,
+    );
+    project.write_file("src/main.tsx", "export {};\n");
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    project.write_file(
+        "components.json",
+        r#"{"style":"new-york-v4","tsx":true,"aliases":{"components":"@/components","utils":"@/lib/utils","ui":"@/components/ui","lib":"@/lib","hooks":"@/hooks"}}"#,
+    );
+
+    let url = format!("{}/r/list.json", shadcn_server.uri());
+    lpm(&project)
+        .args(["add", &url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+
+    assert!(project.file_exists("src/components/kibo-ui/list/index.tsx"));
+    assert!(!project.file_exists("components/kibo-ui/list/index.tsx"));
+}
+
+#[tokio::test]
+async fn explicit_root_registry_targets_are_never_prefixed_with_src() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/rootcfg.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "rootcfg",
+            "type": "registry:file",
+            "files": [
+                {
+                    "path": "cfg.ts",
+                    "type": "registry:file",
+                    "target": "~/custom-root.config.ts",
+                    "content": "export default {};\n"
+                },
+                {
+                    "path": "already.ts",
+                    "type": "registry:file",
+                    "target": "src/lib/already.ts",
+                    "content": "export const A = 1;\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"vite-app","version":"1.0.0","devDependencies":{"vite":"^8"}}"#,
+    );
+    project.write_file("src/main.tsx", "export {};\n");
+    write_shadcn_project_configs(&project, json!({}));
+
+    let url = format!("{}/r/rootcfg.json", shadcn_server.uri());
+    lpm(&project)
+        .args(["add", &url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+
+    assert!(project.file_exists("custom-root.config.ts"));
+    assert!(!project.file_exists("src/custom-root.config.ts"));
+    assert!(project.file_exists("src/lib/already.ts"));
+    assert!(!project.file_exists("src/src/lib/already.ts"));
+}
+
+#[tokio::test]
+async fn workspace_ui_alias_routes_components_and_css_to_the_shared_member() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/chip.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "chip",
+            "type": "registry:ui",
+            "cssVars": {
+                "light": { "chip-bg": "210 40% 98%" }
+            },
+            "files": [{
+                "path": "registry/x/ui/chip.tsx",
+                "type": "registry:ui",
+                "content": "import { cn } from \"@/lib/utils\";\nexport const Chip = () => cn(\"chip\");\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"mono","private":true,"workspaces":["apps/*","packages/*"]}"#,
+    );
+    project.write_file(
+        "apps/web/package.json",
+        r#"{"name":"web","version":"1.0.0","dependencies":{"next":"16.5.3","@workspace/ui":"*"}}"#,
+    );
+    project.write_file(
+        "apps/web/app/page.tsx",
+        "export default function P() { return null }\n",
+    );
+    project.write_file(
+        "apps/web/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./*"],"@workspace/ui/*":["../../packages/ui/src/*"]}}}"#,
+    );
+    project.write_file(
+        "apps/web/components.json",
+        r#"{"style":"radix-nova","tsx":true,"tailwind":{"config":"","css":"../../packages/ui/src/styles/globals.css","cssVariables":true},"iconLibrary":"lucide","aliases":{"components":"@/components","hooks":"@/hooks","lib":"@/lib","utils":"@workspace/ui/lib/utils","ui":"@workspace/ui/components"}}"#,
+    );
+    project.write_file(
+        "packages/ui/package.json",
+        r#"{"name":"@workspace/ui","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/ui/src/styles/globals.css",
+        "@import \"tailwindcss\";\n",
+    );
+
+    let url = format!("{}/r/chip.json", shadcn_server.uri());
+    let out = lpm(&project)
+        .current_dir(project.path().join("apps/web"))
+        .args([
+            "add",
+            &url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["success"], true);
+    assert_eq!(
+        body["files"][0]["dest"],
+        "packages/ui/src/components/chip.tsx"
+    );
+    assert_eq!(body["css_injected"], "packages/ui/src/styles/globals.css");
+    insta::with_settings!({
+        filters => vec![
+            (r"http://127\.0\.0\.1:\d+", "<SHADCN_URL>"),
+            (r"sha256-[0-9a-f]{64}", "sha256-<DIGEST>"),
+        ]
+    }, {
+        insta::assert_json_snapshot!(body, @r#"
+        {
+          "success": true,
+          "package": {
+            "name": "<SHADCN_URL>/r/chip.json",
+            "version": "sha256-<DIGEST>",
+            "ecosystem": "js",
+            "source": {
+              "kind": "shadcn",
+              "url": "<SHADCN_URL>/r/chip.json",
+              "item_digest": "sha256-<DIGEST>"
+            }
+          },
+          "install_path": "packages/ui/src/components",
+          "files_copied": 1,
+          "files_skipped": 0,
+          "files": [
+            {
+              "src": "registry/x/ui/chip.tsx",
+              "dest": "packages/ui/src/components/chip.tsx",
+              "action": "create"
+            }
+          ],
+          "dependencies_installed": 0,
+          "warnings": [],
+          "errors": [],
+          "css_injected": "packages/ui/src/styles/globals.css"
+        }
+        "#);
+    });
+
+    assert!(project.file_exists("packages/ui/src/components/chip.tsx"));
+    assert!(!project.file_exists("apps/web/components/ui/chip.tsx"));
+    let chip = project.read_file("packages/ui/src/components/chip.tsx");
+    assert!(chip.contains(r#"from "@workspace/ui/lib/utils""#), "{chip}");
+    let css = project.read_file("packages/ui/src/styles/globals.css");
+    assert!(css.contains("--chip-bg: hsl(210 40% 98%);"), "{css}");
+}
+
+#[tokio::test]
+async fn workspace_delivery_rejects_aliases_outside_declared_members() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/chip.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "chip",
+            "type": "registry:ui",
+            "files": [{
+                "path": "registry/x/ui/chip.tsx",
+                "type": "registry:ui",
+                "content": "export const Chip = () => null;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"mono","private":true,"workspaces":["apps/*"]}"#);
+    project.write_file(
+        "apps/web/package.json",
+        r#"{"name":"web","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "apps/web/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./*"],"@outside/*":["../../unlisted/src/*"]}}}"#,
+    );
+    project.write_file(
+        "apps/web/components.json",
+        r#"{"style":"new-york","tsx":true,"aliases":{"components":"@/components","ui":"@outside/components"}}"#,
+    );
+    std::fs::create_dir_all(project.path().join("unlisted/src/components")).unwrap();
+
+    let url = format!("{}/r/chip.json", shadcn_server.uri());
+    let out = lpm(&project)
+        .current_dir(project.path().join("apps/web"))
+        .args(["add", &url, "--yes", "--no-install-deps", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "alias outside declared workspace members must be rejected"
+    );
+    assert!(!project.file_exists("apps/web/components/ui/chip.tsx"));
+    assert!(!project.file_exists("unlisted/src/components/chip.tsx"));
+}
+
+#[tokio::test]
+async fn workspace_delivery_rolls_back_both_members_when_dependency_install_fails() {
+    let npm_mock = MockRegistry::start().await;
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/ui-card.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "ui-card",
+            "type": "registry:ui",
+            "dependencies": ["missing-nonexistent-dep-xyz@^1.0.0"],
+            "files": [{
+                "path": "registry/x/ui/card.tsx",
+                "type": "registry:ui",
+                "content": "export const Card = () => null;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/web-block.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "web-block",
+            "type": "registry:block",
+            "registryDependencies": [format!("{}/r/ui-card.json", shadcn_server.uri())],
+            "files": [{
+                "path": "registry/x/components/block.tsx",
+                "type": "registry:component",
+                "content": "export const Block = () => null;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"mono","private":true,"workspaces":["apps/*","packages/*"]}"#,
+    );
+    project.write_file(
+        "apps/web/package.json",
+        r#"{"name":"web","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "apps/web/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./*"],"@workspace/ui/*":["../../packages/ui/src/*"]}}}"#,
+    );
+    project.write_file(
+        "apps/web/components.json",
+        r#"{"style":"new-york","tsx":true,"aliases":{"components":"@/components","ui":"@workspace/ui/components"}}"#,
+    );
+    project.write_file(
+        "packages/ui/package.json",
+        r#"{"name":"@workspace/ui","version":"1.0.0"}"#,
+    );
+    std::fs::create_dir_all(project.path().join("packages/ui/src/components")).unwrap();
+
+    let url = format!("{}/r/web-block.json", shadcn_server.uri());
+    let out = lpm_with_registry(&project, &npm_mock.url())
+        .current_dir(project.path().join("apps/web"))
+        .args(["add", &url, "--yes", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "missing dependency must fail install"
+    );
+    assert!(!project.file_exists("packages/ui/src/components/card.tsx"));
+    assert!(!project.file_exists("apps/web/components/block.tsx"));
+    assert!(!project.file_exists("packages/ui/lpm-sources.json"));
+    assert!(!project.file_exists("apps/web/lpm-sources.json"));
+}
+
+#[tokio::test]
+async fn tailwind_four_injection_preserves_existing_variables_and_wraps_bare_hsl() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/sidebar.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "sidebar",
+            "type": "registry:ui",
+            "cssVars": {
+                "light": {
+                    "primary": "0 72% 51%",
+                    "radius": "2rem",
+                    "sidebar-accent": "240 4.8% 95.9%"
+                },
+                "dark": {
+                    "primary": "0 62% 30%",
+                    "sidebar-accent": "240 3.7% 15.9%"
+                }
+            },
+            "files": [{
+                "path": "registry/x/ui/sidebar.tsx",
+                "type": "registry:ui",
+                "content": "export const Sidebar = () => null;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"app","version":"1.0.0","devDependencies":{"tailwindcss":"^4"}}"#,
+    );
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    let initial_css = "@import \"tailwindcss\";\n@theme inline {\n  --color-primary: var(--primary);\n}\n:root {\n  --radius: 0.5rem;\n  --primary: oklch(0.6 0.2 260);\n}\n.dark {\n  --primary: oklch(0.8 0.1 260);\n}\n";
+    project.write_file("src/index.css", initial_css);
+    project.write_file(
+        "components.json",
+        r#"{"style":"new-york-v4","tsx":true,"tailwind":{"config":"","css":"src/index.css","cssVariables":true},"aliases":{"components":"@/components","utils":"@/lib/utils","ui":"@/components/ui"}}"#,
+    );
+
+    let url = format!("{}/r/sidebar.json", shadcn_server.uri());
+    lpm(&project)
+        .args(["add", &url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+
+    let after_first = project.read_file("src/index.css");
+    // Existing project vars must NOT be re-emitted or overwritten.
+    assert_eq!(
+        after_first.matches("--primary:").count(),
+        2,
+        "{after_first}"
+    );
+    assert_eq!(after_first.matches("--radius:").count(), 1, "{after_first}");
+    assert!(
+        after_first.contains("--primary: oklch(0.6 0.2 260);"),
+        "{after_first}"
+    );
+    // New bare HSL triplets MUST be wrapped in `hsl(...)` and mapped in `@theme inline`.
+    assert!(
+        after_first.contains("--sidebar-accent: hsl(240 4.8% 95.9%);"),
+        "{after_first}"
+    );
+    assert!(
+        after_first.contains("--sidebar-accent: hsl(240 3.7% 15.9%);"),
+        "{after_first}"
+    );
+    assert!(
+        after_first.contains("--color-sidebar-accent: var(--sidebar-accent);"),
+        "{after_first}"
+    );
+
+    // Re-adding must be byte-stable.
+    lpm(&project)
+        .args(["add", &url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    assert_eq!(project.read_file("src/index.css"), after_first);
+}
+
+#[tokio::test]
+async fn removing_an_injected_style_restores_the_original_stylesheet_bytes() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/highlight-style.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "highlight-style",
+            "type": "registry:style",
+            "cssVars": {
+                "light": { "highlight": "48 96% 53%" }
+            },
+            "files": []
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/editor-kit.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "editor-kit",
+            "type": "registry:ui",
+            "registryDependencies": [format!("{}/r/highlight-style.json", shadcn_server.uri())],
+            "files": [{
+                "path": "ui/editor.tsx",
+                "type": "registry:ui",
+                "content": "export const Editor = () => null;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"app","version":"1.0.0","devDependencies":{"tailwindcss":"^4"}}"#,
+    );
+    let original_css = "@import \"tailwindcss\";\n:root {\n  --primary: oklch(0.6 0.2 260);\n}\n";
+    project.write_file("src/index.css", original_css);
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    project.write_file(
+        "components.json",
+        r#"{"style":"new-york-v4","tsx":true,"tailwind":{"config":"","css":"src/index.css","cssVariables":true},"aliases":{"components":"@/components","ui":"@/components/ui"}}"#,
+    );
+
+    let kit_url = format!("{}/r/editor-kit.json", shadcn_server.uri());
+    lpm(&project)
+        .args(["add", &kit_url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    assert!(
+        project
+            .read_file("src/index.css")
+            .contains("--highlight: hsl(48 96% 53%);")
+    );
+
+    lpm(&project).args(["remove", &kit_url]).assert().success();
+    assert_eq!(project.read_file("src/index.css"), original_css);
+    assert!(!project.file_exists("src/components/ui/editor.tsx"));
+}
+
+#[tokio::test]
+async fn tailwind_four_new_york_requests_use_the_v4_registry_style() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/styles/new-york-v4/button.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "button",
+            "type": "registry:ui",
+            "files": [{
+                "path": "registry/new-york-v4/ui/button.tsx",
+                "type": "registry:ui",
+                "content": "export const Button = () => <button data-slot=\"button\" />;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"app","version":"1.0.0","dependencies":{"next":"16.5.3"},"devDependencies":{"tailwindcss":"^4"}}"#,
+    );
+    project.write_file("src/app/globals.css", "@import \"tailwindcss\";\n");
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    project.write_file(
+        "components.json",
+        r#"{"style":"new-york","tsx":true,"tailwind":{"config":"","css":"src/app/globals.css","cssVariables":true},"aliases":{"components":"@/components","utils":"@/lib/utils","ui":"@/components/ui"}}"#,
+    );
+
+    lpm(&project)
+        .env(
+            "LPM_SHADCN_REGISTRY_URL",
+            format!("{}/r/styles/{{style}}/{{name}}.json", shadcn_server.uri()),
+        )
+        .args([
+            "add",
+            "shadcn:button",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    let btn = project.read_file("src/components/ui/button.tsx");
+    assert!(btn.contains("data-slot=\"button\""), "{btn}");
+    assert!(
+        project
+            .read_file("lpm-sources.json")
+            .contains("styles/new-york-v4/button.json")
+    );
+}
+
+#[tokio::test]
+async fn uninitialized_shadcn_projects_receive_actionable_setup_guidance() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/styles/new-york-v4/button.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "button",
+            "type": "registry:ui",
+            "dependencies": ["class-variance-authority"],
+            "files": [{
+                "path": "registry/new-york-v4/ui/button.tsx",
+                "type": "registry:ui",
+                "content": "import { cva } from \"class-variance-authority\";\nimport { cn } from \"@/lib/utils\";\nexport const Button = () => cn(cva(\"btn\")());\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"app","version":"1.0.0","dependencies":{"next":"16.5.3"},"devDependencies":{"tailwindcss":"^4"}}"#,
+    );
+    project.write_file(
+        "src/app/page.tsx",
+        "export default function P() { return null }\n",
+    );
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+
+    let out = lpm(&project)
+        .env(
+            "LPM_SHADCN_REGISTRY_URL",
+            format!("{}/r/styles/{{style}}/{{name}}.json", shadcn_server.uri()),
+        )
+        .args([
+            "add",
+            "shadcn:button",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let warnings = body["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .is_some_and(|s| s.contains("lpm dlx shadcn init"))),
+        "expected shadcn init guidance in warnings: {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("@/lib/utils"))),
+        "expected missing utils guidance in warnings: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .is_some_and(|s| s.contains("class-variance-authority"))),
+        "expected undeclared runtime dep guidance in warnings: {warnings:?}"
+    );
+    insta::with_settings!({
+        filters => vec![
+            (r"http://127\.0\.0\.1:\d+", "<SHADCN_URL>"),
+            (r"sha256-[0-9a-f]{64}", "sha256-<DIGEST>"),
+        ]
+    }, {
+        insta::assert_json_snapshot!(body, @r#"
+        {
+          "success": true,
+          "package": {
+            "name": "@shadcn/button",
+            "version": "sha256-<DIGEST>",
+            "ecosystem": "js",
+            "source": {
+              "kind": "shadcn",
+              "url": "<SHADCN_URL>/r/styles/new-york-v4/button.json",
+              "item_digest": "sha256-<DIGEST>"
+            }
+          },
+          "install_path": "src/components",
+          "files_copied": 1,
+          "files_skipped": 0,
+          "files": [
+            {
+              "src": "registry/new-york-v4/ui/button.tsx",
+              "dest": "src/components/ui/button.tsx",
+              "action": "create"
+            }
+          ],
+          "dependencies_installed": 0,
+          "warnings": [
+            "project is missing components.json (shadcn is not initialized); run `lpm dlx shadcn init` first to configure aliases, styles, and utilities",
+            "shadcn item '@shadcn/button' imports '@/lib/utils', which does not exist in this project; run `lpm dlx shadcn init` to set up project utilities",
+            "shadcn item '@shadcn/button' imports packages not declared in package.json (class-variance-authority); run `lpm install class-variance-authority`"
+          ],
+          "errors": []
+        }
+        "#);
+    });
+}
+
+#[tokio::test]
+async fn shadcn_update_without_a_verified_base_leaves_the_entire_item_unchanged() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/bundle.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "bundle",
+            "type": "registry:ui",
+            "files": [
+                { "path": "ui/a.tsx", "type": "registry:ui", "content": "export const A = 'v1';\n" },
+                { "path": "ui/b.tsx", "type": "registry:ui", "content": "export const B = 'v1';\n" }
+            ]
+        })))
+        .up_to_n_times(1)
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/bundle.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "bundle",
+            "type": "registry:ui",
+            "files": [
+                { "path": "ui/a.tsx", "type": "registry:ui", "content": "export const A = 'v2';\n" },
+                { "path": "ui/b.tsx", "type": "registry:ui", "content": "export const B = 'v2';\n" }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(&project, json!({}));
+
+    let url = format!("{}/r/bundle.json", shadcn_server.uri());
+    lpm(&project)
+        .args(["add", &url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+
+    // Delete local base cache (simulating clone) and locally edit b.tsx.
+    std::fs::remove_dir_all(project.path().join(".lpm/added-source-bases")).unwrap();
+    project.write_file("src/components/ui/b.tsx", "export const B = 'local';\n");
+
+    let out = lpm(&project)
+        .args([
+            "add",
+            &url,
+            "--update",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "missing merge base must exit non-zero"
+    );
+    // Sibling a.tsx must remain at v1 (entire item unchanged).
+    assert_eq!(
+        project.read_file("src/components/ui/a.tsx"),
+        "export const A = 'v1';\n"
+    );
+    assert_eq!(
+        project.read_file("src/components/ui/b.tsx"),
+        "export const B = 'local';\n"
+    );
+}
+
+#[tokio::test]
+async fn moving_a_shared_component_refuses_to_break_existing_importers() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/base.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "base",
+            "type": "registry:ui",
+            "files": [{ "path": "ui/base.tsx", "type": "registry:ui", "content": "export const Base = () => null;\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/widget.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "widget",
+            "type": "registry:ui",
+            "registryDependencies": ["@loc/base"],
+            "files": [{ "path": "ui/widget.tsx", "type": "registry:ui", "content": "import { Base } from \"@/components/ui/base\";\nexport const Widget = () => Base();\n" }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(
+        &project,
+        json!({ "@loc": format!("{}/r/{{name}}.json", shadcn_server.uri()) }),
+    );
+
+    lpm(&project)
+        .args([
+            "add",
+            "@loc/widget",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    let move_out = lpm(&project)
+        .args([
+            "add",
+            "@loc/base",
+            "--path",
+            "src/other",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !move_out.status.success(),
+        "relocating shared item must fail"
+    );
+    let stderr = String::from_utf8_lossy(&move_out.stderr);
+    assert!(stderr.contains("@loc/widget"), "{stderr}");
+    assert!(project.file_exists("src/components/ui/base.tsx"));
+    assert!(!project.file_exists("src/other/base.tsx"));
+}
+
+#[tokio::test]
+async fn shadcn_delivery_applies_javascript_prefix_rtl_color_and_menu_settings() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/chip.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "chip",
+            "type": "registry:ui",
+            "files": [{
+                "path": "registry/x/ui/chip.tsx",
+                "type": "registry:ui",
+                "content": "export function Chip({ a }: { a: string }) {\n  return <i className=\"flex ml-2 left-1/2 cn-rtl-flip bg-popover text-muted-foreground cn-menu-target cn-menu-translucent\">{a}</i>\n}\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"app","version":"1.0.0","devDependencies":{"tailwindcss":"^4"}}"#,
+    );
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    project.write_file(
+        "components.json",
+        r#"{"style":"new-york-v4","tsx":false,"rtl":true,"menuColor":"inverted-translucent","tailwind":{"config":"","css":"src/index.css","baseColor":"neutral","cssVariables":false,"prefix":"tw"},"aliases":{"components":"@/components","ui":"@/components/ui"}}"#,
+    );
+
+    let url = format!("{}/r/chip.json", shadcn_server.uri());
+    lpm(&project)
+        .args(["add", &url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+
+    assert!(project.file_exists("src/components/ui/chip.jsx"));
+    assert!(!project.file_exists("src/components/ui/chip.tsx"));
+    let written = project.read_file("src/components/ui/chip.jsx");
+    assert!(!written.contains(": string"), "{written}");
+    assert!(written.contains("tw:flex"), "{written}");
+    assert!(written.contains("tw:ms-2"), "{written}");
+    assert!(written.contains("tw:start-1/2"), "{written}");
+    assert!(written.contains("tw:rtl:rotate-180"), "{written}");
+    assert!(!written.contains("cn-menu-target"), "{written}");
+    assert!(!written.contains("cn-menu-translucent"), "{written}");
+    assert!(written.contains("tw:bg-white"), "{written}");
+    assert!(written.contains("tw:text-neutral-500"), "{written}");
+}
+
+#[tokio::test]
+async fn transitive_style_dependencies_deliver_css_without_allowing_direct_initialization() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/highlight-style.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "highlight-style",
+            "type": "registry:style",
+            "cssVars": {
+                "light": { "highlight": "48 96% 53%" }
+            },
+            "files": []
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/nodes-kit.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "nodes-kit",
+            "type": "registry:ui",
+            "registryDependencies": [format!("{}/r/highlight-style.json", shadcn_server.uri())],
+            "files": [{
+                "path": "ui/nodes.tsx",
+                "type": "registry:ui",
+                "content": "export const Nodes = () => null;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"app","version":"1.0.0","devDependencies":{"tailwindcss":"^4"}}"#,
+    );
+    project.write_file("src/index.css", "@import \"tailwindcss\";\n");
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    project.write_file(
+        "components.json",
+        r#"{"style":"new-york-v4","tsx":true,"tailwind":{"config":"","css":"src/index.css","cssVariables":true},"aliases":{"components":"@/components","ui":"@/components/ui"}}"#,
+    );
+
+    // Direct request for `registry:style` must still be refused.
+    let style_url = format!("{}/r/highlight-style.json", shadcn_server.uri());
+    let direct_out = lpm(&project)
+        .args([
+            "add",
+            &style_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!direct_out.status.success());
+
+    // Transitive `registry:style` dependency succeeds and injects CSS.
+    let kit_url = format!("{}/r/nodes-kit.json", shadcn_server.uri());
+    let out = lpm(&project)
+        .args([
+            "add",
+            &kit_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["success"], true);
+    insta::with_settings!({
+        filters => vec![
+            (r"http://127\.0\.0\.1:\d+", "<SHADCN_URL>"),
+            (r"sha256-[0-9a-f]{64}", "sha256-<DIGEST>"),
+        ]
+    }, {
+        insta::assert_json_snapshot!(body, @r#"
+        {
+          "success": true,
+          "items": [
+            {
+              "success": true,
+              "package": {
+                "name": "<SHADCN_URL>/r/highlight-style.json",
+                "version": "sha256-<DIGEST>",
+                "ecosystem": "js",
+                "source": {
+                  "kind": "shadcn",
+                  "url": "<SHADCN_URL>/r/highlight-style.json",
+                  "item_digest": "sha256-<DIGEST>"
+                }
+              },
+              "install_path": "src/components",
+              "files_copied": 0,
+              "files_skipped": 0,
+              "files": [],
+              "dependencies_installed": 0,
+              "warnings": [],
+              "errors": [],
+              "css_injected": "src/index.css"
+            },
+            {
+              "success": true,
+              "package": {
+                "name": "<SHADCN_URL>/r/nodes-kit.json",
+                "version": "sha256-<DIGEST>",
+                "ecosystem": "js",
+                "source": {
+                  "kind": "shadcn",
+                  "url": "<SHADCN_URL>/r/nodes-kit.json",
+                  "item_digest": "sha256-<DIGEST>"
+                }
+              },
+              "install_path": "src/components",
+              "files_copied": 1,
+              "files_skipped": 0,
+              "files": [
+                {
+                  "src": "ui/nodes.tsx",
+                  "dest": "src/components/ui/nodes.tsx",
+                  "action": "create"
+                }
+              ],
+              "dependencies_installed": 0,
+              "warnings": [],
+              "errors": []
+            }
+          ],
+          "total_files_copied": 1,
+          "total_files_skipped": 0,
+          "total_dependencies_installed": 0,
+          "warnings": [],
+          "errors": []
+        }
+        "#);
+    });
+    assert!(project.file_exists("src/components/ui/nodes.tsx"));
+    assert!(
+        project
+            .read_file("src/index.css")
+            .contains("--highlight: hsl(48 96% 53%);")
+    );
+}
+
+#[tokio::test]
+async fn registry_root_source_paths_are_accepted_with_safe_explicit_targets() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/metric-card.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "metric-card",
+            "type": "registry:component",
+            "files": [{
+                "path": "/components/kokonutui/metric-card.tsx",
+                "type": "registry:component",
+                "target": "components/kokonutui/metric-card.tsx",
+                "content": "export const MetricCard = () => null;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/bad-target.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "bad-target",
+            "type": "registry:component",
+            "files": [{
+                "path": "/components/bad.tsx",
+                "type": "registry:component",
+                "target": "/etc/passwd",
+                "content": "nope\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project =
+        TempProject::empty(r#"{"name":"app","version":"1.0.0","devDependencies":{"vite":"^8"}}"#);
+    project.write_file("src/main.tsx", "export {};\n");
+    write_shadcn_project_configs(&project, json!({}));
+
+    let good_url = format!("{}/r/metric-card.json", shadcn_server.uri());
+    lpm(&project)
+        .args([
+            "add",
+            &good_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("src/components/kokonutui/metric-card.tsx"));
+
+    let bad_url = format!("{}/r/bad-target.json", shadcn_server.uri());
+    let bad_out = lpm(&project)
+        .args(["add", &bad_url, "--yes", "--no-install-deps", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+}
+
+#[tokio::test]
+async fn nested_registry_imports_resolve_to_the_delivered_dependency_alias() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/stat.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "stat",
+            "type": "registry:ui",
+            "files": [{
+                "path": "registry/bases/base/ui/stat.tsx",
+                "type": "registry:ui",
+                "content": "import { Separator } from \"@/registry/bases/base/ui/separator\";\nexport const Stat = () => Separator;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(&project, json!({}));
+
+    let url = format!("{}/r/stat.json", shadcn_server.uri());
+    let out = lpm(&project)
+        .args([
+            "add",
+            &url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["warnings"], json!([]));
+
+    let written = project.read_file("src/components/ui/stat.tsx");
+    assert!(
+        written.contains(r#"from "~/components/ui/separator""#),
+        "expected nested registry import rewrite, got: {written}"
+    );
+    assert!(!written.contains("@/registry/"), "{written}");
+}
+
+#[tokio::test]
+async fn registry_paths_keep_only_the_suffix_after_the_last_matching_slot() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/mention.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "mention",
+            "type": "registry:ui",
+            "files": [
+                {
+                    "path": "src/registry/ui/mention-node.tsx",
+                    "type": "registry:ui",
+                    "content": "export const M = () => null;\n"
+                },
+                {
+                    "path": "src/registry/hooks/use-mounted.ts",
+                    "type": "registry:hook",
+                    "content": "export const useMounted = () => true;\n"
+                },
+                {
+                    "path": "registry/default/clients/react/lib/supabase/client.ts",
+                    "type": "registry:lib",
+                    "content": "export const client = {};\n"
+                },
+                {
+                    "path": "registry/default/base-ui/use-render.ts",
+                    "type": "registry:lib",
+                    "content": "export const useRender = () => null;\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(&project, json!({}));
+
+    let url = format!("{}/r/mention.json", shadcn_server.uri());
+    lpm(&project)
+        .args(["add", &url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+
+    assert!(project.file_exists("src/components/ui/mention-node.tsx"));
+    assert!(project.file_exists("src/hooks/use-mounted.ts"));
+    assert!(project.file_exists("src/lib/supabase/client.ts"));
+    assert!(project.file_exists("src/lib/use-render.ts"));
+    assert!(!project.file_exists("src/components/ui/registry/ui/mention-node.tsx"));
+    assert!(!project.file_exists("src/lib/clients/react/lib/supabase/client.ts"));
+}
+
+#[tokio::test]
+async fn framework_specific_pages_are_routed_or_skipped_with_a_warning() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/login.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "login",
+            "type": "registry:block",
+            "files": [
+                {
+                    "path": "registry/x/blocks/login/page.tsx",
+                    "type": "registry:page",
+                    "target": "app/dashboard/page.tsx",
+                    "content": "export default function Page() { return null }\n"
+                },
+                {
+                    "path": "registry/x/blocks/login/components/login-form.tsx",
+                    "type": "registry:component",
+                    "content": "export const LoginForm = () => null;\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let url = format!("{}/r/login.json", shadcn_server.uri());
+
+    // 1. Vite project skips the Next.js page with a visible warning.
+    let vite_project = TempProject::empty(
+        r#"{"name":"vite-app","version":"1.0.0","devDependencies":{"vite":"^8"}}"#,
+    );
+    vite_project.write_file("src/main.tsx", "export {};\n");
+    write_shadcn_project_configs(&vite_project, json!({}));
+    let vite_out = lpm(&vite_project)
+        .args([
+            "add",
+            &url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(vite_out.status.success());
+    let vite_body: serde_json::Value = serde_json::from_slice(&vite_out.stdout).unwrap();
+    assert!(
+        vite_body["warnings"].as_array().unwrap().iter().any(|w| w
+            .as_str()
+            .is_some_and(|s| s.contains("skipped framework-specific page"))),
+        "expected skipped page warning: {vite_body}"
+    );
+    insta::with_settings!({
+        filters => vec![
+            (r"http://127\.0\.0\.1:\d+", "<SHADCN_URL>"),
+            (r"sha256-[0-9a-f]{64}", "sha256-<DIGEST>"),
+        ]
+    }, {
+        insta::assert_json_snapshot!(vite_body, @r#"
+        {
+          "success": true,
+          "package": {
+            "name": "<SHADCN_URL>/r/login.json",
+            "version": "sha256-<DIGEST>",
+            "ecosystem": "js",
+            "source": {
+              "kind": "shadcn",
+              "url": "<SHADCN_URL>/r/login.json",
+              "item_digest": "sha256-<DIGEST>"
+            }
+          },
+          "install_path": "src/components",
+          "files_copied": 1,
+          "files_skipped": 0,
+          "files": [
+            {
+              "src": "registry/x/blocks/login/components/login-form.tsx",
+              "dest": "src/components/login-form.tsx",
+              "action": "create"
+            }
+          ],
+          "dependencies_installed": 0,
+          "warnings": [
+            "skipped framework-specific page 'app/dashboard/page.tsx' from 'login' in vite project"
+          ],
+          "errors": []
+        }
+        "#);
+    });
+    assert!(!vite_project.file_exists("app/dashboard/page.tsx"));
+    assert!(!vite_project.file_exists("src/app/dashboard/page.tsx"));
+    assert!(vite_project.file_exists("src/components/login-form.tsx"));
+
+    // 2. React Router project maps the page to `app/routes/dashboard.tsx`.
+    let rr_project = TempProject::empty(
+        r#"{"name":"rr-app","version":"1.0.0","devDependencies":{"@react-router/dev":"^7"}}"#,
+    );
+    rr_project.write_file(
+        "app/root.tsx",
+        "export default function R() { return null }\n",
+    );
+    write_shadcn_project_configs(&rr_project, json!({}));
+    lpm(&rr_project)
+        .args(["add", &url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    assert!(rr_project.file_exists("app/routes/dashboard.tsx"));
+    assert!(!rr_project.file_exists("app/dashboard/page.tsx"));
+}
+
+#[tokio::test]
+async fn identical_duplicate_entries_are_delivered_once_and_different_contents_are_rejected() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/dup-same.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "dup-same",
+            "type": "registry:component",
+            "files": [
+                {
+                    "path": "components/utils/effect.ts",
+                    "type": "registry:component",
+                    "target": "components/assistant-ui/utils/effect.ts",
+                    "content": "export const useIso = () => {};\n"
+                },
+                {
+                    "path": "components/utils/effect.ts",
+                    "type": "registry:component",
+                    "target": "components/assistant-ui/utils/effect.ts",
+                    "content": "export const useIso = () => {};\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/dup-diff.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "dup-diff",
+            "type": "registry:component",
+            "files": [
+                {
+                    "path": "components/utils/a.ts",
+                    "type": "registry:component",
+                    "target": "components/assistant-ui/utils/effect.ts",
+                    "content": "export const useIso = () => 1;\n"
+                },
+                {
+                    "path": "components/utils/b.ts",
+                    "type": "registry:component",
+                    "target": "components/assistant-ui/utils/effect.ts",
+                    "content": "export const useIso = () => 2;\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"app","version":"1.0.0"}"#);
+    write_shadcn_project_configs(&project, json!({}));
+
+    let same_url = format!("{}/r/dup-same.json", shadcn_server.uri());
+    let out = lpm(&project)
+        .args([
+            "add",
+            &same_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["files_copied"], 1);
+
+    let diff_url = format!("{}/r/dup-diff.json", shadcn_server.uri());
+    let diff_out = lpm(&project)
+        .args([
+            "add",
+            &diff_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !diff_out.status.success(),
+        "differing duplicate contents must still be rejected"
+    );
+}
+
+#[tokio::test]
+async fn monorepo_cross_member_enforces_safety_preserves_create_provenance_and_supports_app_remove()
+{
+    let shadcn_server = MockServer::start().await;
+    let btn_version = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let btn_version_clone = std::sync::Arc::clone(&btn_version);
+    Mock::given(method("GET"))
+        .and(path("/r/mono-btn.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let v = btn_version_clone.load(std::sync::atomic::Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "mono-btn",
+                "type": "registry:ui",
+                "files": [{
+                    "path": "ui/mono-btn.tsx",
+                    "type": "registry:ui",
+                    "content": format!("export const MonoBtn = 'v{v}';\n")
+                }]
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/mono-sensitive.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "mono-sensitive",
+            "type": "registry:block",
+            "files": [
+                {
+                    "path": "ui/safe.tsx",
+                    "type": "registry:ui",
+                    "content": "export const Safe = 1;\n"
+                },
+                {
+                    "path": "files/ci.yml",
+                    "type": "registry:file",
+                    "target": "~/.github/workflows/ci.yml",
+                    "content": "name: ci\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let ws = TempProject::empty(
+        r#"{"name":"mono-root","private":true,"workspaces":["apps/*","packages/*"]}"#,
+    );
+    ws.write_file(
+        "packages/ui/package.json",
+        r#"{"name":"@workspace/ui","version":"1.0.0","dependencies":{"tailwindcss":"^4.1.0"}}"#,
+    );
+    ws.write_file(
+        "packages/ui/src/styles/globals.css",
+        "@import \"tailwindcss\";\n",
+    );
+    ws.write_file(
+        "apps/web/package.json",
+        r#"{"name":"web","version":"1.0.0"}"#,
+    );
+    ws.write_file(
+        "apps/web/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"],"@workspace/ui/*":["../../packages/ui/src/*"]}}}"#,
+    );
+    ws.write_file(
+        "apps/web/components.json",
+        r#"{"style":"new-york","tsx":true,"tailwind":{"config":"","css":"../../packages/ui/src/styles/globals.css","cssVariables":true},"aliases":{"components":"@workspace/ui/components","ui":"@workspace/ui/components","utils":"@workspace/ui/lib/utils"}}"#,
+    );
+
+    let app_dir = ws.path().join("apps/web");
+    let btn_url = format!("{}/r/mono-btn.json", shadcn_server.uri());
+    let sensitive_url = format!("{}/r/mono-sensitive.json", shadcn_server.uri());
+
+    // Sensitive root file in a cross-member graph must be rejected in BOTH dry-run and live.
+    for extra in [vec!["--dry-run"], vec![]] {
+        let mut cmd = lpm(&ws);
+        cmd.current_dir(&app_dir)
+            .args([
+                "add",
+                &sensitive_url,
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .args(&extra);
+        let out = cmd.output().unwrap();
+        assert!(
+            !out.status.success(),
+            "cross-member sensitive root write must fail without --force (extra={extra:?})"
+        );
+    }
+
+    // Deliver v1 into `packages/ui`, then update to v2: provenance must stay `create`
+    // (never overwriting into `overwrite` or generating a bogus backup).
+    lpm(&ws)
+        .current_dir(&app_dir)
+        .args(["add", &btn_url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    assert_eq!(
+        ws.read_file("packages/ui/src/components/mono-btn.tsx"),
+        "export const MonoBtn = 'v1';\n"
+    );
+
+    btn_version.store(2, std::sync::atomic::Ordering::SeqCst);
+    // Dry-run must recognize the managed file and report `overwrite` (not `kept_conflict`).
+    let dry_out = lpm(&ws)
+        .current_dir(&app_dir)
+        .args([
+            "add",
+            &btn_url,
+            "--dry-run",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_json["files"][0]["action"], "overwrite");
+
+    lpm(&ws)
+        .current_dir(&app_dir)
+        .args(["add", &btn_url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    assert_eq!(
+        ws.read_file("packages/ui/src/components/mono-btn.tsx"),
+        "export const MonoBtn = 'v2';\n"
+    );
+    let ui_state: serde_json::Value =
+        serde_json::from_str(&ws.read_file("packages/ui/lpm-sources.json")).unwrap();
+    assert_eq!(
+        ui_state["packages"][&btn_url]["files"]["src/components/mono-btn.tsx"]["action"],
+        "create"
+    );
+
+    // Running `lpm remove` from `apps/web` cleanly removes the item tracked in `packages/ui`.
+    lpm(&ws)
+        .current_dir(&app_dir)
+        .args(["remove", &btn_url])
+        .assert()
+        .success();
+    assert!(!ws.file_exists("packages/ui/src/components/mono-btn.tsx"));
+    assert!(!ws.file_exists("packages/ui/lpm-sources.json"));
+
+    // Dangling symlink under `packages/ui/src/components` escaping the workspace must be rejected.
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(ws.path().join("packages/ui/src")).unwrap();
+        let _ = std::fs::remove_dir_all(ws.path().join("packages/ui/src/components"));
+        std::os::unix::fs::symlink(
+            "/nonexistent-escape-target",
+            ws.path().join("packages/ui/src/components"),
+        )
+        .unwrap();
+        let out = lpm(&ws)
+            .current_dir(&app_dir)
+            .args(["add", &btn_url, "--yes", "--no-install-deps", "--no-skills"])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "dangling symlink escaping workspace member must be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn add_paths_overrides_cross_member_alias_and_routing_preserves_root_app_and_nested_slots() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/editor-toolbar.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "editor-toolbar",
+            "type": "registry:component",
+            "files": [
+                {
+                    "path": "components/editor/components/toolbar.tsx",
+                    "type": "registry:component",
+                    "content": "export const Toolbar = () => null;\n"
+                },
+                {
+                    "path": "page.tsx",
+                    "type": "registry:page",
+                    "target": "app/editor/page.tsx",
+                    "content": "export default function Page() { return null; }\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"next-hybrid","version":"1.0.0","dependencies":{"next":"^15","tailwindcss":"^4.1.0"}}"#,
+    );
+    // Project has BOTH `src/` (for components) AND root `app/` (no `src/app/`).
+    project.write_file("src/components/.keep", "");
+    project.write_file(
+        "app/layout.tsx",
+        "export default function L({children}: any) { return children; }\n",
+    );
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"],"@broken/*":["../../outside-repo/*"]}}}"#,
+    );
+    project.write_file(
+        "components.json",
+        r#"{"style":"new-york","tsx":true,"tailwind":{"config":"tailwind.config.ts","css":"src/globals.css"},"aliases":{"components":"@broken/components","ui":"@/components/ui"}}"#,
+    );
+    // Explicit `[add.paths]` overrides the broken cross-member alias for `components`.
+    project.write_file(
+        "lpm.toml",
+        "[add.paths]\ncomponents = \"src/custom-components\"\n",
+    );
+
+    let url = format!("{}/r/editor-toolbar.json", shadcn_server.uri());
+    lpm(&project)
+        .args(["add", &url, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+
+    // `[add.paths]` won over the broken `@broken/components` alias, AND nested
+    // `components/editor/components/toolbar.tsx` kept `editor/components/toolbar.tsx`.
+    assert!(project.file_exists("src/custom-components/editor/components/toolbar.tsx"));
+    // Root `app/` (without `src/app/`) kept explicit target at `app/editor/page.tsx`.
+    assert!(project.file_exists("app/editor/page.tsx"));
+    assert!(!project.file_exists("src/app/editor/page.tsx"));
+}
+
+#[tokio::test]
+async fn force_overwrites_edited_css_block_and_shared_css_vars_survive_removing_one_owner() {
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/theme-a.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "theme-a",
+            "type": "registry:component",
+            "cssVars": {
+                "light": { "shared-brand": "#111111", "only-a": "#222222" }
+            },
+            "files": [{
+                "path": "components/a.tsx",
+                "type": "registry:component",
+                "content": "export const A = 1;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/theme-b.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "theme-b",
+            "type": "registry:component",
+            "cssVars": {
+                "light": { "shared-brand": "#111111", "only-b": "#333333" }
+            },
+            "files": [{
+                "path": "components/b.tsx",
+                "type": "registry:component",
+                "content": "export const B = 2;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"app","version":"1.0.0","dependencies":{"tailwindcss":"^4.1.0"}}"#,
+    );
+    project.write_file("src/globals.css", "@import \"tailwindcss\";\n");
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    project.write_file(
+        "components.json",
+        r#"{"style":"new-york-v4","tsx":true,"tailwind":{"config":"","css":"src/globals.css","cssVariables":true},"aliases":{"components":"@/components","ui":"@/components/ui"}}"#,
+    );
+
+    let url_a = format!("{}/r/theme-a.json", shadcn_server.uri());
+    let url_b = format!("{}/r/theme-b.json", shadcn_server.uri());
+
+    lpm(&project)
+        .args(["add", &url_a, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    // User edits theme-a's CSS block manually.
+    let edited = project
+        .read_file("src/globals.css")
+        .replace("#222222", "#999999");
+    project.write_file("src/globals.css", &edited);
+
+    // Without `--force`, re-add preserves the user's edited value.
+    lpm(&project)
+        .args(["add", &url_a, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    assert!(project.read_file("src/globals.css").contains("#999999"));
+
+    // With `--force`, re-add overwrites the user's edited CSS block cleanly.
+    lpm(&project)
+        .args([
+            "add",
+            &url_a,
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let after_force = project.read_file("src/globals.css");
+    assert!(after_force.contains("#222222"), "{after_force}");
+    assert!(!after_force.contains("#999999"), "{after_force}");
+
+    // Add theme-b (sharing `--shared-brand`), then remove theme-a: `--shared-brand`
+    // and `--only-b` must remain while `--only-a` is removed.
+    lpm(&project)
+        .args(["add", &url_b, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    lpm(&project).args(["remove", &url_a]).assert().success();
+    let after_remove_a = project.read_file("src/globals.css");
+    assert!(!after_remove_a.contains("--only-a"), "{after_remove_a}");
+    assert!(
+        after_remove_a.contains("--shared-brand: #111111;"),
+        "{after_remove_a}"
+    );
+    assert!(
+        after_remove_a.contains("--only-b: #333333;"),
+        "{after_remove_a}"
+    );
+
+    // Removing theme-b restores original stylesheet bytes cleanly.
+    lpm(&project).args(["remove", &url_b]).assert().success();
+    assert_eq!(
+        project.read_file("src/globals.css"),
+        "@import \"tailwindcss\";\n"
+    );
+}
+
+#[tokio::test]
+async fn cross_member_remove_restricts_to_routed_shadcn_enforces_required_by_and_removes_split_items()
+ {
+    let shadcn_server = MockServer::start().await;
+    let base_uri = shadcn_server.uri();
+    Mock::given(method("GET"))
+        .and(path("/r/shared-btn.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "shared-btn",
+            "type": "registry:ui",
+            "files": [{
+                "path": "ui/shared-btn.tsx",
+                "type": "registry:ui",
+                "content": "export const SharedBtn = () => null;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/web-dialog.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "web-dialog",
+            "type": "registry:page",
+            "registryDependencies": [format!("{base_uri}/r/shared-btn.json")],
+            "files": [{
+                "path": "page.tsx",
+                "type": "registry:page",
+                "target": "app/dialog/page.tsx",
+                "content": "export default function DialogPage() { return null; }\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/split-card.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "split-card",
+            "type": "registry:block",
+            "files": [
+                {
+                    "path": "ui/split-ui.tsx",
+                    "type": "registry:ui",
+                    "content": "export const SplitUi = () => null;\n"
+                },
+                {
+                    "path": "page.tsx",
+                    "type": "registry:page",
+                    "target": "app/split/page.tsx",
+                    "content": "export default function SplitPage() { return null; }\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let ws = TempProject::empty(
+        r#"{"name":"mono","private":true,"workspaces":["apps/*","packages/*"]}"#,
+    );
+    ws.write_file(
+        "packages/ui/package.json",
+        r#"{"name":"@workspace/ui","version":"1.0.0","dependencies":{"tailwindcss":"^4.1.0"}}"#,
+    );
+    ws.write_file(
+        "packages/ui/src/styles/globals.css",
+        "@import \"tailwindcss\";\n",
+    );
+    ws.write_file(
+        "apps/web/package.json",
+        r#"{"name":"web","version":"1.0.0","dependencies":{"next":"^15"}}"#,
+    );
+    ws.write_file(
+        "apps/web/app/layout.tsx",
+        "export default function L({children}: any) { return children; }\n",
+    );
+    ws.write_file(
+        "apps/web/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"],"@workspace/ui/*":["../../packages/ui/src/*"]}}}"#,
+    );
+    ws.write_file(
+        "apps/web/components.json",
+        r#"{"style":"new-york-v4","tsx":true,"tailwind":{"config":"","css":"../../packages/ui/src/styles/globals.css","cssVariables":true},"aliases":{"components":"@workspace/ui/components","ui":"@workspace/ui/components","utils":"@workspace/ui/lib/utils"}}"#,
+    );
+    // Unrelated workspace member `apps/other` with its own tracked item (NOT routed by `apps/web`).
+    ws.write_file(
+        "apps/other/package.json",
+        r#"{"name":"other","version":"1.0.0"}"#,
+    );
+    ws.write_file("apps/other/src/private.ts", "export const secret = 1;\n");
+    ws.write_file(
+        "apps/other/lpm-sources.json",
+        r#"{"schemaVersion":4,"packages":{"unrelated-kit":{"version":"1.0.0","files":{"src/private.ts":{"action":"create"}}}}}"#,
+    );
+
+    let web_dir = ws.path().join("apps/web");
+    let ui_dir = ws.path().join("packages/ui");
+    let btn_url = format!("{base_uri}/r/shared-btn.json");
+    let dialog_url = format!("{base_uri}/r/web-dialog.json");
+    let split_url = format!("{base_uri}/r/split-card.json");
+
+    // 1. Running `lpm remove unrelated-kit` from `apps/web` must NEVER touch `apps/other`.
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args(["remove", "unrelated-kit"])
+        .assert()
+        .success();
+    assert!(ws.file_exists("apps/other/src/private.ts"));
+
+    // 2. Install `web-dialog` (page in `apps/web`, transitive `shared-btn` in `packages/ui`).
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &dialog_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(ws.file_exists("apps/web/app/dialog/page.tsx"));
+    assert!(ws.file_exists("packages/ui/src/components/shared-btn.tsx"));
+
+    // Removing `shared-btn` from EITHER `apps/web` OR `packages/ui` must refuse while
+    // `apps/web` still tracks `web-dialog` (`requiredBy` cross-member protection).
+    for dir in [&web_dir, &ui_dir] {
+        let out = lpm(&ws)
+            .current_dir(dir)
+            .args(["remove", &btn_url])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "removing shared-btn from {} should fail while web-dialog depends on it",
+            dir.display()
+        );
+        assert!(ws.file_exists("packages/ui/src/components/shared-btn.tsx"));
+    }
+
+    // After removing `web-dialog`, `shared-btn` can be removed cleanly.
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args(["remove", &dialog_url])
+        .assert()
+        .success();
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args(["remove", &btn_url])
+        .assert()
+        .success();
+    assert!(!ws.file_exists("packages/ui/src/components/shared-btn.tsx"));
+
+    // 3. Split item spanning BOTH `apps/web` AND `packages/ui`: one `lpm remove` removes both
+    // and labels sibling paths with `packages/ui/...`.
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &split_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(ws.file_exists("apps/web/app/split/page.tsx"));
+    assert!(ws.file_exists("packages/ui/src/components/split-ui.tsx"));
+
+    let rm_out = lpm(&ws)
+        .current_dir(&web_dir)
+        .args(["remove", &split_url, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        rm_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rm_out.stderr)
+    );
+    let rm_json: serde_json::Value = serde_json::from_slice(&rm_out.stdout).unwrap();
+    let removed_list: Vec<&str> = rm_json["removed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        removed_list.contains(&"app/split/page.tsx"),
+        "{removed_list:?}"
+    );
+    assert!(
+        removed_list.contains(&"packages/ui/src/components/split-ui.tsx"),
+        "{removed_list:?}"
+    );
+    assert!(!ws.file_exists("apps/web/app/split/page.tsx"));
+    assert!(!ws.file_exists("packages/ui/src/components/split-ui.tsx"));
+
+    // 4. Corrupt routed sibling `lpm-sources.json` must propagate an error instead of
+    // silently reporting "No tracked source files found".
+    ws.write_file("packages/ui/lpm-sources.json", "{ not valid json");
+    let corrupt_out = lpm(&ws)
+        .current_dir(&web_dir)
+        .args(["remove", &btn_url])
+        .output()
+        .unwrap();
+    assert!(
+        !corrupt_out.status.success(),
+        "corrupt routed sibling lpm-sources.json must error"
+    );
+}
+
+#[tokio::test]
+async fn cross_member_add_preserves_independent_sibling_files_co_owner_css_and_env_dry_run() {
+    let shadcn_server = MockServer::start().await;
+    let base_uri = shadcn_server.uri();
+    Mock::given(method("GET"))
+        .and(path("/r/co-a.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "co-a",
+            "type": "registry:component",
+            "cssVars": {
+                "light": { "shared-accent": "#abcdef", "only-co-a": "#111111" }
+            },
+            "envVars": { "PUBLIC_API_URL": "https://example.test" },
+            "files": [{
+                "path": "components/co-a.tsx",
+                "type": "registry:component",
+                "content": "export const CoA = 1;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/co-b.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "co-b",
+            "type": "registry:component",
+            "cssVars": {
+                "light": { "shared-accent": "#abcdef", "only-co-b": "#222222" }
+            },
+            "files": [{
+                "path": "components/co-b.tsx",
+                "type": "registry:component",
+                "content": "export const CoB = 2;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let ws = TempProject::empty(
+        r#"{"name":"mono-css","private":true,"workspaces":["apps/*","packages/*"]}"#,
+    );
+    ws.write_file(
+        "packages/ui/package.json",
+        r#"{"name":"@workspace/ui","version":"1.0.0","dependencies":{"tailwindcss":"^4.1.0"}}"#,
+    );
+    ws.write_file(
+        "packages/ui/src/styles/globals.css",
+        "@import \"tailwindcss\";\n",
+    );
+    ws.write_file(
+        "packages/ui/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    ws.write_file(
+        "packages/ui/components.json",
+        r#"{"style":"new-york-v4","tsx":true,"tailwind":{"config":"","css":"src/styles/globals.css","cssVariables":true},"aliases":{"components":"@/components","ui":"@/components/ui"}}"#,
+    );
+    ws.write_file(
+        "apps/web/package.json",
+        r#"{"name":"web","version":"1.0.0"}"#,
+    );
+    ws.write_file(
+        "apps/web/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    // `apps/web` routes components LOCALLY, and routes ONLY `tailwind.css` to `packages/ui`.
+    ws.write_file(
+        "apps/web/components.json",
+        r#"{"style":"new-york-v4","tsx":true,"tailwind":{"config":"","css":"../../packages/ui/src/styles/globals.css","cssVariables":true},"aliases":{"components":"@/components","ui":"@/components/ui"}}"#,
+    );
+
+    let ui_dir = ws.path().join("packages/ui");
+    let web_dir = ws.path().join("apps/web");
+    let url_a = format!("{base_uri}/r/co-a.json");
+    let url_b = format!("{base_uri}/r/co-b.json");
+
+    // 1. Independently install `co-a` in `packages/ui` first.
+    lpm(&ws)
+        .current_dir(&ui_dir)
+        .args(["add", &url_a, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    assert!(ws.file_exists("packages/ui/src/components/co-a.tsx"));
+
+    // 2. Dry-run from `apps/web` must report `.env.local` creation alongside local component.
+    let dry_out = lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &url_a,
+            "--dry-run",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert!(
+        dry_json["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == ".env.local" && f["action"] == "create"),
+        "expected .env.local create in cross-member dry-run: {dry_json}"
+    );
+
+    // 3. Install `co-a` and `co-b` from `apps/web`, re-add `co-a` and `co-b` together,
+    // and verify `packages/ui`'s independently installed `co-a.tsx` was NEVER deleted!
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &url_a,
+            &url_b,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(
+        ws.file_exists("packages/ui/src/components/co-a.tsx"),
+        "sibling's independently installed component file must NOT be pruned!"
+    );
+    assert!(ws.file_exists("apps/web/src/components/co-a.tsx"));
+
+    // Re-add both in one batch, then remove `co-b`: `--shared-accent` must remain in `globals.css`!
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &url_a,
+            &url_b,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args(["remove", &url_b])
+        .assert()
+        .success();
+    let css = ws.read_file("packages/ui/src/styles/globals.css");
+    assert!(
+        css.contains("--shared-accent: #abcdef;"),
+        "shared CSS variable must survive batch re-add + removing one co-owner:\n{css}"
+    );
+    assert!(!css.contains("--only-co-b"), "{css}");
+}
+
+#[tokio::test]
+async fn cross_member_add_protects_unrelated_files_prunes_dropped_css_and_preserves_batch_updated_shared_css()
+ {
+    let shadcn_server = MockServer::start().await;
+    let base_uri = shadcn_server.uri();
+    let ca_ver = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let ca_ver_clone = std::sync::Arc::clone(&ca_ver);
+    let drop_css_ver = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let drop_css_ver_clone = std::sync::Arc::clone(&drop_css_ver);
+
+    Mock::given(method("GET"))
+        .and(path("/r/existing-owner.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "existing-owner",
+            "type": "registry:ui",
+            "files": [{
+                "path": "ui/shared.tsx",
+                "type": "registry:ui",
+                "content": "export const Shared = 'from-existing';\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/unrelated-collider.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "unrelated-collider",
+            "type": "registry:ui",
+            "files": [{
+                "path": "ui/shared.tsx",
+                "type": "registry:ui",
+                "content": "export const Shared = 'from-unrelated';\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/batch-ca.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let v = ca_ver_clone.load(std::sync::atomic::Ordering::SeqCst);
+            let ca_color = if v == 1 { "#111111" } else { "#444444" };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "name": "batch-ca",
+                "type": "registry:ui",
+                "cssVars": {
+                    "light": { "batch-shared": "#777777", "batch-ca-only": ca_color }
+                },
+                "files": [{
+                    "path": "ui/batch-ca.tsx",
+                    "type": "registry:ui",
+                    "content": format!("export const BatchCa = {v};\n")
+                }]
+            }))
+        })
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/batch-cb.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "batch-cb",
+            "type": "registry:ui",
+            "cssVars": {
+                "light": { "batch-shared": "#777777", "batch-cb-only": "#222222" }
+            },
+            "files": [{
+                "path": "ui/batch-cb.tsx",
+                "type": "registry:ui",
+                "content": "export const BatchCb = 1;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/droppable-css.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let v = drop_css_ver_clone.load(std::sync::atomic::Ordering::SeqCst);
+            if v == 1 {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "name": "droppable-css",
+                    "type": "registry:component",
+                    "cssVars": { "light": { "ephemeral-token": "#999999" } },
+                    "files": [{
+                        "path": "components/drop.tsx",
+                        "type": "registry:component",
+                        "content": "export const Drop = 1;\n"
+                    }]
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "name": "droppable-css",
+                    "type": "registry:component",
+                    "files": [{
+                        "path": "components/drop.tsx",
+                        "type": "registry:component",
+                        "content": "export const Drop = 2;\n"
+                    }]
+                }))
+            }
+        })
+        .mount(&shadcn_server)
+        .await;
+
+    let ws = TempProject::empty(
+        r#"{"name":"mono-prov","private":true,"workspaces":["apps/*","packages/*"]}"#,
+    );
+    ws.write_file(
+        "packages/ui/package.json",
+        r#"{"name":"@workspace/ui","version":"1.0.0","dependencies":{"tailwindcss":"^4.1.0"}}"#,
+    );
+    ws.write_file(
+        "packages/ui/src/styles/globals.css",
+        "@import \"tailwindcss\";\n",
+    );
+    ws.write_file(
+        "apps/web/package.json",
+        r#"{"name":"web","version":"1.0.0"}"#,
+    );
+    ws.write_file(
+        "apps/web/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"],"@workspace/ui/*":["../../packages/ui/src/*"]}}}"#,
+    );
+    ws.write_file(
+        "apps/web/components.json",
+        r#"{"style":"new-york-v4","tsx":true,"tailwind":{"config":"","css":"../../packages/ui/src/styles/globals.css","cssVariables":true},"aliases":{"components":"@/components","ui":"@workspace/ui/components","utils":"@workspace/ui/lib/utils"}}"#,
+    );
+
+    let web_dir = ws.path().join("apps/web");
+    let existing_url = format!("{base_uri}/r/existing-owner.json");
+    let collider_url = format!("{base_uri}/r/unrelated-collider.json");
+    let ca_url = format!("{base_uri}/r/batch-ca.json");
+    let cb_url = format!("{base_uri}/r/batch-cb.json");
+    let drop_url = format!("{base_uri}/r/droppable-css.json");
+
+    // 1. Unrelated item in `packages/ui` owns `shared.tsx`; adding a DIFFERENT
+    // item targeting `shared.tsx` without `--force` must keep it as `kept_conflict`.
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &existing_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let collide_out = lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &collider_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        collide_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&collide_out.stderr)
+    );
+    assert_eq!(
+        ws.read_file("packages/ui/src/components/shared.tsx"),
+        "export const Shared = 'from-existing';\n",
+        "unrelated item must never silently overwrite another tracked item's file without --force"
+    );
+
+    // 2. Batch update where `batch-ca` updates its CSS variable while sharing
+    // `--batch-shared` with `batch-cb`: removing `batch-cb` must preserve `--batch-shared`.
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &ca_url,
+            &cb_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    ca_ver.store(2, std::sync::atomic::Ordering::SeqCst);
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &ca_url,
+            &cb_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args(["remove", &cb_url])
+        .assert()
+        .success();
+    let css = ws.read_file("packages/ui/src/styles/globals.css");
+    assert!(
+        css.contains("--batch-shared: #777777;"),
+        "shared CSS var must survive batch CSS update + removing co-owner:\n{css}"
+    );
+    assert!(css.contains("--batch-ca-only: #444444;"), "{css}");
+    assert!(!css.contains("--batch-cb-only"), "{css}");
+
+    // 3. Updating an item whose v2 drops `cssVars` cleans up the sibling CSS block.
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &drop_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(
+        ws.read_file("packages/ui/src/styles/globals.css")
+            .contains("--ephemeral-token: #999999;")
+    );
+    drop_css_ver.store(2, std::sync::atomic::Ordering::SeqCst);
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &drop_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let css_after_drop = ws.read_file("packages/ui/src/styles/globals.css");
+    assert!(
+        !css_after_drop.contains("--ephemeral-token"),
+        "dropped CSS block on sibling stylesheet must be pruned:\n{css_after_drop}"
+    );
+
+    // 4. Single-package batch update where `batch-ca` updates a CSS variable while
+    // sharing `--batch-shared` with `batch-cb`: removing `batch-cb` must preserve `--batch-shared`.
+    ca_ver.store(1, std::sync::atomic::Ordering::SeqCst);
+    let single = TempProject::empty(
+        r#"{"name":"single-css","version":"1.0.0","dependencies":{"tailwindcss":"^4.1.0"}}"#,
+    );
+    single.write_file("src/styles/globals.css", "@import \"tailwindcss\";\n");
+    single.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    single.write_file(
+        "components.json",
+        r#"{"style":"new-york-v4","tsx":true,"tailwind":{"config":"","css":"src/styles/globals.css","cssVariables":true},"aliases":{"components":"@/components","ui":"@/components/ui"}}"#,
+    );
+    lpm(&single)
+        .args([
+            "add",
+            &ca_url,
+            &cb_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    ca_ver.store(2, std::sync::atomic::Ordering::SeqCst);
+    lpm(&single)
+        .args([
+            "add",
+            &ca_url,
+            &cb_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&single).args(["remove", &cb_url]).assert().success();
+    let single_css = single.read_file("src/styles/globals.css");
+    assert!(
+        single_css.contains("--batch-shared: #777777;"),
+        "single-package shared CSS var must survive batch CSS update + removing co-owner:\n{single_css}"
+    );
+    assert!(
+        single_css.contains("--batch-ca-only: #444444;"),
+        "{single_css}"
+    );
+    assert!(!single_css.contains("--batch-cb-only"), "{single_css}");
+
+    // 5. Taken-but-preserved sibling record stays visible to co-graph items:
+    // `packages/ui` independently tracks `pres-item` owning `src/components/shared-co.tsx`,
+    // while `apps/web` routes `pres-item` ONLY for CSS (its file goes to `apps/web/src/components/`).
+    // When co-graph item `dropper` updates in the same batch and drops `shared-co.tsx`
+    // from `packages/ui`, `pres-item`'s preserved sibling record must keep `shared-co.tsx` alive!
+    let dropper_ver = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let dropper_ver_clone = dropper_ver.clone();
+    Mock::given(method("GET"))
+        .and(path("/r/pres-item.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "pres-item",
+            "type": "registry:component",
+            "cssVars": { "light": { "pres-token": "#abcdef" } },
+            "files": [{
+                "path": "components/pres-local.tsx",
+                "type": "registry:component",
+                "content": "export const PresLocal = 1;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/dropper.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let v = dropper_ver_clone.load(std::sync::atomic::Ordering::SeqCst);
+            if v == 1 {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "name": "dropper",
+                    "type": "registry:ui",
+                    "files": [
+                        {
+                            "path": "ui/shared-co.tsx",
+                            "type": "registry:ui",
+                            "content": "export const SharedCo = 1;\n"
+                        },
+                        {
+                            "path": "ui/dropper-keep.tsx",
+                            "type": "registry:ui",
+                            "content": "export const DropperKeep = 1;\n"
+                        }
+                    ]
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "name": "dropper",
+                    "type": "registry:ui",
+                    "files": [{
+                        "path": "ui/dropper-keep.tsx",
+                        "type": "registry:ui",
+                        "content": "export const DropperKeep = 2;\n"
+                    }]
+                }))
+            }
+        })
+        .mount(&shadcn_server)
+        .await;
+
+    let pres_url = format!("{base_uri}/r/pres-item.json");
+    let dropper_url = format!("{base_uri}/r/dropper.json");
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &dropper_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(ws.file_exists("packages/ui/src/components/shared-co.tsx"));
+
+    // Record an independent sibling ownership of `src/components/shared-co.tsx`
+    // under `pres_url` in `packages/ui/lpm-sources.json`.
+    let shared_co_digest = {
+        use sha2::{Digest, Sha256};
+        format!(
+            "sha256-{}",
+            hex::encode(Sha256::digest(b"export const SharedCo = 1;\n"))
+        )
+    };
+    let ui_state_path = ws.path().join("packages/ui/lpm-sources.json");
+    let mut ui_state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ui_state_path).unwrap()).unwrap();
+    ui_state["packages"][&pres_url] = json!({
+        "version": "sha256-pres-sib",
+        "files": {
+            "src/components/shared-co.tsx": {
+                "action": "create",
+                "digest": shared_co_digest
+            }
+        },
+        "source": {
+            "kind": "shadcn",
+            "url": &pres_url,
+            "itemDigest": "sha256-pres-sib",
+            "itemName": "pres-item"
+        }
+    });
+    std::fs::write(
+        &ui_state_path,
+        serde_json::to_string_pretty(&ui_state).unwrap(),
+    )
+    .unwrap();
+
+    // Update `[pres_url, dropper_url]` in ONE batch while `dropper` v2 drops `shared-co.tsx`.
+    dropper_ver.store(2, std::sync::atomic::Ordering::SeqCst);
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &pres_url,
+            &dropper_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(
+        ws.file_exists("packages/ui/src/components/shared-co.tsx"),
+        "co-graph dropper must see pres-item's preserved sibling file and never delete it"
+    );
+}
+
+#[tokio::test]
+async fn cross_member_remove_protects_co_app_and_independent_sibling_handles_ambiguity_and_css_only_no_lpm()
+ {
+    let shadcn_server = MockServer::start().await;
+    let base_uri = shadcn_server.uri();
+    Mock::given(method("GET"))
+        .and(path("/r/co-split.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "co-split",
+            "type": "registry:block",
+            "files": [
+                {
+                    "path": "ui/co-split-ui.tsx",
+                    "type": "registry:ui",
+                    "content": "export const CoSplitUi = () => null;\n"
+                },
+                {
+                    "path": "page.tsx",
+                    "type": "registry:page",
+                    "target": "app/co-split/page.tsx",
+                    "content": "export default function Page() { return null; }\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/css-only-theme.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "css-only-theme",
+            "type": "registry:component",
+            "cssVars": { "light": { "only-css-var": "#333333" } },
+            "files": []
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/solo-ui.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "solo-ui",
+            "type": "registry:ui",
+            "cssVars": { "light": { "solo-var": "#555555" } },
+            "files": [{
+                "path": "ui/solo-ui.tsx",
+                "type": "registry:ui",
+                "content": "export const SoloUi = () => null;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let ws = TempProject::empty(
+        r#"{"name":"mono-rm","private":true,"workspaces":["apps/*","packages/*"]}"#,
+    );
+    ws.write_file(
+        "packages/ui/package.json",
+        r#"{"name":"@workspace/ui","version":"1.0.0","dependencies":{"tailwindcss":"^4.1.0"}}"#,
+    );
+    ws.write_file(
+        "packages/ui/src/styles/globals.css",
+        "@import \"tailwindcss\";\n",
+    );
+    ws.write_file(
+        "packages/ui/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    ws.write_file(
+        "packages/ui/components.json",
+        r#"{"style":"new-york-v4","tsx":true,"tailwind":{"config":"","css":"src/styles/globals.css","cssVariables":true},"aliases":{"components":"@/components","ui":"@/components"}}"#,
+    );
+
+    for app in ["web", "admin"] {
+        ws.write_file(
+            &format!("apps/{app}/package.json"),
+            &format!(r#"{{"name":"{app}","version":"1.0.0","dependencies":{{"next":"^15"}}}}"#),
+        );
+        ws.write_file(
+            &format!("apps/{app}/app/layout.tsx"),
+            "export default function L({children}: any) { return children; }\n",
+        );
+        ws.write_file(
+            &format!("apps/{app}/tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@/*":["./src/*"],"@workspace/ui/*":["../../packages/ui/src/*"]}}}"#,
+        );
+        ws.write_file(
+            &format!("apps/{app}/components.json"),
+            r#"{"style":"new-york-v4","tsx":true,"tailwind":{"config":"","css":"../../packages/ui/src/styles/globals.css","cssVariables":true},"aliases":{"components":"@workspace/ui/components","ui":"@workspace/ui/components","utils":"@workspace/ui/lib/utils"}}"#,
+        );
+    }
+
+    // `apps/cssonly` routes ONLY CSS to `packages/ui`, NOT `ui` files.
+    ws.write_file(
+        "apps/cssonly/package.json",
+        r#"{"name":"cssonly","version":"1.0.0"}"#,
+    );
+    ws.write_file(
+        "apps/cssonly/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    ws.write_file(
+        "apps/cssonly/components.json",
+        r#"{"style":"new-york-v4","tsx":true,"tailwind":{"config":"","css":"../../packages/ui/src/styles/globals.css","cssVariables":true},"aliases":{"components":"@/components","ui":"@/components/ui"}}"#,
+    );
+
+    let web_dir = ws.path().join("apps/web");
+    let admin_dir = ws.path().join("apps/admin");
+    let cssonly_dir = ws.path().join("apps/cssonly");
+    let ui_dir = ws.path().join("packages/ui");
+    let split_url = format!("{base_uri}/r/co-split.json");
+    let css_only_url = format!("{base_uri}/r/css-only-theme.json");
+    let solo_url = format!("{base_uri}/r/solo-ui.json");
+
+    // 1. Both `apps/web` and `apps/admin` install `co-split`. Removing from `apps/web`
+    // must keep `packages/ui/src/components/co-split-ui.tsx` alive for `apps/admin`!
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &split_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&ws)
+        .current_dir(&admin_dir)
+        .args([
+            "add",
+            &split_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args(["remove", &split_url])
+        .assert()
+        .success();
+    assert!(!ws.file_exists("apps/web/app/co-split/page.tsx"));
+    assert!(
+        ws.file_exists("packages/ui/src/components/co-split-ui.tsx"),
+        "shared UI file must stay intact while apps/admin still tracks co-split"
+    );
+    // Now removing from `apps/admin` removes BOTH `apps/admin`'s page AND `packages/ui`'s UI file.
+    lpm(&ws)
+        .current_dir(&admin_dir)
+        .args(["remove", &split_url])
+        .assert()
+        .success();
+    assert!(!ws.file_exists("apps/admin/app/co-split/page.tsx"));
+    assert!(!ws.file_exists("packages/ui/src/components/co-split-ui.tsx"));
+
+    // 2. CSS-only item tracked in `packages/ui/lpm-sources.json` with NO
+    // `packages/ui/.lpm/` directory: removing from `apps/web` must create
+    // `.lpm` cleanly and remove the injected CSS block.
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &css_only_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let _ = std::fs::remove_dir_all(ui_dir.join(".lpm"));
+    assert!(!ui_dir.join(".lpm").exists());
+    assert!(ui_dir.join("lpm-sources.json").exists());
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args(["remove", &css_only_url])
+        .assert()
+        .success();
+    assert!(
+        !ws.read_file("packages/ui/src/styles/globals.css")
+            .contains("--only-css-var")
+    );
+
+    // 3. `packages/ui` independently installs `solo-ui`, while `apps/cssonly` routes ONLY
+    // CSS (not `ui` files) to `packages/ui`. Removing `solo-ui` from `apps/cssonly` must
+    // NEVER delete `packages/ui/src/components/solo-ui.tsx`!
+    lpm(&ws)
+        .current_dir(&ui_dir)
+        .args([
+            "add",
+            &solo_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&ws)
+        .current_dir(&cssonly_dir)
+        .args([
+            "add",
+            &solo_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&ws)
+        .current_dir(&cssonly_dir)
+        .args(["remove", &solo_url])
+        .assert()
+        .success();
+    assert!(!ws.file_exists("apps/cssonly/src/components/ui/solo-ui.tsx"));
+    assert!(
+        ws.file_exists("packages/ui/src/components/solo-ui.tsx"),
+        "apps/cssonly only routes CSS to packages/ui and must never delete packages/ui's independent component"
+    );
+
+    // 4. Cross-operation URL fragment ambiguity: `apps/web` tracks `.../r/multi.json#page`
+    // and `packages/ui` tracks `.../r/multi.json#btn`. Bare `.../r/multi.json` must fail
+    // with ambiguity, while exact `.../r/multi.json#btn` from `apps/web` removes `#btn` cleanly.
+    let sha_digest = |content: &str| {
+        use sha2::{Digest, Sha256};
+        format!("sha256-{}", hex::encode(Sha256::digest(content.as_bytes())))
+    };
+    let multi_base = format!("{base_uri}/r/multi.json");
+    let multi_page = format!("{multi_base}#page");
+    let multi_btn = format!("{multi_base}#btn");
+    let multi_page_content = "export default 1;\n";
+    let multi_btn_content = "export const B = 1;\n";
+    ws.write_file("apps/web/app/multi/page.tsx", multi_page_content);
+    ws.write_file(
+        "packages/ui/src/components/multi-btn.tsx",
+        multi_btn_content,
+    );
+    let _ = std::fs::remove_file(web_dir.join(".lpm/added-sources.json"));
+    let _ = std::fs::remove_file(ui_dir.join(".lpm/added-sources.json"));
+    ws.write_file(
+        "apps/web/lpm-sources.json",
+        &serde_json::to_string_pretty(&json!({
+            "schemaVersion": 4,
+            "packages": {
+                &multi_page: {
+                    "version": "sha256-page",
+                    "files": {
+                        "app/multi/page.tsx": {
+                            "action": "create",
+                            "digest": sha_digest(multi_page_content)
+                        }
+                    },
+                    "source": { "kind": "shadcn", "url": &multi_page, "itemDigest": "sha256-page", "itemName": "page" }
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    ws.write_file(
+        "packages/ui/lpm-sources.json",
+        &serde_json::to_string_pretty(&json!({
+            "schemaVersion": 4,
+            "packages": {
+                &multi_btn: {
+                    "version": "sha256-btn",
+                    "files": {
+                        "src/components/multi-btn.tsx": {
+                            "action": "create",
+                            "digest": sha_digest(multi_btn_content)
+                        }
+                    },
+                    "source": { "kind": "shadcn", "url": &multi_btn, "itemDigest": "sha256-btn", "itemName": "btn" }
+                }
+            }
+        }))
+        .unwrap(),
+    );
+
+    let ambig_out = lpm(&ws)
+        .current_dir(&web_dir)
+        .args(["remove", &multi_base])
+        .output()
+        .unwrap();
+    assert!(
+        !ambig_out.status.success(),
+        "bare base URL matching distinct fragments across apps/web and packages/ui must fail with ambiguity"
+    );
+    assert!(ws.file_exists("apps/web/app/multi/page.tsx"));
+    assert!(ws.file_exists("packages/ui/src/components/multi-btn.tsx"));
+
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args(["remove", &multi_btn])
+        .assert()
+        .success();
+    assert!(!ws.file_exists("packages/ui/src/components/multi-btn.tsx"));
+    assert!(ws.file_exists("apps/web/app/multi/page.tsx"));
+
+    // 5. Cross-member `requiredBy` scoping & stale back-reference cleanup:
+    // `packages/ui` tracks `shared-child` with `requiredBy: ["parent-item"]`.
+    // An unrelated non-routing app (`apps/standalone`) tracking `parent-item`
+    // does NOT block removal, while routing `apps/web` DOES block until
+    // `apps/web` removes `parent-item` (which also cleans up the stale
+    // `requiredBy` entry in `packages/ui`).
+    let standalone_parent_content = "export const P = 1;\n";
+    let web_parent_content = "export default 1;\n";
+    let shared_child_content = "export const C = 1;\n";
+    ws.write_file(
+        "apps/standalone/package.json",
+        r#"{"name":"standalone","version":"1.0.0"}"#,
+    );
+    ws.write_file("apps/standalone/src/parent.tsx", standalone_parent_content);
+    ws.write_file(
+        "apps/standalone/lpm-sources.json",
+        &serde_json::to_string_pretty(&json!({
+            "schemaVersion": 4,
+            "packages": {
+                "parent-item": {
+                    "version": "sha256-p",
+                    "files": {
+                        "src/parent.tsx": {
+                            "action": "create",
+                            "digest": sha_digest(standalone_parent_content)
+                        }
+                    },
+                    "source": { "kind": "shadcn", "url": "https://example.test/r/parent-item.json", "itemDigest": "sha256-p", "itemName": "parent-item" }
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    ws.write_file("apps/web/app/parent/page.tsx", web_parent_content);
+    ws.write_file(
+        "apps/web/lpm-sources.json",
+        &serde_json::to_string_pretty(&json!({
+            "schemaVersion": 4,
+            "packages": {
+                "parent-item": {
+                    "version": "sha256-p",
+                    "files": {
+                        "app/parent/page.tsx": {
+                            "action": "create",
+                            "digest": sha_digest(web_parent_content)
+                        }
+                    },
+                    "source": { "kind": "shadcn", "url": "https://example.test/r/parent-item.json", "itemDigest": "sha256-p", "itemName": "parent-item" }
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    ws.write_file(
+        "packages/ui/src/components/shared-child.tsx",
+        shared_child_content,
+    );
+    ws.write_file(
+        "packages/ui/lpm-sources.json",
+        &serde_json::to_string_pretty(&json!({
+            "schemaVersion": 4,
+            "packages": {
+                "shared-child": {
+                    "version": "sha256-c",
+                    "files": {
+                        "src/components/shared-child.tsx": {
+                            "action": "create",
+                            "digest": sha_digest(shared_child_content)
+                        }
+                    },
+                    "requiredBy": ["parent-item"],
+                    "source": { "kind": "shadcn", "url": "https://example.test/r/shared-child.json", "itemDigest": "sha256-c", "itemName": "shared-child" }
+                }
+            }
+        }))
+        .unwrap(),
+    );
+
+    // Blocked while routing `apps/web` tracks `parent-item`.
+    let blocked = lpm(&ws)
+        .current_dir(&ui_dir)
+        .args(["remove", "shared-child"])
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    assert!(ws.file_exists("packages/ui/src/components/shared-child.tsx"));
+
+    // Removing `parent-item` from `apps/web` succeeds and cleans up `requiredBy`
+    // in `packages/ui`, even though non-routing `apps/standalone` still has `parent-item`.
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args(["remove", "parent-item"])
+        .assert()
+        .success();
+    assert!(!ws.file_exists("apps/web/app/parent/page.tsx"));
+
+    // Now `packages/ui` can remove `shared-child` cleanly without being blocked
+    // by unrelated `apps/standalone`.
+    lpm(&ws)
+        .current_dir(&ui_dir)
+        .args(["remove", "shared-child"])
+        .assert()
+        .success();
+    assert!(!ws.file_exists("packages/ui/src/components/shared-child.tsx"));
+}
+
+#[tokio::test]
+async fn cross_member_add_co_owns_identical_files_preserves_skipped_transfer_and_respects_strict_css_ownership()
+ {
+    let shadcn_server = MockServer::start().await;
+    let base_uri = shadcn_server.uri();
+
+    // 1. Two items sharing identical `lib/common.ts` in `packages/ui`.
+    Mock::given(method("GET"))
+        .and(path("/r/co-a.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "co-a",
+            "type": "registry:ui",
+            "files": [
+                {
+                    "path": "ui/co-a.tsx",
+                    "type": "registry:ui",
+                    "content": "export const CoA = 1;\n"
+                },
+                {
+                    "path": "lib/common.ts",
+                    "type": "registry:lib",
+                    "content": "export const common = () => 'shared';\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/co-b.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "co-b",
+            "type": "registry:ui",
+            "files": [
+                {
+                    "path": "ui/co-b.tsx",
+                    "type": "registry:ui",
+                    "content": "export const CoB = 1;\n"
+                },
+                {
+                    "path": "lib/common.ts",
+                    "type": "registry:lib",
+                    "content": "export const common = () => 'shared';\n"
+                }
+            ]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 2. Skipped cross-item transfer (`xa` -> `xb`) of a user-edited overwritten file.
+    let xa_ver = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let xa_ver_clone = xa_ver.clone();
+    Mock::given(method("GET"))
+        .and(path("/r/xa.json"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let v = xa_ver_clone.load(std::sync::atomic::Ordering::SeqCst);
+            if v == 1 {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "name": "xa",
+                    "type": "registry:ui",
+                    "files": [
+                        {
+                            "path": "ui/xmove.tsx",
+                            "type": "registry:ui",
+                            "content": "export const X = 'from-xa';\n"
+                        },
+                        {
+                            "path": "ui/xa-only.tsx",
+                            "type": "registry:ui",
+                            "content": "export const XaOnly = 1;\n"
+                        }
+                    ]
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "name": "xa",
+                    "type": "registry:ui",
+                    "files": [{
+                        "path": "ui/xa-only.tsx",
+                        "type": "registry:ui",
+                        "content": "export const XaOnly = 2;\n"
+                    }]
+                }))
+            }
+        })
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/xb.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "xb",
+            "type": "registry:ui",
+            "files": [{
+                "path": "ui/xmove.tsx",
+                "type": "registry:ui",
+                "content": "export const X = 'from-xb';\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 3. Local-only component item (no files or CSS routed to sibling).
+    Mock::given(method("GET"))
+        .and(path("/r/local-widget.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "local-widget",
+            "type": "registry:component",
+            "files": [{
+                "path": "components/local-widget.tsx",
+                "type": "registry:component",
+                "content": "export const LocalWidget = 1;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    // 4. Item whose sibling record has private stylesheet CSS (not routed from `apps/web`),
+    // plus a sibling-routed UI item whose prior record also holds private CSS, and an
+    // independent dep-only sibling record (`files: {}`, `cssInjection: null`).
+    Mock::given(method("GET"))
+        .and(path("/r/priv-css-item.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "priv-css-item",
+            "type": "registry:component",
+            "files": [{
+                "path": "components/priv-local.tsx",
+                "type": "registry:component",
+                "content": "export const PrivLocal = 1;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/priv-ui-item.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "priv-ui-item",
+            "type": "registry:ui",
+            "files": [{
+                "path": "ui/priv-ui.tsx",
+                "type": "registry:ui",
+                "content": "export const PrivUi = 1;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/r/dep-only-item.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "dep-only-item",
+            "type": "registry:component",
+            "files": [{
+                "path": "components/dep-only-local.tsx",
+                "type": "registry:component",
+                "content": "export const DepOnlyLocal = 1;\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let ws = TempProject::empty(
+        r#"{"name":"mono-co","private":true,"workspaces":["apps/*","packages/*"]}"#,
+    );
+    ws.write_file(
+        "packages/ui/package.json",
+        r#"{"name":"@workspace/ui","version":"1.0.0","dependencies":{"tailwindcss":"^4.1.0"}}"#,
+    );
+    ws.write_file(
+        "packages/ui/src/styles/globals.css",
+        "@import \"tailwindcss\";\n",
+    );
+    ws.write_file(
+        "packages/ui/src/styles/private.css",
+        "@import \"tailwindcss\";\n\n/* lpm:start priv-marker */\n:root {\n  --private-only: #111111;\n}\n/* lpm:end priv-marker */\n",
+    );
+    ws.write_file(
+        "apps/web/package.json",
+        r#"{"name":"web","version":"1.0.0"}"#,
+    );
+    ws.write_file(
+        "apps/web/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"],"@workspace/ui/*":["../../packages/ui/src/*"]}}}"#,
+    );
+    ws.write_file(
+        "apps/web/components.json",
+        r#"{"style":"new-york-v4","tsx":true,"tailwind":{"config":"","css":"../../packages/ui/src/styles/globals.css","cssVariables":true},"aliases":{"components":"@/components","ui":"@workspace/ui/components","lib":"@workspace/ui/lib","utils":"@workspace/ui/lib/utils"}}"#,
+    );
+
+    let web_dir = ws.path().join("apps/web");
+    let co_a_url = format!("{base_uri}/r/co-a.json");
+    let co_b_url = format!("{base_uri}/r/co-b.json");
+    let xa_url = format!("{base_uri}/r/xa.json");
+    let xb_url = format!("{base_uri}/r/xb.json");
+    let local_url = format!("{base_uri}/r/local-widget.json");
+    let priv_css_url = format!("{base_uri}/r/priv-css-item.json");
+    let priv_ui_url = format!("{base_uri}/r/priv-ui-item.json");
+    let dep_only_url = format!("{base_uri}/r/dep-only-item.json");
+
+    // Part 1: Co-owner `Create` entry on byte-identical `lib/common.ts`.
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &co_a_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &co_b_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(ws.file_exists("packages/ui/src/lib/common.ts"));
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args(["remove", &co_a_url])
+        .assert()
+        .success();
+    assert!(
+        ws.file_exists("packages/ui/src/lib/common.ts"),
+        "shared byte-identical lib/common.ts must remain while co-b is still installed"
+    );
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args(["remove", &co_b_url])
+        .assert()
+        .success();
+    assert!(!ws.file_exists("packages/ui/src/lib/common.ts"));
+
+    // Part 2: Skipped cross-item transfer (`xa` -> `xb`) preserves tracking and original overwrite backup!
+    ws.write_file(
+        "packages/ui/src/components/xmove.tsx",
+        "export const X = 'user-original';\n",
+    );
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &xa_url,
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    // User edits the overwritten file.
+    ws.write_file(
+        "packages/ui/src/components/xmove.tsx",
+        "export const X = 'user-edited';\n",
+    );
+    // Batch update: `xa` v2 drops `xmove.tsx`, `xb` adopts it (conflict -> kept_conflict / Skip).
+    xa_ver.store(2, std::sync::atomic::Ordering::SeqCst);
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &xa_url,
+            &xb_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        ws.read_file("packages/ui/src/components/xmove.tsx"),
+        "export const X = 'user-edited';\n"
+    );
+    let ui_sources: serde_json::Value =
+        serde_json::from_str(&ws.read_file("packages/ui/lpm-sources.json")).unwrap();
+    let xb_file_rec = &ui_sources["packages"][&xb_url]["files"]["src/components/xmove.tsx"];
+    assert_eq!(
+        xb_file_rec["action"], "overwrite",
+        "xb must inherit overwrite provenance on skipped cross-item transfer:\n{ui_sources}"
+    );
+    // Forced update then remove of `xb` must restore the user's ORIGINAL file (`user-original`)!
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &xb_url,
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args(["remove", &xb_url])
+        .assert()
+        .success();
+    assert_eq!(
+        ws.read_file("packages/ui/src/components/xmove.tsx"),
+        "export const X = 'user-original';\n",
+        "original user backup must survive skipped cross-item transfer and restore on remove"
+    );
+
+    // Part 3: Sibling CSS on a private stylesheet (`src/styles/private.css`) is NEVER stripped by `apps/web`.
+    let priv_digest = {
+        use sha2::{Digest, Sha256};
+        format!(
+            "sha256-{}",
+            hex::encode(Sha256::digest(b":root {\n  --private-only: #111111;\n}"))
+        )
+    };
+    let mut ui_state: serde_json::Value =
+        serde_json::from_str(&ws.read_file("packages/ui/lpm-sources.json")).unwrap();
+    ui_state["schemaVersion"] = json!(5);
+    ui_state["packages"][&priv_css_url] = json!({
+        "version": "sha256-priv",
+        "cssInjection": {
+            "file": "src/styles/private.css",
+            "marker": "priv-marker",
+            "digest": priv_digest
+        },
+        "source": {
+            "kind": "shadcn",
+            "url": &priv_css_url,
+            "itemDigest": "sha256-priv",
+            "itemName": "priv-css-item"
+        }
+    });
+    ui_state["packages"][&priv_ui_url] = json!({
+        "version": "sha256-priv-ui",
+        "cssInjection": {
+            "file": "src/styles/private.css",
+            "marker": "priv-marker",
+            "digest": priv_digest
+        },
+        "source": {
+            "kind": "shadcn",
+            "url": &priv_ui_url,
+            "itemDigest": "sha256-priv-ui",
+            "itemName": "priv-ui-item"
+        }
+    });
+    ui_state["packages"][&dep_only_url] = json!({
+        "version": "sha256-dep-only",
+        "dependencies": {
+            "independent-dep": {
+                "spec": "^1.0.0",
+                "section": "dependencies",
+                "inserted": true,
+                "createdSection": false
+            }
+        },
+        "source": {
+            "kind": "shadcn",
+            "url": &dep_only_url,
+            "itemDigest": "sha256-dep-only",
+            "itemName": "dep-only-item"
+        }
+    });
+    ws.write_file(
+        "packages/ui/package.json",
+        r#"{"name":"@workspace/ui","version":"1.0.0","dependencies":{"tailwindcss":"^4.1.0","independent-dep":"^1.0.0"}}"#,
+    );
+    ws.write_file(
+        "packages/ui/lpm-sources.json",
+        &serde_json::to_string_pretty(&ui_state).unwrap(),
+    );
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &priv_css_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &priv_ui_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(
+        ws.read_file("packages/ui/src/styles/private.css")
+            .contains("--private-only: #111111;"),
+        "private sibling stylesheet not routed by apps/web must never be pruned"
+    );
+    // Independent dep-only sibling record (`files: {}`, `cssInjection: null`) must
+    // NOT be treated as routed or reported as stale in `--dry-run`.
+    let dep_only_dry = lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &dep_only_url,
+            "--dry-run",
+            "--json",
+            "--yes",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(dep_only_dry.status.success());
+    let dep_only_dry_str = String::from_utf8_lossy(&dep_only_dry.stdout);
+    assert!(
+        !dep_only_dry_str.contains("independent-dep"),
+        "independent dep-only sibling record must not be treated as stale: {dep_only_dry_str}"
+    );
+
+    // Part 4: Corrupt sibling `packages/ui/lpm-sources.json` must NOT fail a purely local `lpm add` in `apps/web`.
+    ws.write_file("packages/ui/lpm-sources.json", "{ not valid json");
+    lpm(&ws)
+        .current_dir(&web_dir)
+        .args([
+            "add",
+            &local_url,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(ws.file_exists("apps/web/src/components/local-widget.tsx"));
+}
+
+#[tokio::test]
+async fn cross_member_remove_preserves_sibling_self_required_by_handles_bidirectional_deps_and_refuses_explicitly()
+ {
+    let sha_digest = |content: &str| {
+        use sha2::{Digest, Sha256};
+        format!("sha256-{}", hex::encode(Sha256::digest(content.as_bytes())))
+    };
+
+    let ws = TempProject::empty(
+        r#"{"name":"mono-rm-strict","private":true,"workspaces":["apps/*","packages/*"]}"#,
+    );
+    ws.write_file(
+        "packages/ui/package.json",
+        r#"{"name":"@workspace/ui","version":"1.0.0","dependencies":{"tailwindcss":"^4.1.0"}}"#,
+    );
+    ws.write_file(
+        "packages/ui/src/styles/globals.css",
+        "@import \"tailwindcss\";\n",
+    );
+    ws.write_file(
+        "packages/hooks/package.json",
+        r#"{"name":"@workspace/hooks","version":"1.0.0"}"#,
+    );
+
+    // `apps/web` routes `ui` -> `packages/ui`, `hooks` -> `packages/hooks`, CSS -> `packages/ui`.
+    ws.write_file(
+        "apps/web/package.json",
+        r#"{"name":"web","version":"1.0.0"}"#,
+    );
+    ws.write_file(
+        "apps/web/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"],"@workspace/ui/*":["../../packages/ui/src/*"],"@workspace/hooks/*":["../../packages/hooks/src/*"]}}}"#,
+    );
+    ws.write_file(
+        "apps/web/components.json",
+        r#"{"style":"new-york-v4","tsx":true,"tailwind":{"config":"","css":"../../packages/ui/src/styles/globals.css","cssVariables":true},"aliases":{"components":"@/components","ui":"@workspace/ui/components","hooks":"@workspace/hooks/hooks"}}"#,
+    );
+
+    // `apps/cssonly` routes ONLY CSS to `packages/ui`, NOT `ui` files.
+    ws.write_file(
+        "apps/cssonly/package.json",
+        r#"{"name":"cssonly","version":"1.0.0"}"#,
+    );
+    ws.write_file(
+        "apps/cssonly/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    ws.write_file(
+        "apps/cssonly/components.json",
+        r#"{"style":"new-york-v4","tsx":true,"tailwind":{"config":"","css":"../../packages/ui/src/styles/globals.css","cssVariables":true},"aliases":{"components":"@/components","ui":"@/components/ui"}}"#,
+    );
+
+    // `apps/localhooks` routes `ui` -> `packages/ui` but keeps `hooks` local!
+    ws.write_file(
+        "apps/localhooks/package.json",
+        r#"{"name":"localhooks","version":"1.0.0"}"#,
+    );
+    ws.write_file(
+        "apps/localhooks/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"],"@workspace/ui/*":["../../packages/ui/src/*"]}}}"#,
+    );
+    ws.write_file(
+        "apps/localhooks/components.json",
+        r#"{"style":"new-york-v4","tsx":true,"tailwind":{"config":"","css":"../../packages/ui/src/styles/globals.css","cssVariables":true},"aliases":{"components":"@/components","ui":"@workspace/ui/components","hooks":"@/hooks"}}"#,
+    );
+
+    // `apps/broken` has malformed `components.json` AND tracks `guarded-btn`.
+    ws.write_file(
+        "apps/broken/package.json",
+        r#"{"name":"broken","version":"1.0.0"}"#,
+    );
+    ws.write_file("apps/broken/components.json", "{ malformed json");
+
+    let web_dir = ws.path().join("apps/web");
+    let cssonly_dir = ws.path().join("apps/cssonly");
+    let localhooks_dir = ws.path().join("apps/localhooks");
+    let ui_dir = ws.path().join("packages/ui");
+    let hooks_dir = ws.path().join("packages/hooks");
+
+    // 1. Sibling self-record preservation in `cleanup_stale_sibling_required_by`:
+    // `packages/ui` tracks BOTH `self-parent` and `self-child` (requiredBy: ["self-parent"]),
+    // while `apps/cssonly` tracks its own local copy of `self-parent`.
+    let p_body = "export const P = 1;\n";
+    let c_body = "export const C = 1;\n";
+    ws.write_file("apps/cssonly/src/components/ui/self-parent.tsx", p_body);
+    ws.write_file("packages/ui/src/components/self-parent.tsx", p_body);
+    ws.write_file("packages/ui/src/components/self-child.tsx", c_body);
+    ws.write_file(
+        "apps/cssonly/lpm-sources.json",
+        &serde_json::to_string_pretty(&json!({
+            "schemaVersion": 4,
+            "packages": {
+                "self-parent": {
+                    "version": "sha256-p",
+                    "files": { "src/components/ui/self-parent.tsx": { "action": "create", "digest": sha_digest(p_body) } },
+                    "source": { "kind": "shadcn", "url": "https://example.test/r/self-parent.json", "itemDigest": "sha256-p", "itemName": "self-parent" }
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    ws.write_file(
+        "packages/ui/lpm-sources.json",
+        &serde_json::to_string_pretty(&json!({
+            "schemaVersion": 4,
+            "packages": {
+                "self-parent": {
+                    "version": "sha256-p",
+                    "files": { "src/components/self-parent.tsx": { "action": "create", "digest": sha_digest(p_body) } },
+                    "source": { "kind": "shadcn", "url": "https://example.test/r/self-parent.json", "itemDigest": "sha256-p", "itemName": "self-parent" }
+                },
+                "self-child": {
+                    "version": "sha256-c",
+                    "files": { "src/components/self-child.tsx": { "action": "create", "digest": sha_digest(c_body) } },
+                    "requiredBy": ["self-parent"],
+                    "source": { "kind": "shadcn", "url": "https://example.test/r/self-child.json", "itemDigest": "sha256-c", "itemName": "self-child" }
+                }
+            }
+        }))
+        .unwrap(),
+    );
+
+    lpm(&ws)
+        .current_dir(&cssonly_dir)
+        .args(["remove", "self-parent"])
+        .assert()
+        .success();
+    // `packages/ui`'s own `self-parent` survived, so `self-child` must STILL be protected!
+    assert!(ws.file_exists("packages/ui/src/components/self-parent.tsx"));
+    let rm_child = lpm(&ws)
+        .current_dir(&ui_dir)
+        .args(["remove", "self-child"])
+        .output()
+        .unwrap();
+    assert!(
+        !rm_child.status.success(),
+        "packages/ui's own surviving self-parent must keep protecting self-child"
+    );
+    assert!(ws.file_exists("packages/ui/src/components/self-child.tsx"));
+
+    // 2. Explicit error (non-zero exit) when nothing is removed locally and sibling removal is refused!
+    let refused_rm = lpm(&ws)
+        .current_dir(&cssonly_dir)
+        .args(["remove", "self-parent"])
+        .output()
+        .unwrap();
+    assert!(
+        !refused_rm.status.success(),
+        "removing a sibling-only unrouted item from apps/cssonly must exit non-zero with refusal reason, stdout={} stderr={}",
+        String::from_utf8_lossy(&refused_rm.stdout),
+        String::from_utf8_lossy(&refused_rm.stderr),
+    );
+
+    // 3. Bidirectional `requiredBy`: `apps/localhooks` keeps `local-hook` local with
+    // `requiredBy: ["ui-card"]`, while `ui-card` lives in `packages/ui` (routed from `apps/localhooks`).
+    let hook_body = "export const useH = () => 1;\n";
+    let card_body = "export const Card = 1;\n";
+    ws.write_file("apps/localhooks/src/hooks/use-h.ts", hook_body);
+    ws.write_file("packages/ui/src/components/ui-card.tsx", card_body);
+    ws.write_file(
+        "apps/localhooks/lpm-sources.json",
+        &serde_json::to_string_pretty(&json!({
+            "schemaVersion": 4,
+            "packages": {
+                "local-hook": {
+                    "version": "sha256-h",
+                    "files": { "src/hooks/use-h.ts": { "action": "create", "digest": sha_digest(hook_body) } },
+                    "requiredBy": ["ui-card"],
+                    "source": { "kind": "shadcn", "url": "https://example.test/r/local-hook.json", "itemDigest": "sha256-h", "itemName": "local-hook" }
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    ws.write_file(
+        "packages/ui/lpm-sources.json",
+        &serde_json::to_string_pretty(&json!({
+            "schemaVersion": 4,
+            "packages": {
+                "ui-card": {
+                    "version": "sha256-card",
+                    "files": { "src/components/ui-card.tsx": { "action": "create", "digest": sha_digest(card_body) } },
+                    "source": { "kind": "shadcn", "url": "https://example.test/r/ui-card.json", "itemDigest": "sha256-card", "itemName": "ui-card" }
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    let bidir_rm = lpm(&ws)
+        .current_dir(&localhooks_dir)
+        .args(["remove", "local-hook"])
+        .output()
+        .unwrap();
+    assert!(
+        !bidir_rm.status.success(),
+        "removing local-hook in apps/localhooks must fail while routed packages/ui still tracks ui-card"
+    );
+    assert!(ws.file_exists("apps/localhooks/src/hooks/use-h.ts"));
+
+    // 4. Third-app coupling: `apps/web` routes to BOTH `packages/ui` (`ui-card`) and
+    // `packages/hooks` (`shared-hook`, requiredBy: ["ui-card"]).
+    ws.write_file("packages/hooks/src/hooks/shared-hook.ts", hook_body);
+    ws.write_file(
+        "packages/hooks/lpm-sources.json",
+        &serde_json::to_string_pretty(&json!({
+            "schemaVersion": 4,
+            "packages": {
+                "shared-hook": {
+                    "version": "sha256-sh",
+                    "files": { "src/hooks/shared-hook.ts": { "action": "create", "digest": sha_digest(hook_body) } },
+                    "requiredBy": ["ui-card"],
+                    "source": { "kind": "shadcn", "url": "https://example.test/r/shared-hook.json", "itemDigest": "sha256-sh", "itemName": "shared-hook" }
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    let third_rm = lpm(&ws)
+        .current_dir(&hooks_dir)
+        .args(["remove", "shared-hook"])
+        .output()
+        .unwrap();
+    assert!(
+        !third_rm.status.success(),
+        "removing shared-hook in packages/hooks must fail while packages/ui tracks ui-card coupled via apps/web"
+    );
+    assert!(ws.file_exists("packages/hooks/src/hooks/shared-hook.ts"));
+
+    // 5. Malformed `components.json` in co-app (`apps/broken`) fails closed and protects `packages/ui`!
+    let btn_body = "export const Guarded = 1;\n";
+    ws.write_file("packages/ui/src/components/guarded-btn.tsx", btn_body);
+    ws.write_file("apps/broken/src/guarded-ref.tsx", btn_body);
+    ws.write_file(
+        "apps/broken/lpm-sources.json",
+        &serde_json::to_string_pretty(&json!({
+            "schemaVersion": 4,
+            "packages": {
+                "guarded-btn": {
+                    "version": "sha256-g",
+                    "files": { "src/guarded-ref.tsx": { "action": "create", "digest": sha_digest(btn_body) } },
+                    "source": { "kind": "shadcn", "url": "https://example.test/r/guarded-btn.json", "itemDigest": "sha256-g", "itemName": "guarded-btn" }
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    ws.write_file(
+        "packages/ui/lpm-sources.json",
+        &serde_json::to_string_pretty(&json!({
+            "schemaVersion": 4,
+            "packages": {
+                "guarded-btn": {
+                    "version": "sha256-g",
+                    "files": { "src/components/guarded-btn.tsx": { "action": "create", "digest": sha_digest(btn_body) } },
+                    "source": { "kind": "shadcn", "url": "https://example.test/r/guarded-btn.json", "itemDigest": "sha256-g", "itemName": "guarded-btn" }
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    let broken_rm = lpm(&ws)
+        .current_dir(&web_dir)
+        .args(["remove", "guarded-btn"])
+        .output()
+        .unwrap();
+    assert!(
+        !broken_rm.status.success(),
+        "removing guarded-btn from apps/web must refuse when apps/broken tracks it with malformed components.json"
+    );
+    assert!(
+        ws.file_exists("packages/ui/src/components/guarded-btn.tsx"),
+        "shared sibling file must stay protected when co-app components.json is malformed"
     );
 }

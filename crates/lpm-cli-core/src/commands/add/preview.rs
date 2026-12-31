@@ -313,6 +313,8 @@ pub(super) fn plan_package(
     destinations: &[PathBuf],
     content: &SourceContent<'_>,
     force: bool,
+    yes: bool,
+    json_output: bool,
     package: &AddTarget,
     version: &str,
     no_install_deps: bool,
@@ -321,6 +323,7 @@ pub(super) fn plan_package(
     recorded_install_path: Option<PathBuf>,
     recorded_slot_paths: BTreeMap<String, PathBuf>,
     update_options: super::AddUpdateOptions,
+    reconstructed_bases: &std::collections::HashMap<String, Vec<u8>>,
     preview: &mut PreviewState,
 ) -> Result<(), LpmError> {
     let mut state = match preview.state.take() {
@@ -424,6 +427,8 @@ pub(super) fn plan_package(
             )?;
         }
     }
+    let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::io::IsTerminal::is_terminal(&std::io::stderr());
     let mut tracked_files = Vec::with_capacity(files.len());
     let mut actions = Vec::with_capacity(files.len());
     let mut declared = HashSet::with_capacity(files.len());
@@ -526,6 +531,7 @@ pub(super) fn plan_package(
                 preview_merge_action = Some("skip");
             } else if let Some(base_bytes) =
                 super::merge::read_cached_base(&canonical_project, prev_digest)
+                    .or_else(|| reconstructed_bases.get(prev_digest).cloned())
             {
                 let theirs_opt = match &prepared {
                     Some(text) => Some(text.as_bytes().to_vec()),
@@ -547,7 +553,10 @@ pub(super) fn plan_package(
                                 ) {
                                     "overwrite"
                                 } else {
-                                    "skip"
+                                    return Err(LpmError::SourcePackage(format!(
+                                        "cannot 3-way merge '{}' (binary or exceeds merge size limit); re-run with --update --theirs or --force to take upstream",
+                                        display_dest
+                                    )));
                                 }
                             }
                             super::merge::ThreeWayMergeResult::Clean(_)
@@ -560,26 +569,36 @@ pub(super) fn plan_package(
                 } else if matches!(update_options.strategy, super::merge::MergeStrategy::Theirs) {
                     preview_merge_action = Some("overwrite");
                 } else {
-                    preview_merge_action = Some("skip");
+                    return Err(LpmError::SourcePackage(format!(
+                        "cannot 3-way merge '{}' (binary or exceeds merge size limit); re-run with --update --theirs or --force to take upstream",
+                        display_dest
+                    )));
                 }
             } else if matches!(update_options.strategy, super::merge::MergeStrategy::Theirs) {
                 preview_merge_action = Some("overwrite");
             } else {
-                preview_merge_action = Some("skip");
+                return Err(LpmError::SourcePackage(format!(
+                    "cannot 3-way merge '{}' (verified base for previous version is unavailable); re-run with --update --theirs or --force to take upstream",
+                    display_dest
+                )));
             }
         }
         let action = if let Some(merge_act) = preview_merge_action {
             merge_act
         } else if current.is_none() {
             "create"
-        } else if managed && current.as_ref() == Some(&incoming) {
+        } else if force && !managed {
+            "overwrite"
+        } else if current.as_ref() == Some(&incoming) {
             "skip"
         } else if managed || force {
             "overwrite"
+        } else if yes || json_output || !is_tty {
+            "kept_conflict"
         } else {
-            "skip"
+            "conflict"
         };
-        if matches!(action, "skip" | "conflict") {
+        if matches!(action, "skip" | "kept_conflict" | "conflict") {
             if let Some(previous_file) = previous_file {
                 if managed
                     && !preview
@@ -1180,7 +1199,11 @@ pub(super) fn plan_package(
     let removed = if candidates.is_empty() {
         Vec::new()
     } else {
-        plan::remove_unchanged_dependencies(preview.manifest(project)?, &candidates)?
+        plan::remove_unchanged_dependencies(
+            preview.manifest(project)?,
+            &candidates,
+            Some(&mut state),
+        )?
     };
     let tracked_dependencies = previous.as_ref().map(|record| {
         record

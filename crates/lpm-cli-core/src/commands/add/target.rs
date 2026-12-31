@@ -344,13 +344,57 @@ pub(super) fn parse_add_target(requested: &str) -> Result<(AddTarget, Option<Str
     Ok((add_target_for_name(name)?, version))
 }
 
+fn is_valid_npm_add_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.starts_with('.')
+        && !seg.starts_with('_')
+        && !seg.contains("..")
+        && seg.bytes().all(|b| {
+            !b.is_ascii_control()
+                && !b.is_ascii_whitespace()
+                && !matches!(b, b'/' | b'\\' | b':' | b'@')
+        })
+}
+
+fn validate_npm_add_target_name(name: &str) -> Result<(), LpmError> {
+    let sanitized = lpm_common::sanitize_terminal_inline(name);
+    if name.starts_with("./")
+        || name.starts_with("../")
+        || name.starts_with('/')
+        || name.starts_with('\\')
+        || name.starts_with("file:")
+        || name.starts_with("link:")
+        || name == "."
+        || name == ".."
+    {
+        return Err(LpmError::InvalidPackageName(format!(
+            "local path '{sanitized}' is not a valid `lpm add` target; pass a package name (e.g. `lodash` or `@lpm.dev/owner.pkg`) or a shadcn registry item"
+        )));
+    }
+    let valid = if let Some(rest) = name.strip_prefix('@') {
+        rest.split_once('/').is_some_and(|(scope, pkg)| {
+            is_valid_npm_add_segment(scope) && is_valid_npm_add_segment(pkg)
+        })
+    } else {
+        is_valid_npm_add_segment(name)
+    };
+    if !valid {
+        return Err(LpmError::InvalidPackageName(format!(
+            "'{sanitized}' is not a valid `lpm add` package target; pass a package name (e.g. `lodash` or `@lpm.dev/owner.pkg`) or a shadcn registry item"
+        )));
+    }
+    Ok(())
+}
+
 /// The target `name` identifies: only `@lpm.dev/` names route through
 /// `PackageName`; everything else stays verbatim and flows through npm or
-/// `.npmrc`.
+/// `.npmrc` after validating it is a package name rather than a local path or
+/// malformed specifier.
 pub(super) fn add_target_for_name(name: String) -> Result<AddTarget, LpmError> {
     if name.starts_with("@lpm.dev/") {
         Ok(AddTarget::Lpm(PackageName::parse(&name)?))
     } else {
+        validate_npm_add_target_name(&name)?;
         Ok(AddTarget::Npm { spec: name })
     }
 }

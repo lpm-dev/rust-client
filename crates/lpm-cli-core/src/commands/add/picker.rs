@@ -200,6 +200,7 @@ pub(super) fn fuzzy_multiselect(
     let mut state = PickerState::new(items, &initial_set, required, max_rows);
     let _ = term.hide_cursor();
     let _cursor_guard = CursorGuard(&term);
+    let mut key_reader = super::conflict::InterruptibleKeyReader::enter()?;
 
     let mut rendered_lines = 0usize;
     let result = loop {
@@ -229,9 +230,9 @@ pub(super) fn fuzzy_multiselect(
             Err(error) => break Err(error),
         };
 
-        // Use `read_key_raw` so Ctrl+C returns `Key::CtrlC` instead of raising
-        // SIGINT directly before cursor restoration runs.
-        let key = match term.read_key_raw() {
+        // Observe cancellation signals (SIGINT/SIGTERM/SIGHUP) while waiting for
+        // terminal input so dropping/terminating the session unwinds cleanly.
+        let key = match key_reader.read_key(&term) {
             Ok(key) => key,
             Err(error) => break Err(error),
         };
@@ -250,6 +251,7 @@ pub(super) fn fuzzy_multiselect(
     if rendered_lines > 0 {
         let _ = term.clear_last_lines(rendered_lines);
     }
+    drop(key_reader);
     drop(_cursor_guard);
 
     if result.is_ok() {
