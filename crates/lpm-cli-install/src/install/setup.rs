@@ -539,27 +539,6 @@ pub(super) fn resolve_auto_install_peers_in_dir(
     if let Some(val) = pkg.lpm.as_ref().and_then(|l| l.auto_install_peers) {
         return val;
     }
-    if let Some((_, Some(ws))) =
-        crate::workspace_discovery_cache::active_workspace_linker_context(project_dir)
-        && let Some(val) = ws
-            .root_package
-            .lpm
-            .as_ref()
-            .and_then(|l| l.auto_install_peers)
-    {
-        return val;
-    }
-    if let Some(ws) = crate::workspace_discovery_cache::active_workspace(project_dir) {
-        if let Some(val) = ws
-            .root_package
-            .lpm
-            .as_ref()
-            .and_then(|l| l.auto_install_peers)
-        {
-            return val;
-        }
-        return global_config.get_bool("auto-install-peers").unwrap_or(true);
-    }
     let read_manifest_auto_install_peers = |dir: &Path| -> Option<bool> {
         let raw = lpm_common::read_text_file_capped(
             &dir.join("package.json"),
@@ -572,6 +551,39 @@ pub(super) fn resolve_auto_install_peers_in_dir(
         .ok()?;
         root_pkg.lpm.as_ref().and_then(|l| l.auto_install_peers)
     };
+    match crate::workspace_discovery_cache::active_workspace_linker_context(project_dir) {
+        Some((false, None)) => {
+            if !lpm_workspace::is_same_directory(project_dir, policy_project_dir)
+                && let Some(val) = read_manifest_auto_install_peers(policy_project_dir)
+            {
+                return val;
+            }
+            return global_config.get_bool("auto-install-peers").unwrap_or(true);
+        }
+        Some((_, Some(ws))) => {
+            if let Some(val) = ws
+                .root_package
+                .lpm
+                .as_ref()
+                .and_then(|l| l.auto_install_peers)
+            {
+                return val;
+            }
+            return global_config.get_bool("auto-install-peers").unwrap_or(true);
+        }
+        Some((true, None)) | None => {}
+    }
+    if let Some(ws) = crate::workspace_discovery_cache::active_workspace(project_dir) {
+        if let Some(val) = ws
+            .root_package
+            .lpm
+            .as_ref()
+            .and_then(|l| l.auto_install_peers)
+        {
+            return val;
+        }
+        return global_config.get_bool("auto-install-peers").unwrap_or(true);
+    }
     if !lpm_workspace::is_same_directory(project_dir, policy_project_dir)
         && let Some(val) = read_manifest_auto_install_peers(policy_project_dir)
     {
@@ -624,17 +636,19 @@ pub(super) fn resolve_dedupe_peer_dependents(
     // Only walk workspace discovery when the caller did not already supply
     // `workspace_root`, avoiding per-member filesystem walks on hot paths.
     if workspace_root.is_none() {
-        if let Some((_, Some(ws))) =
+        if let Some((_, distinct_ws)) =
             crate::workspace_discovery_cache::active_workspace_linker_context(project_dir)
-            && let Some(val) = ws
-                .root_package
-                .lpm
-                .as_ref()
-                .and_then(|l| l.dedupe_peer_dependents)
         {
-            return val;
-        }
-        if let Ok(Some((location, root_pkg))) =
+            if let Some(ws) = distinct_ws
+                && let Some(val) = ws
+                    .root_package
+                    .lpm
+                    .as_ref()
+                    .and_then(|l| l.dedupe_peer_dependents)
+            {
+                return val;
+            }
+        } else if let Ok(Some((location, root_pkg))) =
             lpm_workspace::find_workspace_location_with_package(project_dir)
             && location.undeclared_project.is_none()
             && !lpm_workspace::is_same_directory(&location.root, project_dir)
@@ -999,5 +1013,125 @@ mod tests {
             "{error}"
         );
         refuse_a_project_without_links(project.path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cached_negative_workspace_context_does_not_fall_through_to_ancestor_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"name":"ws-root","workspaces":["apps/*"],"lpm":{"autoInstallPeers":false,"dedupePeerDependents":false}}"#,
+        )
+        .unwrap();
+        let member = root.path().join("apps").join("web");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"web","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let pkg = lpm_workspace::PackageJson::default();
+        let global_config = lpm_cli_config::GlobalConfig::empty();
+
+        // Scoping `member` with `workspace = None` represents a cached negative
+        // lookup; neither helper may fall through to walk up to `root`.
+        crate::workspace_discovery_cache::scope_discovery(&member, None, async {
+            assert!(
+                resolve_auto_install_peers_in_dir(&pkg, &member, &member, &global_config),
+                "cached negative workspace context must not fall through to parent workspace autoInstallPeers"
+            );
+            assert!(
+                resolve_dedupe_peer_dependents(&member, Some(&pkg), None, &global_config),
+                "cached negative workspace context must not fall through to parent workspace dedupePeerDependents"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn resolve_auto_install_peers_honors_policy_project_dir_under_negative_workspace_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("project");
+        let policy_project_dir = dir.path().join("policy-root");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::create_dir_all(&policy_project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            policy_project_dir.join("package.json"),
+            r#"{"name":"policy-root","lpm":{"autoInstallPeers":false}}"#,
+        )
+        .unwrap();
+
+        let pkg = lpm_workspace::PackageJson::default();
+        let global_config = lpm_cli_config::GlobalConfig::empty();
+
+        crate::workspace_discovery_cache::scope_discovery(&project_dir, None, async {
+            assert!(
+                !resolve_auto_install_peers_in_dir(
+                    &pkg,
+                    &project_dir,
+                    &policy_project_dir,
+                    &global_config,
+                ),
+                "policy_project_dir/package.json autoInstallPeers must still take precedence when negative workspace cache is active"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn resolve_auto_install_peers_inherits_workspace_root_for_undeclared_nested_project_in_member()
+     {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"name":"ws-root","workspaces":["apps/*"],"lpm":{"autoInstallPeers":false}}"#,
+        )
+        .unwrap();
+        let member = root.path().join("apps").join("web");
+        let nested = member.join("nested-tool");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"web","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            nested.join("package.json"),
+            r#"{"name":"nested-tool","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let policy_dir = root.path().join("external-policy");
+        std::fs::create_dir_all(&policy_dir).unwrap();
+        std::fs::write(
+            policy_dir.join("package.json"),
+            r#"{"name":"external-policy","lpm":{"autoInstallPeers":true}}"#,
+        )
+        .unwrap();
+
+        let ws = std::sync::Arc::new(
+            lpm_workspace::discover_workspace(root.path())
+                .unwrap()
+                .expect("workspace must be discovered"),
+        );
+        let pkg = lpm_workspace::PackageJson::default();
+        let global_config = lpm_cli_config::GlobalConfig::empty();
+
+        crate::workspace_discovery_cache::scope_discovery(root.path(), Some(ws), async {
+            assert!(
+                !resolve_auto_install_peers_in_dir(&pkg, &nested, &nested, &global_config),
+                "undeclared nested project inside a workspace member must inherit workspace root autoInstallPeers: false"
+            );
+            assert!(
+                !resolve_auto_install_peers_in_dir(&pkg, &member, &policy_dir, &global_config),
+                "workspace root autoInstallPeers must take precedence over policy_project_dir"
+            );
+        })
+        .await;
     }
 }

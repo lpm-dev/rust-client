@@ -213,10 +213,30 @@ pub(super) fn maybe_emit_post_install_lifecycle_hint(
         }
         crate::script_policy_config::ScriptPolicy::Allow => {}
         crate::script_policy_config::ScriptPolicy::Deny => {
-            let all_pkgs = script_owner_coordinates(project_dir, packages);
+            let mut hint_pkgs = script_owner_coordinates(project_dir, packages);
+            if !blocked_capture.state.blocked_packages.is_empty()
+                || !blocked_capture.state.pending_trusted_packages.is_empty()
+            {
+                let captured_script_coords: HashSet<(&str, &str)> = blocked_capture
+                    .state
+                    .blocked_packages
+                    .iter()
+                    .map(|p| (p.name.as_str(), p.version.as_str()))
+                    .chain(
+                        blocked_capture
+                            .state
+                            .pending_trusted_packages
+                            .iter()
+                            .map(|p| (p.name.as_str(), p.version.as_str())),
+                    )
+                    .collect();
+                hint_pkgs.retain(|(name, version, _)| {
+                    captured_script_coords.contains(&(name.as_str(), version.as_str()))
+                });
+            }
             crate::commands::rebuild::show_install_build_hint(
                 lpm_root,
-                &all_pkgs,
+                &hint_pkgs,
                 policy,
                 project_dir,
                 requested_capabilities,

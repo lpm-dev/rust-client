@@ -1042,6 +1042,178 @@ pub struct ReusableObjectValidationBatch {
     meta_dir_fd: Arc<std::sync::OnceLock<Option<std::os::fd::OwnedFd>>>,
 }
 
+/// Consolidated link-time hints loaded in a single `<sri>.json` read when
+/// `WarmObjectHints` were not pre-attached to a `V2Target`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ObjectLinkHints {
+    pub readonly_files: bool,
+    pub clean_package_root: bool,
+    pub no_lifecycle_scripts: bool,
+    pub expected_completeness: Option<(u64, u64)>,
+}
+
+struct ParsedRootManifestHints {
+    name: Option<String>,
+    version: Option<String>,
+    optional_peer_names: Option<Vec<String>>,
+    has_bin: Option<bool>,
+}
+
+fn manifest_bytes_may_contain_bin_key(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    let mut i = 0;
+    while i + 1 < len {
+        match bytes[i] {
+            b'"' if i + 5 <= len && &bytes[i..i + 5] == b"\"bin\"" => return true,
+            b'\\' if bytes[i + 1] == b'u' => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn parse_root_manifest_hints_from_bytes(
+    bytes: &[u8],
+    no_optional_peers: bool,
+) -> ParsedRootManifestHints {
+    let may_have_bin = manifest_bytes_may_contain_bin_key(bytes);
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return ParsedRootManifestHints {
+            name: None,
+            version: None,
+            optional_peer_names: None,
+            has_bin: (!may_have_bin).then_some(false),
+        };
+    };
+    let stripped = lpm_common::strip_utf8_bom_str(text);
+    if no_optional_peers && !may_have_bin {
+        let (name, version) = parse_manifest_identity_from_bytes(bytes);
+        return ParsedRootManifestHints {
+            name,
+            version,
+            optional_peer_names: None,
+            has_bin: Some(false),
+        };
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(stripped) else {
+        let (name, version) = parse_manifest_identity_from_bytes(bytes);
+        return ParsedRootManifestHints {
+            name,
+            version,
+            optional_peer_names: None,
+            has_bin: (!may_have_bin).then_some(false),
+        };
+    };
+    let Some(obj) = value.as_object() else {
+        return ParsedRootManifestHints {
+            name: None,
+            version: None,
+            optional_peer_names: None,
+            has_bin: Some(false),
+        };
+    };
+    let name = obj
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| super::object_record::clamp_manifest_name(s.to_owned()))
+        .filter(|s| !s.is_empty());
+    let version = obj
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| super::object_record::clamp_manifest_version(s.to_owned()))
+        .filter(|s| !s.is_empty());
+
+    let has_bin = if !may_have_bin {
+        Some(false)
+    } else {
+        let direct_bin = match obj.get("bin") {
+            Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+            Some(serde_json::Value::Object(map)) => map.iter().any(|(k, v)| {
+                !k.trim().is_empty() && v.as_str().is_some_and(|s| !s.trim().is_empty())
+            }),
+            _ => false,
+        };
+        let dirs_bin = obj
+            .get("directories")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|d| d.get("bin"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        Some(direct_bin || dirs_bin)
+    };
+
+    let optional_peer_names = if no_optional_peers {
+        None
+    } else {
+        let deps = obj
+            .get("dependencies")
+            .and_then(serde_json::Value::as_object);
+        let opt_deps = obj
+            .get("optionalDependencies")
+            .and_then(serde_json::Value::as_object);
+        let peers = obj
+            .get("peerDependencies")
+            .and_then(serde_json::Value::as_object);
+        let peer_meta = obj
+            .get("peerDependenciesMeta")
+            .and_then(serde_json::Value::as_object);
+        let mut names = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut overflow = false;
+        if let (Some(peers), Some(peer_meta)) = (peers, peer_meta) {
+            for (peer_name, peer_val) in peers {
+                if !peer_val.is_string() {
+                    continue;
+                }
+                if deps.is_some_and(|m| m.get(peer_name).is_some_and(serde_json::Value::is_string))
+                    || opt_deps
+                        .is_some_and(|m| m.get(peer_name).is_some_and(serde_json::Value::is_string))
+                {
+                    continue;
+                }
+                let is_optional = peer_meta
+                    .get(peer_name)
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|m| m.get("optional"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if is_optional {
+                    let next_total_bytes = total_bytes.saturating_add(peer_name.len());
+                    if peer_name.is_empty()
+                        || peer_name.len()
+                            > super::object_record::MAX_RECORDED_OPTIONAL_PEER_NAME_BYTES
+                        || peer_name
+                            .bytes()
+                            .any(|b| b == 0 || b == b'\n' || b == b'\r')
+                        || names.len() >= super::object_record::MAX_RECORDED_OPTIONAL_PEER_ENTRIES
+                        || next_total_bytes
+                            > super::object_record::MAX_RECORDED_OPTIONAL_PEER_TOTAL_BYTES
+                    {
+                        overflow = true;
+                        break;
+                    }
+                    total_bytes = next_total_bytes;
+                    names.push(peer_name.clone());
+                }
+            }
+        }
+        if overflow {
+            None
+        } else {
+            names.sort();
+            Some(names)
+        }
+    };
+
+    ParsedRootManifestHints {
+        name,
+        version,
+        optional_peer_names,
+        has_bin,
+    }
+}
+
 fn parse_manifest_identity_from_bytes(bytes: &[u8]) -> (Option<String>, Option<String>) {
     #[derive(serde::Deserialize)]
     struct ManifestIdentityOnly {
@@ -1385,11 +1557,60 @@ impl Store {
                     }
                     (cleaned_digest, cleaned_files, cleaned_bytes)
                 } else {
-                    let _ = super::integrity::remove_unusable_object_dir(
-                        object_dir,
-                        "lazy readonly conversion integrity mismatch",
-                    );
-                    return LazyReadonlyConversionOutcome::EvictedCorrupt;
+                    // When a package legitimately shipped one root OS junk file
+                    // (for example `.DS_Store`) and the OS later created another
+                    // (`Thumbs.db`), neither all-included nor all-excluded
+                    // matches. Check proper subsets of present root junk files
+                    // so only unshipped OS-added junk is stripped.
+                    let mut present_junk = Vec::new();
+                    for name in super::tree_hash::ROOT_OS_JUNK_NAMES {
+                        match object_dir.join(name).symlink_metadata() {
+                            Ok(meta) if meta.file_type().is_file() => present_junk.push(name),
+                            Ok(_) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(_) => return LazyReadonlyConversionOutcome::Skipped,
+                        }
+                    }
+                    let mut matched_subset = None;
+                    if present_junk.len() >= 2 {
+                        let subset_limit = (1usize << present_junk.len()) - 1;
+                        let mut excluded = Vec::with_capacity(present_junk.len());
+                        for mask in 1..subset_limit {
+                            excluded.clear();
+                            for (idx, name) in present_junk.iter().enumerate() {
+                                if (mask & (1usize << idx)) != 0 {
+                                    excluded.push(*name);
+                                }
+                            }
+                            let Ok((subset_digest, subset_files, subset_bytes)) =
+                                super::tree_hash::compute_object_tree_blake3_content_digest_excluding_root_junk(
+                                    object_dir,
+                                    &excluded,
+                                    false,
+                                )
+                            else {
+                                return LazyReadonlyConversionOutcome::Skipped;
+                            };
+                            if subset_digest == expected_blake3 {
+                                if try_strip_named_root_os_junk_files(object_dir, &excluded)
+                                    .is_err()
+                                {
+                                    return LazyReadonlyConversionOutcome::Skipped;
+                                }
+                                matched_subset = Some((subset_digest, subset_files, subset_bytes));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(matched) = matched_subset {
+                        matched
+                    } else {
+                        let _ = super::integrity::remove_unusable_object_dir(
+                            object_dir,
+                            "lazy readonly conversion integrity mismatch",
+                        );
+                        return LazyReadonlyConversionOutcome::EvictedCorrupt;
+                    }
                 }
             }
         } else {
@@ -1663,6 +1884,20 @@ impl ExtractedObject {
         self.published_record
             .as_ref()
             .is_some_and(|record| record.no_optional_peers)
+    }
+
+    /// Cached unshadowed optional `peerDependencies` names parsed during cold extraction.
+    pub fn optional_peer_names(&self) -> Option<&[String]> {
+        self.published_record
+            .as_ref()
+            .and_then(|record| record.optional_peer_names.as_deref())
+    }
+
+    /// Cached `has_bin` hint parsed during cold extraction.
+    pub fn has_bin(&self) -> Option<bool> {
+        self.published_record
+            .as_ref()
+            .and_then(|record| record.has_bin)
     }
 
     /// Returns `true` when this freshly published object's `package.json` was
@@ -2828,6 +3063,26 @@ impl Store {
             return None;
         }
         record.expected_file_count.zip(record.expected_total_bytes)
+    }
+
+    /// Read materialization, lifecycle, and completeness hints from `source_sri`'s
+    /// `ObjectRecord` in a single file read.
+    pub fn object_link_hints(&self, source_sri: &str) -> ObjectLinkHints {
+        let Ok(canonical) = self.paths.object_dir(source_sri) else {
+            return ObjectLinkHints::default();
+        };
+        let Some(record) = read_object_record(&canonical) else {
+            return ObjectLinkHints::default();
+        };
+        if record.source_sri != source_sri {
+            return ObjectLinkHints::default();
+        }
+        ObjectLinkHints {
+            readonly_files: record.readonly_files,
+            clean_package_root: record.clean_package_root,
+            no_lifecycle_scripts: record.no_lifecycle_scripts,
+            expected_completeness: record.expected_file_count.zip(record.expected_total_bytes),
+        }
     }
 
     /// Best-effort eviction of a store object detected as incomplete or
@@ -8686,6 +8941,7 @@ impl Store {
             package_json_ino: staged_pkg_json_ino,
             package_json_mtime_nanos: staged_pkg_json_mtime_nanos,
         } = staged;
+        let no_in_tree_markers = clean_package_root;
         #[cfg(target_os = "macos")]
         let clean_package_root = if clean_package_root {
             // `objects/` is already `0o700` with inherited ACLs dropped, so setting
@@ -8705,20 +8961,37 @@ impl Store {
             let _ = clean_package_root;
             false
         };
-        // Extract `manifest_name` and `manifest_version` before branching on v2
-        // vs v3 file-CAS so both store layouts carry the tarball's declared
-        // package identity.
+        // Extract `manifest_name` and `manifest_version` (and optional peer / bin
+        // hints for v2 records) before branching on v2 vs v3 file-CAS.
         let pkg_json_bytes_once = match root_package_json {
             Some(bytes) => Ok(bytes),
             None => lpm_common::read_file_capped(&tmp_dir.join("package.json"), 1024 * 1024)
                 .map_err(|_| ()),
         };
-        let (extracted_manifest_name, extracted_manifest_version) = pkg_json_bytes_once
-            .as_ref()
-            .ok()
-            .map_or((None, None), |bytes| {
-                parse_manifest_identity_from_bytes(bytes)
-            });
+        let no_optional_peers_fast = pkg_json_bytes_once.as_ref().is_ok_and(|bytes| {
+            const PEER_META_KEY: &[u8] = b"peerDependenciesMeta";
+            const UNICODE_ESCAPE: &[u8] = b"\\u";
+            !bytes
+                .windows(PEER_META_KEY.len())
+                .any(|w| w == PEER_META_KEY)
+                && !bytes
+                    .windows(UNICODE_ESCAPE.len())
+                    .any(|w| w == UNICODE_ESCAPE)
+        });
+        let ParsedRootManifestHints {
+            name: extracted_manifest_name,
+            version: extracted_manifest_version,
+            optional_peer_names: extracted_optional_peer_names,
+            has_bin: extracted_has_bin,
+        } = pkg_json_bytes_once.as_ref().ok().map_or(
+            ParsedRootManifestHints {
+                name: None,
+                version: None,
+                optional_peer_names: None,
+                has_bin: None,
+            },
+            |bytes| parse_root_manifest_hints_from_bytes(bytes, no_optional_peers_fast),
+        );
         // The default store keeps an object's identity in one record beside
         // its tree. v3 keeps it in the tree, where its CAS source reads it.
         let (integrities, record) = if self.file_cas.is_none() {
@@ -8729,14 +9002,7 @@ impl Store {
             let (no_optional_peers, no_lifecycle_scripts) = {
                 match pkg_json_bytes_once {
                     Ok(bytes) => {
-                        const PEER_META_KEY: &[u8] = b"peerDependenciesMeta";
-                        const UNICODE_ESCAPE: &[u8] = b"\\u";
-                        let no_opt = !bytes
-                            .windows(PEER_META_KEY.len())
-                            .any(|w| w == PEER_META_KEY)
-                            && !bytes
-                                .windows(UNICODE_ESCAPE.len())
-                                .any(|w| w == UNICODE_ESCAPE);
+                        let no_opt = no_optional_peers_fast;
                         let has_binding_gyp = match has_root_binding_gyp {
                             Some(true) => true,
                             #[cfg(target_os = "linux")]
@@ -8822,6 +9088,9 @@ impl Store {
                 };
             let mut record = ObjectRecord::new(sri, object_identity.clone(), tree_snapshot)
                 .with_materialization_flags(readonly_files, clean_package_root, no_optional_peers)
+                .with_no_in_tree_markers(no_in_tree_markers)
+                .with_optional_peer_names(extracted_optional_peer_names)
+                .with_has_bin(extracted_has_bin)
                 .with_no_lifecycle_scripts(no_lifecycle_scripts)
                 .with_has_bundled_node_modules(has_bundled_node_modules)
                 .with_manifest_name(extracted_manifest_name.clone())
@@ -11923,8 +12192,8 @@ impl Store {
         if !self.security_analysis_policy.is_enabled() {
             return;
         }
-        let has_clean_root =
-            read_object_record(object_dir).is_some_and(|record| record.clean_package_root);
+        let has_clean_root = read_object_record(object_dir)
+            .is_some_and(|record| record.clean_package_root || record.no_in_tree_markers);
         if !has_clean_root
             && lpm_security::behavioral::read_cached_analysis(object_dir, sri).is_some()
         {
@@ -11955,8 +12224,9 @@ impl Store {
             if record.source_sri != sri {
                 return;
             }
-            if record.clean_package_root {
+            if record.clean_package_root || record.no_in_tree_markers {
                 record.clean_package_root = false;
+                record.no_in_tree_markers = false;
                 if replace_object_record(object_dir, &record).is_err() {
                     return;
                 }
@@ -12017,6 +12287,7 @@ impl Store {
                 record.object_dir_nlink = nlink;
             }
             record.clean_package_root = false;
+            record.no_in_tree_markers = false;
             let _ = replace_object_record(object_dir, &record);
         }
     }
@@ -14799,13 +15070,30 @@ impl Store {
     /// [`Self::path_needs_project_populate_cap`] result so callers avoid
     /// repeating per-package `statfs` + `stat` calls.
     pub fn acquire_project_populate_permit_if(needs_cap: bool) -> Option<VolumePopulatePermit> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Self::acquire_project_populate_permit_for(needs_cap, false)
+    }
+
+    /// Acquire a bounded volume-populate permit when mutating a volume whose
+    /// kernel metadata/reflink lock degrades above a small writer cap.
+    ///
+    /// On Linux btrfs, `linkat(2)` hardlinks do not trigger reflink extent-tree
+    /// contention, so the 2-writer cap is bypassed when `using_hardlinks` is true.
+    pub fn acquire_project_populate_permit_for(
+        needs_cap: bool,
+        using_hardlinks: bool,
+    ) -> Option<VolumePopulatePermit> {
+        #[cfg(target_os = "macos")]
         {
+            let _ = using_hardlinks;
             needs_cap.then(acquire_volume_populate_permit)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            (needs_cap && !using_hardlinks).then(acquire_volume_populate_permit)
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            let _ = needs_cap;
+            let _ = (needs_cap, using_hardlinks);
             None
         }
     }
@@ -14846,7 +15134,11 @@ fn strip_root_os_junk_files(dir: &Path) {
 /// `Thumbs.db`, `desktop.ini`). Returns an error if a present regular junk
 /// file cannot be unlinked (for example on a read-only directory).
 fn try_strip_root_os_junk_files(dir: &Path) -> std::io::Result<()> {
-    for name in [".DS_Store", "Thumbs.db", "desktop.ini"] {
+    try_strip_named_root_os_junk_files(dir, &super::tree_hash::ROOT_OS_JUNK_NAMES)
+}
+
+fn try_strip_named_root_os_junk_files(dir: &Path, names: &[&str]) -> std::io::Result<()> {
+    for name in names {
         let candidate = dir.join(name);
         match candidate.symlink_metadata() {
             Ok(meta) if meta.file_type().is_file() => {
@@ -14867,11 +15159,10 @@ fn try_strip_root_os_junk_files(dir: &Path) -> std::io::Result<()> {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn acquire_volume_populate_permit() -> VolumePopulatePermit {
     // On macOS APFS, cap concurrent mutating link populates to the host CPU
-    // count in [2, 4] (3 on 3-vCPU runners to avoid oversubscribing APFS volume
-    // metadata locks alongside extractors, 4 on 4+ CPU Apple Silicon). Linux
-    // btrfs peaks at 2 concurrent writers.
+    // count in [2, 6] (3 on 3-vCPU CI runners, up to 6 on multi-core Apple
+    // Silicon). Linux btrfs copy/reflink populates cap at 2 concurrent writers.
     #[cfg(target_os = "macos")]
-    let max_writers: usize = lpm_common::resources::effective_cpu_count().clamp(2, 4);
+    let max_writers: usize = lpm_common::resources::effective_cpu_count().clamp(2, 6);
     #[cfg(target_os = "linux")]
     let max_writers: usize = 2;
     let (lock, cvar) = volume_populate_gate();

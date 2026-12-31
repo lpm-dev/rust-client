@@ -496,11 +496,13 @@ pub(super) async fn prevalidate_v2_reusable_objects_with_fresh(
     if !remaining_candidates.is_empty() {
         concurrency = v2_cache_check_concurrency(remaining_candidates.len());
         let worker_count = concurrency.min(remaining_candidates.len());
-        let work_queue = Arc::new(std::sync::Mutex::new(remaining_candidates.into_iter()));
+        let remaining_candidates = Arc::new(remaining_candidates);
+        let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut workers = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
-            let work_queue = Arc::clone(&work_queue);
+            let remaining_candidates = Arc::clone(&remaining_candidates);
+            let next_idx = Arc::clone(&next_idx);
             let cancel = Arc::clone(&cancel);
             let store_v2 = Arc::clone(&store_v2);
             let validation_batch = validation_batch.clone();
@@ -510,15 +512,12 @@ pub(super) async fn prevalidate_v2_reusable_objects_with_fresh(
                     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
-                    let next = work_queue
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .next();
-                    let Some(sri) = next else {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(sri) = remaining_candidates.get(idx) else {
                         break;
                     };
-                    match store_v2.reusable_object_with_timings_in_batch(&sri, &validation_batch) {
-                        Ok((hit, timings)) => local.push((sri, hit, timings)),
+                    match store_v2.reusable_object_with_timings_in_batch(sri, &validation_batch) {
+                        Ok((hit, timings)) => local.push((sri.clone(), hit, timings)),
                         Err(error) => {
                             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                             return Err(error);

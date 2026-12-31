@@ -1235,13 +1235,38 @@ impl UnixPathAuthorityStamp {
             uid: meta.uid(),
         }
     }
+
+    /// For real ancestor directories, track identity and ownership/mode bits
+    /// (`dev`, `ino`, `mode`, `uid`) so unrelated sibling entries written in
+    /// `/etc` or `$TMPDIR` do not spuriously invalidate the stamp while `chmod`,
+    /// `chown`, or directory replacement still invalidate immediately.
+    fn from_ancestor_metadata(meta: &std::fs::Metadata) -> Self {
+        if meta.file_type().is_dir() {
+            use std::os::unix::fs::MetadataExt;
+
+            Self {
+                len: 0,
+                modified: None,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime: 0,
+                ctime_nsec: 0,
+                mode: meta.mode(),
+                uid: meta.uid(),
+            }
+        } else {
+            Self::from_metadata(meta)
+        }
+    }
 }
 
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ManagedPolicyStamp {
     file: UnixPathAuthorityStamp,
+    saw_symlink: bool,
     canonical_path: PathBuf,
+    canonical_file: Option<UnixPathAuthorityStamp>,
     /// Stamps for every lexical ancestor directory from the policy parent up to `/`.
     lexical_ancestors: Vec<UnixPathAuthorityStamp>,
     /// Stamps for every canonical ancestor directory validated by
@@ -1252,6 +1277,16 @@ struct ManagedPolicyStamp {
 
 #[cfg(unix)]
 impl ManagedPolicyStamp {
+    fn is_clean_absolute(path: &Path) -> bool {
+        path.is_absolute()
+            && !path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::CurDir | std::path::Component::ParentDir
+                )
+            })
+    }
+
     fn capture(path: &Path) -> Result<Option<Self>, std::io::Error> {
         let meta = match std::fs::symlink_metadata(path) {
             Ok(meta) => meta,
@@ -1259,6 +1294,8 @@ impl ManagedPolicyStamp {
             Err(error) => return Err(error),
         };
         let file = UnixPathAuthorityStamp::from_metadata(&meta);
+        let file_is_symlink = meta.file_type().is_symlink();
+        let mut saw_symlink = file_is_symlink || !Self::is_clean_absolute(path);
         let mut lexical_ancestors = Vec::new();
         let mut current = path.parent();
         while let Some(dir) = current {
@@ -1266,26 +1303,117 @@ impl ManagedPolicyStamp {
                 break;
             }
             let dir_meta = std::fs::symlink_metadata(dir)?;
-            lexical_ancestors.push(UnixPathAuthorityStamp::from_metadata(&dir_meta));
+            if dir_meta.file_type().is_symlink() {
+                saw_symlink = true;
+            }
+            lexical_ancestors.push(UnixPathAuthorityStamp::from_ancestor_metadata(&dir_meta));
             current = dir.parent();
         }
-        let canonical_path = std::fs::canonicalize(path)?;
-        let mut canonical_ancestors = Vec::new();
-        let mut canonical_current = canonical_path.parent();
+        let (canonical_path, canonical_file, canonical_ancestors) = if !saw_symlink {
+            (path.to_path_buf(), None, lexical_ancestors.clone())
+        } else {
+            let canonical_path = std::fs::canonicalize(path)?;
+            let canonical_file = file_is_symlink
+                .then(|| {
+                    std::fs::symlink_metadata(&canonical_path)
+                        .map(|m| UnixPathAuthorityStamp::from_metadata(&m))
+                })
+                .transpose()?;
+            let mut canonical_ancestors = Vec::new();
+            let mut canonical_current = canonical_path.parent();
+            while let Some(dir) = canonical_current {
+                if dir.as_os_str().is_empty() {
+                    break;
+                }
+                let dir_meta = std::fs::symlink_metadata(dir)?;
+                canonical_ancestors.push(UnixPathAuthorityStamp::from_ancestor_metadata(&dir_meta));
+                canonical_current = dir.parent();
+            }
+            (canonical_path, canonical_file, canonical_ancestors)
+        };
+        Ok(Some(Self {
+            file,
+            saw_symlink,
+            canonical_path,
+            canonical_file,
+            lexical_ancestors,
+            canonical_ancestors,
+        }))
+    }
+
+    /// Re-verifies a previously captured stamp. Direct non-symlink paths skip
+    /// `canonicalize(2)` entirely; paths that traversed a symlink fall back to
+    /// `canonicalize(2)` so multi-hop symlink retargeting is always caught.
+    fn matches_live(&self, path: &Path) -> Result<Option<bool>, std::io::Error> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if UnixPathAuthorityStamp::from_metadata(&meta) != self.file {
+            return Ok(Some(false));
+        }
+        let mut idx = 0usize;
+        let mut current = path.parent();
+        while let Some(dir) = current {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            let dir_meta = std::fs::symlink_metadata(dir)?;
+            if self.lexical_ancestors.get(idx)
+                != Some(&UnixPathAuthorityStamp::from_ancestor_metadata(&dir_meta))
+            {
+                return Ok(Some(false));
+            }
+            idx += 1;
+            current = dir.parent();
+        }
+        if idx != self.lexical_ancestors.len() {
+            return Ok(Some(false));
+        }
+        if !self.saw_symlink {
+            return Ok(Some(true));
+        }
+        // `symlink_metadata(path)` already succeeded above, so `NotFound` when
+        // resolving or re-stating the canonical target means a dangling symlink
+        // or concurrent replacement — force the serialized cache-miss path so
+        // `load_managed_policy()` fails closed instead of treating it as absent.
+        let live_canonical = match std::fs::canonicalize(path) {
+            Ok(resolved) => resolved,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Some(false)),
+            Err(error) => return Err(error),
+        };
+        if live_canonical != self.canonical_path {
+            return Ok(Some(false));
+        }
+        if let Some(expected_canonical_file) = self.canonical_file {
+            let canonical_meta = match std::fs::symlink_metadata(&live_canonical) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Some(false));
+                }
+                Err(error) => return Err(error),
+            };
+            if UnixPathAuthorityStamp::from_metadata(&canonical_meta) != expected_canonical_file {
+                return Ok(Some(false));
+            }
+        }
+        let mut canonical_idx = 0usize;
+        let mut canonical_current = live_canonical.parent();
         while let Some(dir) = canonical_current {
             if dir.as_os_str().is_empty() {
                 break;
             }
             let dir_meta = std::fs::symlink_metadata(dir)?;
-            canonical_ancestors.push(UnixPathAuthorityStamp::from_metadata(&dir_meta));
+            if self.canonical_ancestors.get(canonical_idx)
+                != Some(&UnixPathAuthorityStamp::from_ancestor_metadata(&dir_meta))
+            {
+                return Ok(Some(false));
+            }
+            canonical_idx += 1;
             canonical_current = dir.parent();
         }
-        Ok(Some(Self {
-            file,
-            canonical_path,
-            lexical_ancestors,
-            canonical_ancestors,
-        }))
+        Ok(Some(canonical_idx == self.canonical_ancestors.len()))
     }
 }
 
@@ -1337,25 +1465,34 @@ pub(super) fn load_managed_policy() -> Result<Option<ManagedPolicy>, LpmError> {
         // Always inspect the policy file and every ancestor directory via
         // `symlink_metadata` so newly-created, replaced, or chmod/chown'd
         // policy files or parents are never shadowed by a stale cache entry.
-        let Some(current_stamp) = ManagedPolicyStamp::capture(&path)
-            .map_err(|error| privileged_policy_io_error(&path, "inspect", error))?
-        else {
-            cache
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&path);
-            return Ok(None);
-        };
-
-        if let Some((cached_stamp, cached_policy)) = cache
+        let cached_entry = cache
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&path)
-            && *cached_stamp == current_stamp
-        {
-            return Ok(Some(cached_policy.clone()));
+            .cloned();
+        if let Some((cached_stamp, cached_policy)) = cached_entry {
+            match cached_stamp
+                .matches_live(&path)
+                .map_err(|error| privileged_policy_io_error(&path, "inspect", error))?
+            {
+                None => {
+                    cache
+                        .entries
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&path);
+                    return Ok(None);
+                }
+                Some(true) => return Ok(Some(cached_policy)),
+                Some(false) => {}
+            }
+        } else {
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(privileged_policy_io_error(&path, "inspect", error)),
+            }
         }
 
         // Serialize cache-miss disk reads so concurrent workers share a single
@@ -2747,6 +2884,16 @@ mod access_tests {
                     stamp_before, stamp_after,
                     "parent directory permission change must invalidate the managed policy stamp"
                 );
+                assert_eq!(
+                    stamp_before.matches_live(&policy_path).unwrap(),
+                    Some(false),
+                    "live stamp verification must detect parent chmod without canonicalize"
+                );
+                assert_eq!(
+                    stamp_after.matches_live(&policy_path).unwrap(),
+                    Some(true),
+                    "live stamp verification must match unchanged direct policy path"
+                );
 
                 // Changing a canonical ancestor behind a symlinked ancestor must also
                 // invalidate the stamp (matching macOS `/etc` -> `/private/etc`).
@@ -2771,6 +2918,54 @@ mod access_tests {
                     sym_stamp_before, sym_stamp_after,
                     "canonical ancestor permission change behind a symlinked parent must invalidate the managed policy stamp"
                 );
+                assert_eq!(
+                    sym_stamp_before.matches_live(&via_symlink).unwrap(),
+                    Some(false),
+                    "live stamp verification must detect canonical ancestor chmod without canonicalize"
+                );
+                assert_eq!(
+                    sym_stamp_after.matches_live(&via_symlink).unwrap(),
+                    Some(true),
+                    "live stamp verification must match unchanged symlinked policy path"
+                );
+
+                // When the policy path itself is a symlink, mutating its target file must
+                // invalidate the live stamp even though the symlink inode itself is unchanged.
+                let direct_link = dir.path().join("policy-symlink.toml");
+                std::os::unix::fs::symlink(&real_policy, &direct_link).unwrap();
+                let link_stamp = super::ManagedPolicyStamp::capture(&direct_link)
+                    .unwrap()
+                    .expect("direct symlink policy stamp must exist");
+                assert_eq!(link_stamp.matches_live(&direct_link).unwrap(), Some(true));
+                std::fs::write(&real_policy, "minimum-release-age-secs = 7200\n").unwrap();
+                assert_eq!(
+                    link_stamp.matches_live(&direct_link).unwrap(),
+                    Some(false),
+                    "mutating the target behind a symlinked policy path must invalidate matches_live"
+                );
+
+                // Multi-hop symlink chain: retargeting an intermediate symlink hop must
+                // invalidate matches_live even though the outer link and old target stay intact.
+                let other_policy = real_sub.join("other-security-policy.toml");
+                std::fs::write(&other_policy, "minimum-release-age-secs = 9999\n").unwrap();
+                let hop_inner = dir.path().join("policy-hop-inner.toml");
+                let hop_outer = dir.path().join("policy-hop-outer.toml");
+                std::os::unix::fs::symlink(&real_policy, &hop_inner).unwrap();
+                std::os::unix::fs::symlink(&hop_inner, &hop_outer).unwrap();
+                let multihop_stamp = super::ManagedPolicyStamp::capture(&hop_outer)
+                    .unwrap()
+                    .expect("multi-hop symlink policy stamp must exist");
+                assert_eq!(
+                    multihop_stamp.matches_live(&hop_outer).unwrap(),
+                    Some(true)
+                );
+                std::fs::remove_file(&hop_inner).unwrap();
+                std::os::unix::fs::symlink(&other_policy, &hop_inner).unwrap();
+                assert_eq!(
+                    multihop_stamp.matches_live(&hop_outer).unwrap(),
+                    Some(false),
+                    "retargeting an intermediate symlink hop must invalidate matches_live"
+                );
             }
 
             // Deleting the policy file must immediately drop the cached entry.
@@ -2781,5 +2976,65 @@ mod access_tests {
             );
         })
         .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_policy_stamp_and_cache_fail_closed_when_symlink_target_becomes_dangling() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_policy = dir.path().join("real-security-policy.toml");
+        std::fs::write(&real_policy, "minimum-release-age-secs = 3600\n").unwrap();
+        let policy_link = dir.path().join("security-policy.toml");
+        std::os::unix::fs::symlink(&real_policy, &policy_link).unwrap();
+
+        let stamp = super::ManagedPolicyStamp::capture(&policy_link)
+            .unwrap()
+            .expect("symlinked policy stamp must exist");
+        assert_eq!(stamp.matches_live(&policy_link).unwrap(), Some(true));
+
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::update([(
+            super::SECURITY_POLICY_PATH_ENV,
+            Some(policy_link.as_os_str().to_os_string()),
+        )]);
+        let cache = super::new_managed_policy_cache();
+        super::scope_managed_policy_cache(cache, async {
+            let loaded = super::load_managed_policy().unwrap();
+            assert_eq!(
+                loaded.as_ref().and_then(|p| p.minimum_release_age_secs),
+                Some(3600)
+            );
+
+            // Removing the target turns the cached policy path into a dangling symlink.
+            std::fs::remove_file(&real_policy).unwrap();
+            assert_eq!(
+                stamp.matches_live(&policy_link).unwrap(),
+                Some(false),
+                "dangling symlink target must return Ok(Some(false)), never Ok(None)"
+            );
+            assert!(
+                super::load_managed_policy().is_err(),
+                "load_managed_policy must fail closed on a dangling symlink instead of returning Ok(None)"
+            );
+        })
+        .await;
+
+        // Multi-hop symlink whose intermediate hop is retargeted to a nonexistent file
+        // must also report a cache mismatch rather than missing.
+        let hop_target = dir.path().join("hop-target.toml");
+        std::fs::write(&hop_target, "minimum-release-age-secs = 7200\n").unwrap();
+        let hop_inner = dir.path().join("hop-inner.toml");
+        let hop_outer = dir.path().join("hop-outer.toml");
+        std::os::unix::fs::symlink(&hop_target, &hop_inner).unwrap();
+        std::os::unix::fs::symlink(&hop_inner, &hop_outer).unwrap();
+        let hop_stamp = super::ManagedPolicyStamp::capture(&hop_outer)
+            .unwrap()
+            .expect("multi-hop symlink policy stamp must exist");
+        std::fs::remove_file(&hop_inner).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("does-not-exist.toml"), &hop_inner).unwrap();
+        assert_eq!(
+            hop_stamp.matches_live(&hop_outer).unwrap(),
+            Some(false),
+            "multi-hop symlink retargeted to a missing file must return Ok(Some(false))"
+        );
     }
 }
