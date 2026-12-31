@@ -2977,7 +2977,9 @@ mod tests {
         let manifest_display = manifest_path.display().to_string();
         assert!(
             missing_version.contains(&manifest_display)
-                || missing_version.contains("packages/alpha/package.json"),
+                || missing_version
+                    .replace('\\', "/")
+                    .contains("packages/alpha/package.json"),
             "missing version error should include manifest path: {missing_version}"
         );
 
@@ -2988,7 +2990,9 @@ mod tests {
             .to_string();
         assert!(
             missing_name.contains(&manifest_display)
-                || missing_name.contains("packages/alpha/package.json"),
+                || missing_name
+                    .replace('\\', "/")
+                    .contains("packages/alpha/package.json"),
             "missing name error should include manifest path: {missing_name}"
         );
     }

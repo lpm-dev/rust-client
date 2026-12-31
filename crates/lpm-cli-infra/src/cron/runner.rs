@@ -124,9 +124,9 @@ fn is_ephemeral_temp_root(path: &Path) -> bool {
         if path.starts_with(root) {
             return true;
         }
-        std::fs::canonicalize(root)
-            .ok()
-            .is_some_and(|canon| path.starts_with(&canon))
+        std::fs::canonicalize(root).ok().is_some_and(|canon| {
+            path.starts_with(&canon) || path.starts_with(normalize_plain_path(canon))
+        })
     })
 }
 

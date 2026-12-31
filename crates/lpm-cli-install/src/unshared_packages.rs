@@ -785,7 +785,7 @@ mod tests {
         assert!(!current(&recorded), "a patch was removed");
         std::fs::write(&patch, "one").unwrap();
         assert!(current(&recorded), "a patch written again reads the same");
-        std::fs::write(&patch, "two").unwrap();
+        std::fs::write(&patch, "changed").unwrap();
         assert!(!current(&recorded), "a patch changed");
         std::fs::write(&patch, "one").unwrap();
 

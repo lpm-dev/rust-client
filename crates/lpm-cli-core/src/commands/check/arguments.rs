@@ -938,9 +938,12 @@ mod tests {
         assert!(prepared.auto_build);
         assert_eq!(prepared.values.first().map(String::as_str), Some("--build"));
         let expected_tsconfig = root.canonicalize().unwrap().join("tsconfig.json");
+        let expected_display = expected_tsconfig.to_string_lossy();
+        let expected_plain =
+            lpm_common::plain_drive_path(expected_display.as_ref()).unwrap_or(&expected_display);
         assert_eq!(
             prepared.values.get(1).map(String::as_str),
-            Some(expected_tsconfig.to_string_lossy().as_ref()),
+            Some(expected_plain),
             "ancestor solution tsconfig path must be passed to --build"
         );
     }

@@ -3099,10 +3099,12 @@ mod tests {
         let unmark_dir = dir.path().join("unmarked-shim");
         std::fs::create_dir_all(&unmark_dir).unwrap();
         let canonical = std::fs::canonicalize(&unmark_dir).unwrap();
-        let eq_flag = format!(
-            "-r=\"{}\" --title=\"my   app\"",
-            canonical.join(PRELOAD_SCRIPT_NAME).display()
-        );
+        let escaped_preload = canonical
+            .join(PRELOAD_SCRIPT_NAME)
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let eq_flag = format!("-r=\"{escaped_preload}\" --title=\"my   app\"");
         assert_eq!(
             strip_preload_from_node_options(&eq_flag, Some(&unmark_dir)),
             Some("--title=\"my   app\"".to_string())
