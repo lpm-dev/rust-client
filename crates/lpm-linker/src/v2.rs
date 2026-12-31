@@ -1092,16 +1092,19 @@ fn link_v2_prepare_inner(
     } else {
         let key_map =
             derive_graph_keys(&augmented_targets, &platform, linker_tag, graph_key_cache)?;
-        let mut seen_keys: HashMap<&str, String> = HashMap::with_capacity(augmented_targets.len());
+        let mut seen_keys: HashMap<&str, &[u8; 32]> =
+            HashMap::with_capacity(augmented_targets.len());
         let mut duplicate_graph_keys: HashSet<String> = HashSet::new();
         for v2t in &augmented_targets {
             if let Some(key) = key_map.get_for(v2t) {
-                let digest = key.digest_hex();
+                let digest = key.digest();
                 match seen_keys.get(key.dir_name()) {
-                    Some(existing_digest) if existing_digest != &digest => {
+                    Some(&existing_digest) if existing_digest != digest => {
                         return Err(LpmError::Store(format!(
-                            "virtual-store linker: short graph-key directory collision for '{}' ({existing_digest} vs {digest})",
-                            key.dir_name()
+                            "virtual-store linker: short graph-key directory collision for '{}' ({} vs {})",
+                            key.dir_name(),
+                            hex::encode(existing_digest),
+                            key.digest_hex()
                         )));
                     }
                     Some(_) => {
@@ -1519,9 +1522,7 @@ impl LinkPlanV2 {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend(batch.no_bin);
         }
-        for pkg_dir in batch.scriptless_pkg_dirs {
-            store.mark_verified_scriptless_pkg_dir(pkg_dir);
-        }
+        store.mark_verified_scriptless_pkg_dirs(batch.scriptless_pkg_dirs);
     }
 }
 

@@ -42,6 +42,22 @@ pub(crate) struct SidecarFileStamp {
 }
 
 impl SidecarFileStamp {
+    #[cfg(windows)]
+    fn from_windows_stamp(win: lpm_common::WindowsFileStamp) -> Self {
+        let mut id_bytes = [0u8; 24];
+        id_bytes[..8].copy_from_slice(&win.identity.volume.to_le_bytes());
+        id_bytes[8..24].copy_from_slice(&win.identity.file_id.to_le_bytes());
+        let id_hash = blake3::hash(&id_bytes);
+        let ino = u64::from_le_bytes(id_hash.as_bytes()[..8].try_into().unwrap_or([0u8; 8]));
+        Self {
+            ino,
+            size: win.len,
+            mtime_ns: i128::from(win.mtime_ns),
+            ctime_ns: i128::from(win.ctime_ns),
+        }
+    }
+
+    #[cfg(not(windows))]
     pub(crate) fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
         if !meta.is_file() || lpm_common::is_symlink_or_junction(meta) {
             return None;
@@ -58,17 +74,7 @@ impl SidecarFileStamp {
                 ctime_ns,
             })
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt as _;
-            Some(Self {
-                ino: 0,
-                size: meta.file_size(),
-                mtime_ns: i128::from(meta.last_write_time()),
-                ctime_ns: i128::from(meta.creation_time()),
-            })
-        }
-        #[cfg(all(not(unix), not(windows)))]
+        #[cfg(not(unix))]
         {
             let mtime_ns = meta
                 .modified()
@@ -84,9 +90,29 @@ impl SidecarFileStamp {
         }
     }
 
+    pub(crate) fn from_open_file(file: &std::fs::File) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            lpm_common::windows_regular_file_stamp_from_open_file(file)
+                .map(Self::from_windows_stamp)
+        }
+        #[cfg(not(windows))]
+        {
+            let meta = file.metadata().ok()?;
+            Self::from_metadata(&meta)
+        }
+    }
+
     pub(crate) fn read_path_nofollow(path: &Path) -> Option<Self> {
-        let meta = std::fs::symlink_metadata(path).ok()?;
-        Self::from_metadata(&meta)
+        #[cfg(windows)]
+        {
+            lpm_common::windows_regular_file_stamp_from_path(path).map(Self::from_windows_stamp)
+        }
+        #[cfg(not(windows))]
+        {
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            Self::from_metadata(&meta)
+        }
     }
 
     #[cfg(unix)]
@@ -618,11 +644,22 @@ pub(crate) fn read_object_meta_index(
         return None;
     }
     let path = object_meta_index_path(meta_dir);
-    let stamp = SidecarFileStamp::read_path_nofollow(&path)?;
+    let mut file = lpm_common::open_nofollow(&path).ok()?;
+    let stamp = SidecarFileStamp::from_open_file(&file)?;
     if stamp.size > MAX_OBJECT_META_INDEX_BYTES {
         return None;
     }
-    let raw = lpm_common::read_file_capped_nofollow(&path, MAX_OBJECT_META_INDEX_BYTES).ok()?;
+    let mut raw = Vec::with_capacity(stamp.size as usize);
+    {
+        use std::io::Read as _;
+        (&mut file)
+            .take(MAX_OBJECT_META_INDEX_BYTES.saturating_add(1))
+            .read_to_end(&mut raw)
+            .ok()?;
+    }
+    if raw.len() as u64 != stamp.size {
+        return None;
+    }
     let index = ObjectMetaIndex::from_raw(raw)?;
     Some((stamp, index))
 }
@@ -649,13 +686,18 @@ fn read_live_sidecar_for_index(
     }
     let sidecar_path = meta_dir.join(format!("{segment}.json"));
     let mut file = lpm_common::open_nofollow(&sidecar_path).ok()?;
-    let meta = file.metadata().ok()?;
-    let stamp = SidecarFileStamp::from_metadata(&meta)?;
+    let stamp = SidecarFileStamp::from_open_file(&file)?;
     if stamp.size > 8 * 1024 {
         return None;
     }
     let mut raw_json = Vec::with_capacity(stamp.size as usize);
-    std::io::Read::read_to_end(&mut file, &mut raw_json).ok()?;
+    {
+        use std::io::Read as _;
+        (&mut file)
+            .take(8 * 1024 + 1)
+            .read_to_end(&mut raw_json)
+            .ok()?;
+    }
     if raw_json.len() as u64 != stamp.size {
         return None;
     }
@@ -678,10 +720,12 @@ fn read_live_sidecar_for_index(
     Some((stamp, bytes, rec_blake3))
 }
 
-fn encode_entries(entries: Vec<EncodedEntry<'_>>, objects_root: &Path) -> Option<Vec<u8>> {
+const SMALL_DIRTY_REWRITE_INDEX_BYTES: usize = 2 * 1024 * 1024;
+const SMALL_DIRTY_REWRITE_MIN_ENTRIES: usize = 16;
+
+fn encode_entries(entries: Vec<EncodedEntry<'_>>) -> Option<Vec<u8>> {
     encode_entries_with_caps(
         entries,
-        objects_root,
         MAX_OBJECT_META_INDEX_ENTRIES,
         MAX_OBJECT_META_INDEX_BYTES,
     )
@@ -689,14 +733,13 @@ fn encode_entries(entries: Vec<EncodedEntry<'_>>, objects_root: &Path) -> Option
 
 fn encode_entries_with_caps(
     mut entries: Vec<EncodedEntry<'_>>,
-    objects_root: &Path,
     max_entries: usize,
     max_bytes: u64,
 ) -> Option<Vec<u8>> {
-    // Enforce entry and byte budgets cleanly instead of freezing future updates:
-    // drop entries whose backing object directory no longer exists first, then
-    // keep fresh entries from this flush and the most recently modified existing
-    // entries that fit within both caps.
+    // Enforce entry and byte budgets purely in memory without statting every
+    // object directory (adopted objects have no `objects/<segment>` dir): keep
+    // fresh entries from this flush first, then the most recently modified
+    // existing entries that fit within both caps.
     let estimate_bytes = |items: &[EncodedEntry<'_>]| -> usize {
         OBJECT_META_INDEX_HEADER_LEN
             + items
@@ -704,9 +747,6 @@ fn encode_entries_with_caps(
                 .map(|e| e.bytes.len() + TABLE_SLOT_BYTES)
                 .sum::<usize>()
     };
-    if entries.len() > max_entries || (estimate_bytes(&entries) as u64) > max_bytes {
-        entries.retain(|e| e.fresh || objects_root.join(&e.segment).is_dir());
-    }
     if entries.len() > max_entries || (estimate_bytes(&entries) as u64) > max_bytes {
         entries.sort_by(|a, b| {
             b.fresh
@@ -793,20 +833,30 @@ fn encode_entries_with_caps(
 /// installs from overwriting newer records with stale snapshots, while copying
 /// untouched existing record bytes directly keeps merges O(total bytes) with
 /// zero deserialization or cloning of untouched entries.
+///
+/// Returns `Some(dirty_segments)` when `.index.lock` is busy so the caller can
+/// re-queue the taken updates instead of silently discarding them.
 pub(crate) fn merge_and_write_object_meta_index(
-    objects_root: &Path,
     meta_dir: &Path,
     dirty_segments: HashMap<String, bool>,
-) {
+) -> Option<HashMap<String, bool>> {
     if dirty_segments.is_empty() || !is_real_non_symlink_dir(meta_dir) {
-        return;
+        return None;
+    }
+    let has_removal = dirty_segments.values().any(|&upsert| !upsert);
+    if !has_removal
+        && dirty_segments.len() < SMALL_DIRTY_REWRITE_MIN_ENTRIES
+        && let Some(stamp) = SidecarFileStamp::read_path_nofollow(&object_meta_index_path(meta_dir))
+        && stamp.size > SMALL_DIRTY_REWRITE_INDEX_BYTES as u64
+    {
+        return None;
     }
     let lock_path = meta_dir.join(OBJECT_META_INDEX_LOCK_FILENAME);
     let Ok(Some(_guard)) = lpm_common::acquire_single_file_exclusive_lock_within(
         &lock_path,
         std::time::Duration::ZERO,
     ) else {
-        return;
+        return Some(dirty_segments);
     };
 
     let existing = read_object_meta_index(meta_dir).map(|(_, idx)| idx);
@@ -837,7 +887,19 @@ pub(crate) fn merge_and_write_object_meta_index(
         }
         match read_live_sidecar_for_index(meta_dir, segment) {
             Some((stamp, bytes, rec_blake3)) => {
-                if prev.is_none_or(|p| p.stamp != stamp || p.rec_blake3 != rec_blake3) {
+                let prev_bytes_match = prev.is_some_and(|p| {
+                    p.stamp == stamp
+                        && p.rec_blake3 == rec_blake3
+                        && existing.as_ref().is_some_and(|idx| {
+                            let start = p.rec_off as usize;
+                            start.checked_add(p.rec_len as usize).is_some_and(|end| {
+                                start >= OBJECT_META_INDEX_HEADER_LEN
+                                    && end <= idx.table_offset
+                                    && idx.raw[start..end] == bytes[..]
+                            })
+                        })
+                });
+                if !prev_bytes_match {
                     changed = true;
                 }
                 merged.push(EncodedEntry {
@@ -857,7 +919,7 @@ pub(crate) fn merge_and_write_object_meta_index(
     }
 
     if !changed {
-        return;
+        return None;
     }
 
     if let Some(ref idx) = existing {
@@ -880,9 +942,9 @@ pub(crate) fn merge_and_write_object_meta_index(
     }
 
     let target = object_meta_index_path(meta_dir);
-    let Some(bytes) = encode_entries(merged, objects_root) else {
+    let Some(bytes) = encode_entries(merged) else {
         let _ = std::fs::remove_file(&target);
-        return;
+        return None;
     };
     let _ = lpm_common::write_file_atomic_with(
         &target,
@@ -893,6 +955,7 @@ pub(crate) fn merge_and_write_object_meta_index(
             file.write_all(&bytes)
         },
     );
+    None
 }
 
 /// Best-effort removal of `objects/.lpm-object-meta/.index` (e.g. on prune or eviction).
@@ -971,7 +1034,7 @@ mod tests {
         let mut dirty = HashMap::new();
         dirty.insert(seg_a.clone(), true);
         dirty.insert(seg_b.clone(), true);
-        merge_and_write_object_meta_index(&objects_root, &meta_dir, dirty);
+        assert!(merge_and_write_object_meta_index(&meta_dir, dirty).is_none());
 
         let (_, loaded) = read_object_meta_index(&meta_dir).expect("index should load cleanly");
         assert_eq!(loaded.len(), 2);
@@ -992,7 +1055,7 @@ mod tests {
         // Removing `seg_a` updates the index while preserving `seg_b` verbatim.
         let mut rem = HashMap::new();
         rem.insert(seg_a.clone(), false);
-        merge_and_write_object_meta_index(&objects_root, &meta_dir, rem);
+        assert!(merge_and_write_object_meta_index(&meta_dir, rem).is_none());
 
         let (_, loaded2) = read_object_meta_index(&meta_dir).expect("updated index should load");
         assert_eq!(loaded2.len(), 1);
@@ -1013,7 +1076,7 @@ mod tests {
 
         let mut dirty = HashMap::new();
         dirty.insert(seg.clone(), true);
-        merge_and_write_object_meta_index(&objects_root, &meta_dir, dirty);
+        assert!(merge_and_write_object_meta_index(&meta_dir, dirty).is_none());
 
         let idx_path = object_meta_index_path(&meta_dir);
         let valid_bytes = std::fs::read(&idx_path).unwrap();
@@ -1028,7 +1091,8 @@ mod tests {
             "corrupted table checksum must be rejected fail-closed"
         );
 
-        // Corrupting a byte in the record payload fails per-record BLAKE3 verification.
+        // Corrupting a byte in the record payload fails per-record BLAKE3 verification,
+        // and flushing that same segment self-heals the corrupt payload bytes.
         let mut bad_rec = valid_bytes.clone();
         bad_rec[OBJECT_META_INDEX_HEADER_LEN] ^= 0xff;
         std::fs::write(&idx_path, &bad_rec).unwrap();
@@ -1036,6 +1100,15 @@ mod tests {
         assert!(
             idx.get_verified(&seg, stamp).is_none(),
             "corrupted record payload must be rejected fail-closed"
+        );
+        let mut heal = HashMap::new();
+        heal.insert(seg.clone(), true);
+        assert!(merge_and_write_object_meta_index(&meta_dir, heal).is_none());
+        let (_, healed) = read_object_meta_index(&meta_dir).expect("healed index must load");
+        assert_eq!(
+            healed.get_verified(&seg, stamp),
+            Some(rec),
+            "flush must self-heal corrupted payload bytes even when stamp and digest match"
         );
 
         #[cfg(unix)]
@@ -1052,16 +1125,8 @@ mod tests {
     }
 
     #[test]
-    fn object_meta_index_trims_dead_and_oldest_entries_instead_of_freezing_at_cap() {
-        let dir = tempfile::tempdir().unwrap();
-        let objects_root = dir.path().join("objects");
-        let meta_dir = objects_root.join(OBJECT_METADATA_DIR);
-        std::fs::create_dir_all(&meta_dir).unwrap();
-
-        let mk = |seg: &str, mtime_ns: i128, fresh: bool, alive: bool| {
-            if alive {
-                std::fs::create_dir_all(objects_root.join(seg)).unwrap();
-            }
+    fn object_meta_index_trims_oldest_entries_and_retains_fresh_instead_of_freezing_at_cap() {
+        let mk = |seg: &str, mtime_ns: i128, fresh: bool| {
             let payload = vec![0x42u8; 32];
             let digest = blake3::hash(&payload);
             let mut rec_blake3 = [0u8; 16];
@@ -1081,19 +1146,18 @@ mod tests {
         };
 
         let entries = vec![
-            mk("dead-old", 9_000, false, false),
-            mk("alive-oldest", 1_000, false, true),
-            mk("alive-newest", 5_000, false, true),
-            mk("fresh-entry", 2_000, true, false),
+            mk("adopted-newest", 9_000, false),
+            mk("alive-oldest", 1_000, false),
+            mk("alive-mid", 5_000, false),
+            mk("fresh-entry", 2_000, true),
         ];
-        let encoded =
-            encode_entries_with_caps(entries, &objects_root, 2, MAX_OBJECT_META_INDEX_BYTES)
-                .expect("over-cap encode must trim rather than freeze");
+        let encoded = encode_entries_with_caps(entries, 2, MAX_OBJECT_META_INDEX_BYTES)
+            .expect("over-cap encode must trim rather than freeze");
         let parsed = ObjectMetaIndex::from_raw(encoded).expect("trimmed index must parse cleanly");
         assert_eq!(parsed.len(), 2);
         assert!(parsed.find_slot("fresh-entry").is_some());
-        assert!(parsed.find_slot("alive-newest").is_some());
-        assert!(parsed.find_slot("dead-old").is_none());
+        assert!(parsed.find_slot("adopted-newest").is_some());
+        assert!(parsed.find_slot("alive-mid").is_none());
         assert!(parsed.find_slot("alive-oldest").is_none());
     }
 }

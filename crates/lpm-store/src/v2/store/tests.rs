@@ -17446,10 +17446,13 @@ fn stale_indexed_completeness_count_retries_disk_sidecar_instead_of_evicting_val
         .extract_object_from_bytes_with_policy(&tgz, None, ObjectIntegrityPolicy::Source)
         .unwrap();
 
-    // Synthesize a stale indexed ObjectRecord whose anchors still match the live
-    // object dir but whose expected_file_count is stale (999 instead of 2).
+    // Synthesize a stale indexed ObjectRecord whose expected_file_count is wrong (999
+    // instead of 2) and force a structural walk by drifting its recorded mtime anchor so
+    // the indexed path must observe Incomplete / anchor drift and retry the authoritative
+    // disk sidecar rather than evicting the valid object.
     let mut stale_rec = super::super::object_record::read_object_record(&extracted.path).unwrap();
     stale_rec.expected_file_count = Some(999);
+    stale_rec.object_dir_mtime_nanos = Some(1);
 
     let mut timings = ReusableObjectCheckTimings::default();
     let hints = super::super::integrity::ObjectValidationHints {
@@ -17464,10 +17467,20 @@ fn stale_indexed_completeness_count_retries_disk_sidecar_instead_of_evicting_val
         ObjectIntegrityPolicy::Source,
         hints,
     )
-    .unwrap();
+    .unwrap()
+    .expect("stale indexed completeness count must retry authoritative disk sidecar instead of evicting");
+    assert_eq!(
+        details.expected_file_count,
+        Some(2),
+        "retry must return the authoritative disk sidecar file count"
+    );
     assert!(
-        details.is_some(),
-        "stale indexed completeness count must retry authoritative disk sidecar instead of evicting"
+        details.loaded_from_disk_sidecar,
+        "retry must have loaded the authoritative disk sidecar"
+    );
+    assert_eq!(
+        timings.object_sidecar_read_count, 1,
+        "retry must not double-count object_sidecar_read_count"
     );
     assert!(
         extracted.path.is_dir(),

@@ -100,6 +100,11 @@ pub struct V2BaselineIndex {
 
 static PROJECT_INDEX_BUILDS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    static THREAD_PROJECT_INDEX_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Keeps the store's links tier, whose packages a baseline reads and a
 /// rebuild runs, and the objects tier they come from to their owner before
 /// anything there is read: an earlier release may have left them open to
@@ -127,6 +132,11 @@ impl V2BaselineIndex {
     /// Project indexes this process has built with [`Self::for_project`].
     pub fn project_index_builds() -> u64 {
         PROJECT_INDEX_BUILDS.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn thread_project_index_builds() -> u64 {
+        THREAD_PROJECT_INDEX_BUILDS.with(std::cell::Cell::get)
     }
 
     /// Build a coordinate-keyed index directly from already-materialized v2/v3
@@ -201,6 +211,8 @@ impl V2BaselineIndex {
     /// freshly-built [`Self::build`] empty index.
     pub fn for_project(project_dir: &Path, lpm_root: &lpm_common::LpmRoot) -> Self {
         PROJECT_INDEX_BUILDS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        THREAD_PROJECT_INDEX_BUILDS.with(|c| c.set(c.get() + 1));
         let mut merged = Self::default();
         let mut merge_partial = |partial: Self| {
             for (key, baseline) in partial.by_coords {
@@ -509,19 +521,49 @@ impl V2BaselineIndex {
             }
         }
 
-        // BFS through each link entry's `LinkMeta.deps`. Sibling
-        // entries are reached by reconstructing their directory name
-        // from the dep's `target_graph_key` digest + name + version.
-        while let Some(link_dir) = to_visit.pop_front() {
-            let meta = match crate::v2::link_meta::LinkMeta::read_from(&link_dir) {
-                Ok(m) => m,
-                Err(e) => {
-                    tracing::debug!(
-                        "v2 project-scoped index: skipping {}: sidecar unreadable ({e})",
-                        link_dir.display()
-                    );
-                    continue;
-                }
+        // BFS through each link entry's `LinkMeta.deps`. Sibling entries are
+        // reached by reconstructing their directory name from the dep's
+        // `target_graph_key` digest + name + version. Each dep carries its
+        // expected full digest and fallback suffix candidate so a colliding
+        // 8-hex entry never masks the intended dependency and shared deps do
+        // not repeat directory stats or sidecar reads.
+        struct ExpectedBaselineDep {
+            digest_hex: String,
+            fallback_dir: Option<PathBuf>,
+        }
+        let mut to_visit_entries: VecDeque<(PathBuf, Option<ExpectedBaselineDep>)> =
+            to_visit.into_iter().map(|dir| (dir, None)).collect();
+        let mut queued_digests: HashSet<String> = HashSet::new();
+        while let Some((primary_dir, expected_dep)) = to_visit_entries.pop_front() {
+            let (link_dir, meta) = match expected_dep {
+                None => match crate::v2::link_meta::LinkMeta::read_from(&primary_dir) {
+                    Ok(m) => (primary_dir, m),
+                    Err(e) => {
+                        tracing::debug!(
+                            "v2 project-scoped index: skipping {}: sidecar unreadable ({e})",
+                            primary_dir.display()
+                        );
+                        continue;
+                    }
+                },
+                Some(ExpectedBaselineDep {
+                    digest_hex: expected_digest,
+                    fallback_dir,
+                }) => match crate::v2::link_meta::LinkMeta::read_from(&primary_dir) {
+                    Ok(m) if m.graph_key_digest_hex == expected_digest => (primary_dir, m),
+                    _ => {
+                        let Some(alt_dir) = fallback_dir else {
+                            continue;
+                        };
+                        if !visited.insert(alt_dir.clone()) {
+                            continue;
+                        }
+                        match crate::v2::link_meta::LinkMeta::read_from(&alt_dir) {
+                            Ok(m) if m.graph_key_digest_hex == expected_digest => (alt_dir, m),
+                            _ => continue,
+                        }
+                    }
+                },
             };
             // Destructure meta to move name/version/source_sri
             // directly into the HashMap key + baseline without cloning.
@@ -533,6 +575,7 @@ impl V2BaselineIndex {
                 deps: meta_deps,
                 ..
             } = meta;
+            queued_digests.insert(graph_digest.clone());
 
             let package_dir = link_dir.join("node_modules").join(&meta_name);
             if !is_real_directory(&package_dir) {
@@ -601,7 +644,12 @@ impl V2BaselineIndex {
                     suffix.len() == crate::v2::GraphKey::LEGACY_SHORT_HEX_LEN
                 });
             for dep in &meta_deps {
-                let primary = if parent_uses_legacy_hex {
+                if dep.target_graph_key.len() < crate::v2::GraphKey::LEGACY_SHORT_HEX_LEN
+                    || !queued_digests.insert(dep.target_graph_key.clone())
+                {
+                    continue;
+                }
+                let primary_name = if parent_uses_legacy_hex {
                     crate::v2::GraphKey::canonical_legacy_dir_name_from_hex(
                         &dep.target_name,
                         &dep.target_version,
@@ -614,7 +662,7 @@ impl V2BaselineIndex {
                         &dep.target_graph_key,
                     )
                 };
-                let fallback = if parent_uses_legacy_hex {
+                let fallback_name = if parent_uses_legacy_hex {
                     crate::v2::GraphKey::canonical_dir_name_from_hex(
                         &dep.target_name,
                         &dep.target_version,
@@ -627,20 +675,29 @@ impl V2BaselineIndex {
                         &dep.target_graph_key,
                     )
                 };
-                let dep_dir_name = match primary {
-                    Some(name) if links_root.join(&name).is_dir() => Some(name),
-                    Some(name) => match fallback {
-                        Some(alt) if links_root.join(&alt).is_dir() => Some(alt),
-                        _ => Some(name),
-                    },
-                    None => fallback,
-                };
-                let Some(dep_dir_name) = dep_dir_name else {
+                let Some(primary_name) = primary_name else {
                     continue;
                 };
-                let dep_link_dir = links_root.join(&dep_dir_name);
-                if visited.insert(dep_link_dir.clone()) {
-                    to_visit.push_back(dep_link_dir);
+                let primary_path = links_root.join(&primary_name);
+                let fallback_path = fallback_name.map(|name| links_root.join(name));
+                if visited.insert(primary_path.clone()) {
+                    to_visit_entries.push_back((
+                        primary_path,
+                        Some(ExpectedBaselineDep {
+                            digest_hex: dep.target_graph_key.clone(),
+                            fallback_dir: fallback_path,
+                        }),
+                    ));
+                } else if let Some(alt_path) = fallback_path
+                    && visited.insert(alt_path.clone())
+                {
+                    to_visit_entries.push_back((
+                        alt_path,
+                        Some(ExpectedBaselineDep {
+                            digest_hex: dep.target_graph_key.clone(),
+                            fallback_dir: None,
+                        }),
+                    ));
                 }
             }
         }
@@ -3115,11 +3172,11 @@ mod tests {
             .unwrap();
 
         let package_dir = store.paths().link_package_dir(&key);
-        let builds_before = V2BaselineIndex::project_index_builds();
+        let builds_before = V2BaselineIndex::thread_project_index_builds();
         let resolved = find_v2_baseline_for_package_dir(&package_dir, &lpm_root)
             .expect("must resolve direct virtual-store package baseline");
         assert_eq!(
-            V2BaselineIndex::project_index_builds(),
+            V2BaselineIndex::thread_project_index_builds(),
             builds_before,
             "direct lookup must not run V2BaselineIndex::for_project"
         );
@@ -3671,5 +3728,158 @@ mod tests {
             .lookup("esbuild", "0.24.0")
             .expect("schema-8 transitive esbuild must be discovered from vite's LinkMeta.deps");
         assert_eq!(found.integrity, esbuild_sri);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn for_project_ignores_colliding_8_hex_entry_and_resolves_matching_legacy_16_hex_dep() {
+        use crate::v2::link_meta::{LinkMeta, LinkMetaDep, LinkMetaPlatform};
+        use lpm_common::Timestamp;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lpm_root = lpm_common::LpmRoot::from_dir(dir.path());
+        let store = V2Store::from_lpm_root(&lpm_root);
+        let project_dir = dir.path().join("project");
+        let project_nm = project_dir.join("node_modules");
+        let project_vstore = project_nm.join(".lpm");
+        std::fs::create_dir_all(&project_vstore).unwrap();
+        std::fs::write(project_vstore.join(".manifest.json"), "{}").unwrap();
+
+        let platform = crate::v2::PlatformTuple::current();
+        let meta_platform = std::sync::Arc::new(LinkMetaPlatform {
+            os: platform.os.clone(),
+            cpu: platform.cpu.clone(),
+            libc: platform.libc.clone(),
+        });
+
+        let true_digest =
+            "deadbeef11111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let colliding_digest =
+            "deadbeef22222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+
+        let true_sri = synthetic_sri(b"baseline_index/collide/true-dep");
+        let true_obj = write_object(
+            &store,
+            &true_sri,
+            &[("package.json", b"{\"name\":\"dep\",\"version\":\"1.0.0\"}")],
+        );
+        let wrong_sri = synthetic_sri(b"baseline_index/collide/wrong-dep");
+        let wrong_obj = write_object(
+            &store,
+            &wrong_sri,
+            &[("package.json", b"{\"name\":\"dep\",\"version\":\"1.0.0\"}")],
+        );
+
+        // Colliding 8-hex entry has a different full digest.
+        let wrong_dir = project_vstore.join("dep@1.0.0+deadbeef");
+        std::fs::create_dir_all(wrong_dir.join("node_modules/dep")).unwrap();
+        LinkMeta {
+            schema: 2,
+            graph_key: "dep@1.0.0+deadbeef".into(),
+            graph_key_digest_hex: colliding_digest,
+            name: "dep".into(),
+            version: "1.0.0".into(),
+            source_sri: wrong_sri,
+            object_path: wrong_obj
+                .strip_prefix(store.paths().root())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            tree_digest: None,
+            linked_directory: false,
+            unshared: false,
+            deps: vec![],
+            platform: std::sync::Arc::clone(&meta_platform),
+            created_at: Timestamp::now(),
+            last_referenced_at: Timestamp::now(),
+            tree_snapshot: None,
+        }
+        .write_to(&wrong_dir)
+        .unwrap();
+
+        // Matching legacy 16-hex entry has the expected full digest.
+        let true_dir = project_vstore.join("dep@1.0.0+deadbeef11111111");
+        std::fs::create_dir_all(true_dir.join("node_modules/dep")).unwrap();
+        LinkMeta {
+            schema: 2,
+            graph_key: "dep@1.0.0+deadbeef11111111".into(),
+            graph_key_digest_hex: true_digest.clone(),
+            name: "dep".into(),
+            version: "1.0.0".into(),
+            source_sri: true_sri.clone(),
+            object_path: true_obj
+                .strip_prefix(store.paths().root())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            tree_digest: None,
+            linked_directory: false,
+            unshared: false,
+            deps: vec![],
+            platform: std::sync::Arc::clone(&meta_platform),
+            created_at: Timestamp::now(),
+            last_referenced_at: Timestamp::now(),
+            tree_snapshot: None,
+        }
+        .write_to(&true_dir)
+        .unwrap();
+
+        // Root 8-hex parent references `true_digest`.
+        let root_sri = synthetic_sri(b"baseline_index/collide/root");
+        let root_obj = write_object(
+            &store,
+            &root_sri,
+            &[("package.json", b"{\"name\":\"root\",\"version\":\"1.0.0\"}")],
+        );
+        let root_key = crate::v2::GraphKey::derive(&crate::v2::GraphKeyInputs::new(
+            "root",
+            "1.0.0",
+            platform,
+            crate::v2::LinkerModeTag::Hoisted,
+        ));
+        let root_entry = project_vstore.join(root_key.dir_name());
+        std::fs::create_dir_all(root_entry.join("node_modules/root")).unwrap();
+        LinkMeta {
+            schema: 2,
+            graph_key: root_key.dir_name().to_owned(),
+            graph_key_digest_hex: root_key.digest_hex(),
+            name: "root".into(),
+            version: "1.0.0".into(),
+            source_sri: root_sri,
+            object_path: root_obj
+                .strip_prefix(store.paths().root())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            tree_digest: None,
+            linked_directory: false,
+            unshared: false,
+            deps: vec![LinkMetaDep {
+                local: "dep".into(),
+                target_name: "dep".into(),
+                target_version: "1.0.0".into(),
+                target_graph_key: true_digest,
+            }],
+            platform: meta_platform,
+            created_at: Timestamp::now(),
+            last_referenced_at: Timestamp::now(),
+            tree_snapshot: None,
+        }
+        .write_to(&root_entry)
+        .unwrap();
+        std::os::unix::fs::symlink(
+            format!(".lpm/{}/node_modules/root", root_key.dir_name()),
+            project_nm.join("root"),
+        )
+        .unwrap();
+
+        let index = V2BaselineIndex::for_project(&project_dir, &lpm_root);
+        let found = index
+            .lookup("dep", "1.0.0")
+            .expect("matching legacy 16-hex dep must be discovered past colliding 8-hex entry");
+        assert_eq!(
+            found.integrity, true_sri,
+            "baseline must select the entry matching dep.target_graph_key, not the colliding 8-hex entry"
+        );
     }
 }

@@ -3641,7 +3641,8 @@ pub(super) async fn run_offline_install_phase(
         let store_v2_bg = store_v2_ref.clone();
         let unique_identities: Vec<Option<lpm_store::v2::WarmManifestIdentity>> =
             tokio::task::spawn_blocking(move || {
-                let batch = store_v2_bg.reusable_object_validation_batch();
+                let batch = store_v2_bg
+                    .reusable_object_validation_batch_with_expected_lookups(unique_sris.len());
                 let validate = |sri: &String| {
                     store_v2_bg
                         .reusable_object_with_timings_in_batch(sri, &batch)

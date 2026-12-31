@@ -1389,22 +1389,13 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
         harden_tier_of(dir, "objects")?;
         hints.tier_already_hardened = true;
     }
-    let indexed_candidate = hints.indexed_record.take().filter(|rec| {
-        rec.source_sri == source_sri
-            && rec.is_valid()
-            && rec.expected_file_count.is_some()
-            && rec.expected_total_bytes.is_some()
-            && all_expected_anchors_present(
-                rec.object_dir_mtime_nanos,
-                rec.object_dir_ctime_nanos,
-                rec.object_dir_ino,
-                rec.object_dir_nlink,
-                rec.package_json_ino,
-                rec.package_json_mtime_nanos,
-            )
-    });
+    let indexed_candidate = hints
+        .indexed_record
+        .take()
+        .filter(|rec| rec.source_sri == source_sri && rec.is_valid());
     let used_indexed_record =
         matches!(policy, ObjectIntegrityPolicy::Source) && indexed_candidate.is_some();
+    let timings_before_indexed = used_indexed_record.then_some(*timings);
     let mut loaded_from_disk_sidecar = false;
     let (uses_source_integrity, preloaded_record) =
         if matches!(policy, ObjectIntegrityPolicy::Source) {
@@ -1589,6 +1580,9 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                         || pkg_ino_drifted
                         || pkg_mtime_drifted;
                     if used_indexed_record && any_anchor_drifted {
+                        if let Some(prev) = timings_before_indexed {
+                            *timings = prev;
+                        }
                         return object_integrity_with_flags_or_remove_with_timings(
                             dir, context, source_sri, timings, policy, hints,
                         );
@@ -1637,6 +1631,9 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                             super::tree_hash::StructuralCompleteness::Complete => {
                                 if readonly_files && !all_files_readonly {
                                     if used_indexed_record {
+                                        if let Some(prev) = timings_before_indexed {
+                                            *timings = prev;
+                                        }
                                         return object_integrity_with_flags_or_remove_with_timings(
                                             dir, context, source_sri, timings, policy, hints,
                                         );
@@ -1658,6 +1655,9 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                                 walked_root_identity,
                             } => {
                                 if used_indexed_record {
+                                    if let Some(prev) = timings_before_indexed {
+                                        *timings = prev;
+                                    }
                                     return object_integrity_with_flags_or_remove_with_timings(
                                         dir, context, source_sri, timings, policy, hints,
                                     );
@@ -1725,6 +1725,9 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
             }
             Err(err) => {
                 if used_indexed_record {
+                    if let Some(prev) = timings_before_indexed {
+                        *timings = prev;
+                    }
                     return object_integrity_with_flags_or_remove_with_timings(
                         dir, context, source_sri, timings, policy, hints,
                     );
@@ -2013,12 +2016,6 @@ pub(crate) fn remove_unusable_object_dir_inner(
     context: &str,
     warn: bool,
 ) -> Result<(), LpmError> {
-    // Drop any advisory metadata index before unlinking the authoritative
-    // sidecar so a failed claim/rename can never let a revoked entry pass.
-    if let Some(objects_root) = dir.parent() {
-        let meta_dir = super::object_meta_index::object_meta_dir_for_objects_root(objects_root);
-        super::object_meta_index::remove_object_meta_index_best_effort(&meta_dir);
-    }
     // Before the claim: once the dir is claimed, a publish can rename a
     // fresh object into its place, and a later removal would take that
     // object's record.

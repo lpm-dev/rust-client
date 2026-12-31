@@ -1038,7 +1038,7 @@ type CachedObjectMetaIndex = (
     Arc<super::object_meta_index::ObjectMetaIndex>,
 );
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ReusableObjectValidationBatch {
     file_cas: Option<FileCasValidationBatch>,
     objects_tier_hardened: Arc<std::sync::atomic::AtomicBool>,
@@ -1046,6 +1046,21 @@ pub struct ReusableObjectValidationBatch {
     #[cfg(unix)]
     meta_dir_fd: Arc<std::sync::OnceLock<Option<std::os::fd::OwnedFd>>>,
     meta_index: Arc<std::sync::OnceLock<Option<Arc<super::object_meta_index::ObjectMetaIndex>>>>,
+    expected_lookups: usize,
+}
+
+impl Default for ReusableObjectValidationBatch {
+    fn default() -> Self {
+        Self {
+            file_cas: None,
+            objects_tier_hardened: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            meta_dir_verified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(unix)]
+            meta_dir_fd: Arc::new(std::sync::OnceLock::new()),
+            meta_index: Arc::new(std::sync::OnceLock::new()),
+            expected_lookups: usize::MAX,
+        }
+    }
 }
 
 impl ReusableObjectValidationBatch {
@@ -1054,7 +1069,7 @@ impl ReusableObjectValidationBatch {
         store: &Store,
     ) -> Option<&Arc<super::object_meta_index::ObjectMetaIndex>> {
         self.meta_index
-            .get_or_init(|| store.load_cached_object_meta_index())
+            .get_or_init(|| store.load_cached_object_meta_index_for_lookups(self.expected_lookups))
             .as_ref()
     }
 
@@ -1516,8 +1531,9 @@ impl Store {
         let Ok(Some(_adopt_lock)) = self.try_acquire_object_adopt_lock(sri) else {
             return;
         };
-        super::object_record::refresh_timestamps_if_unchanged(object_dir, pending);
-        self.record_object_meta_index_dirty(object_dir);
+        if super::object_record::refresh_timestamps_if_unchanged(object_dir, pending) {
+            self.record_object_meta_index_dirty(object_dir);
+        }
     }
 
     /// Lazily convert a pre-existing writable (`0644`/`0755`) Linux store object
@@ -5161,6 +5177,18 @@ impl Store {
             .insert(pkg_dir);
     }
 
+    pub fn mark_verified_scriptless_pkg_dirs(&self, pkg_dirs: impl IntoIterator<Item = PathBuf>) {
+        let mut iter = pkg_dirs.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        self.warm_index
+            .scriptless_pkg_dirs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(iter);
+    }
+
     /// Fast `lstat`-only check for whether the warm-link index file exists on
     /// disk without synchronously loading and decoding the index on an async
     /// worker thread.
@@ -6809,10 +6837,16 @@ impl Store {
         self.reusable_object_with_timings_and_policy(sri, self.object_integrity_policy, None)
     }
 
-    fn load_cached_object_meta_index(
+    fn load_cached_object_meta_index_for_lookups(
         &self,
+        expected_lookups: usize,
     ) -> Option<Arc<super::object_meta_index::ObjectMetaIndex>> {
-        if self.file_cas.is_some() {
+        // Avoid reading and hashing a multi-megabyte global `.index` when a
+        // small project or incremental add only checks a handful of packages:
+        // direct JSON sidecar reads are faster and use zero index RSS.
+        const MIN_LOOKUPS_FOR_INDEX: usize = 32;
+        const BYTES_PER_EXPECTED_LOOKUP: u128 = 48 * 1024;
+        if self.file_cas.is_some() || expected_lookups < MIN_LOOKUPS_FOR_INDEX {
             return None;
         }
         let meta_dir =
@@ -6820,6 +6854,12 @@ impl Store {
         let index_path = super::object_meta_index::object_meta_index_path(&meta_dir);
         let live_stamp =
             super::object_meta_index::SidecarFileStamp::read_path_nofollow(&index_path)?;
+        if expected_lookups != usize::MAX
+            && u128::from(live_stamp.size)
+                > (expected_lookups as u128).saturating_mul(BYTES_PER_EXPECTED_LOOKUP)
+        {
+            return None;
+        }
         {
             let guard = self
                 .cached_object_meta_index
@@ -6911,11 +6951,20 @@ impl Store {
             }
             std::mem::take(&mut *guard)
         };
-        super::object_meta_index::merge_and_write_object_meta_index(
-            &objects_root,
-            &meta_dir,
-            updates,
-        );
+        if let Some(unflushed) =
+            super::object_meta_index::merge_and_write_object_meta_index(&meta_dir, updates)
+        {
+            let mut guard = self
+                .pending_object_meta_index_updates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (seg, upsert) in unflushed {
+                if guard.len() < 16_384 || !upsert || guard.contains_key(&seg) {
+                    guard.entry(seg).or_insert(upsert);
+                }
+            }
+            return;
+        }
         *self
             .cached_object_meta_index
             .lock()
@@ -6940,6 +6989,13 @@ impl Store {
     }
 
     pub fn reusable_object_validation_batch(&self) -> ReusableObjectValidationBatch {
+        self.reusable_object_validation_batch_with_expected_lookups(usize::MAX)
+    }
+
+    pub fn reusable_object_validation_batch_with_expected_lookups(
+        &self,
+        expected_lookups: usize,
+    ) -> ReusableObjectValidationBatch {
         ReusableObjectValidationBatch {
             file_cas: self
                 .file_cas
@@ -6950,6 +7006,7 @@ impl Store {
             #[cfg(unix)]
             meta_dir_fd: Arc::new(std::sync::OnceLock::new()),
             meta_index: Arc::new(std::sync::OnceLock::new()),
+            expected_lookups,
         }
     }
 
@@ -7129,7 +7186,7 @@ impl Store {
                 hints.indexed_record = batch.lookup_verified_record(self, &object_dir, segment);
             }
             #[cfg(unix)]
-            if hints.meta_parent_verified && hints.indexed_record.is_none() {
+            if hints.meta_parent_verified {
                 use std::os::fd::AsRawFd as _;
                 let cached = batch
                     .meta_dir_fd

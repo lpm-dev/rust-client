@@ -347,7 +347,7 @@ pub async fn run(
     let concurrency = max_concurrent_downloads();
     let route_table = Arc::new(route_table);
     let store = Arc::new(store);
-    let fetched: Vec<Vec<FetchPackageResult>> = futures::stream::iter(work)
+    let fetch_result: Result<Vec<Vec<FetchPackageResult>>, LpmError> = futures::stream::iter(work)
         .map(|work| {
             fetch_artifact(
                 Arc::clone(&client),
@@ -359,7 +359,14 @@ pub async fn run(
         })
         .buffer_unordered(concurrency)
         .try_collect()
-        .await?;
+        .await;
+    if let Some(store_v2) = store_v2.as_ref()
+        && store_v2.has_pending_object_meta_index_updates()
+    {
+        let store_v2 = Arc::clone(store_v2);
+        let _ = tokio::task::spawn_blocking(move || store_v2.flush_object_meta_index()).await;
+    }
+    let fetched = fetch_result?;
     results.extend(fetched.into_iter().flatten());
     let firewall_json = firewall_verdict.settle(json_output).await?;
 
@@ -639,9 +646,6 @@ async fn fetch_artifact(
                 {
                     store_v2.record_verified_for(&downloaded.sri, &target.name, &target.version);
                 }
-            }
-            if store_v2.has_pending_object_meta_index_updates() {
-                store_v2.flush_object_meta_index();
             }
         } else {
             match source {

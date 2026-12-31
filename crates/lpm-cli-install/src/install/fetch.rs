@@ -2416,7 +2416,8 @@ pub(super) async fn run_online_fetch_phase(
         if !probe_targets.is_empty() {
             let store_v2_bg = std::sync::Arc::clone(store_v2);
             let plan_bg = std::sync::Arc::clone(plan);
-            let warm_identity_batch = store_v2.reusable_object_validation_batch();
+            let warm_identity_batch = store_v2
+                .reusable_object_validation_batch_with_expected_lookups(probe_targets.len());
             let meta_parent_verified = store_v2.verify_object_meta_parent();
             let probe_one = move |plan_ref: &lpm_linker::v2::LinkPlanV2,
                                   store_ref: &lpm_store::v2::Store,

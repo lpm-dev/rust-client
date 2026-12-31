@@ -1552,8 +1552,7 @@ pub(super) fn populate_project_link_entry(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     });
 
-    if !skip_same_epoch_reuse
-        && let Some((publish_coordinator, canonical_store_root, epoch)) = active_epoch
+    if let Some((publish_coordinator, canonical_store_root, epoch)) = active_epoch
         && let Some(published) =
             publish_coordinator.lookup_published(canonical_store_root, epoch, key.dir_name())
         && final_dir
@@ -1568,50 +1567,52 @@ pub(super) fn populate_project_link_entry(
                 key.digest_hex()
             )));
         }
-        let scope_detach = project_scope_requires_reuse_detach(v2t, defer_script_detach);
-        let is_cas = v2t.target.materialization == Materialization::CasBacked;
-        let waiter_tightened = ready_state.import_method_tightened;
-        let force_full_detach = scope_detach || waiter_tightened;
-        let needs_copy_upgrade = is_cas
-            && !ready_state.package_import_method.allows_reflink()
-            && (lpm_common::PackageImportMethod::tightens_materialization(
-                published.import_method,
-                ready_state.package_import_method,
-            ) || (waiter_tightened && !published.copy_verified));
-        let waiter_requires_detach =
-            scope_detach || (is_cas && !ready_state.package_import_method.allows_hardlinks());
-        let needs_hardlink_detach = waiter_requires_detach
-            && (published.import_method.allows_hardlinks()
-                || (force_full_detach && !published.full_detach_verified));
-        if needs_copy_upgrade {
-            let pkg_dir = final_dir.join("node_modules").join(&v2t.target.name);
-            crate::platform::upgrade_package_to_independent_copies(&pkg_dir)?;
-            publish_coordinator.upgrade_published_method(
-                canonical_store_root,
-                epoch,
-                key.dir_name(),
-                lpm_common::PackageImportMethod::Copy,
-                true,
-                true,
-            );
-        } else if needs_hardlink_detach {
-            let pkg_dir = final_dir.join("node_modules").join(&v2t.target.name);
-            crate::platform::detach_package_hardlinks(&pkg_dir)?;
-            publish_coordinator.upgrade_published_method(
-                canonical_store_root,
-                epoch,
-                key.dir_name(),
-                lpm_common::PackageImportMethod::Clone,
-                false,
-                true,
-            );
+        if !skip_same_epoch_reuse {
+            let scope_detach = project_scope_requires_reuse_detach(v2t, defer_script_detach);
+            let is_cas = v2t.target.materialization == Materialization::CasBacked;
+            let waiter_tightened = ready_state.import_method_tightened;
+            let force_full_detach = scope_detach || waiter_tightened;
+            let needs_copy_upgrade = is_cas
+                && !ready_state.package_import_method.allows_reflink()
+                && (lpm_common::PackageImportMethod::tightens_materialization(
+                    published.import_method,
+                    ready_state.package_import_method,
+                ) || (waiter_tightened && !published.copy_verified));
+            let waiter_requires_detach =
+                scope_detach || (is_cas && !ready_state.package_import_method.allows_hardlinks());
+            let needs_hardlink_detach = waiter_requires_detach
+                && (published.import_method.allows_hardlinks()
+                    || (force_full_detach && !published.full_detach_verified));
+            if needs_copy_upgrade {
+                let pkg_dir = final_dir.join("node_modules").join(&v2t.target.name);
+                crate::platform::upgrade_package_to_independent_copies(&pkg_dir)?;
+                publish_coordinator.upgrade_published_method(
+                    canonical_store_root,
+                    epoch,
+                    key.dir_name(),
+                    lpm_common::PackageImportMethod::Copy,
+                    true,
+                    true,
+                );
+            } else if needs_hardlink_detach {
+                let pkg_dir = final_dir.join("node_modules").join(&v2t.target.name);
+                crate::platform::detach_package_hardlinks(&pkg_dir)?;
+                publish_coordinator.upgrade_published_method(
+                    canonical_store_root,
+                    epoch,
+                    key.dir_name(),
+                    lpm_common::PackageImportMethod::Clone,
+                    false,
+                    true,
+                );
+            }
+            pending_store_index.insert(key.dir_name().to_owned(), published.meta);
+            return Ok(PopulatedEntry {
+                key,
+                freshly_populated: false,
+                timings: LinkEntryTimings::default(),
+            });
         }
-        pending_store_index.insert(key.dir_name().to_owned(), published.meta);
-        return Ok(PopulatedEntry {
-            key,
-            freshly_populated: false,
-            timings: LinkEntryTimings::default(),
-        });
     }
 
     // Enforce deep verification on `--offline --force` before restaging.
@@ -1685,6 +1686,45 @@ pub(super) fn populate_project_link_entry(
             freshly_populated: false,
             timings: LinkEntryTimings::default(),
         });
+    }
+
+    // Fail closed before replacing an existing live virtual-store entry that
+    // holds valid, self-consistent metadata for a different full digest sharing
+    // the same 8-hex short directory suffix (including under `--force` restaging).
+    if final_dir
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
+    {
+        let existing_meta = if final_dir
+            .join(lpm_store::v2::link_meta::LINK_META_FILENAME)
+            .symlink_metadata()
+            .is_ok()
+        {
+            LinkMeta::read_from(&final_dir).ok()
+        } else {
+            ready_state
+                .store_index
+                .as_deref()
+                .and_then(|idx| idx.get(key.dir_name()).cloned())
+                .or_else(|| LinkMeta::read_from(&final_dir).ok())
+        };
+        if let Some(existing) = existing_meta
+            && existing.graph_key == key.dir_name()
+            && lpm_store::v2::GraphKey::matches_canonical_dir_name_from_hex(
+                key.dir_name(),
+                &existing.name,
+                &existing.version,
+                &existing.graph_key_digest_hex,
+            )
+            && existing.graph_key_digest_hex != key.digest_hex()
+        {
+            return Err(LpmError::Store(format!(
+                "project-local virtual store: short graph-key directory collision for '{}' ({} vs {})",
+                key.dir_name(),
+                existing.graph_key_digest_hex,
+                key.digest_hex()
+            )));
+        }
     }
 
     // Prepare all read-only source metadata BEFORE acquiring the volume-wide

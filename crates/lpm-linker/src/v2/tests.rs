@@ -7617,4 +7617,168 @@ fn collect_warm_hit_hints_ignores_mutable_manifests() {
         batch.is_empty(),
         "mutable manifests must never populate warm-hit scriptless/bin/peer shortcuts"
     );
+
+    // On Linux, an immutable read-only hardlink matching both inode and mtime
+    // populates hints, whereas a mismatch in either inode or mtime is rejected.
+    #[cfg(target_os = "linux")]
+    {
+        let ro_hints = lpm_store::v2::WarmLinkMetaHints {
+            readonly_files: true,
+            ..hints
+        };
+        let mut accepted = crate::v2::WarmHitHintsBatch::default();
+        plan.collect_warm_hit_hints(
+            v2t,
+            &pkg_dir,
+            crate::v2::WarmHitObservedMeta {
+                pkg_json_ino: Some(12345),
+                pkg_json_mtime_nanos: Some(999),
+                pkg_json_readonly: true,
+            },
+            &ro_hints,
+            &mut accepted,
+        );
+        assert!(
+            !accepted.is_empty(),
+            "Linux read-only hardlink matching inode and mtime must populate warm-hit hints"
+        );
+
+        let mut bad_ino = crate::v2::WarmHitHintsBatch::default();
+        plan.collect_warm_hit_hints(
+            v2t,
+            &pkg_dir,
+            crate::v2::WarmHitObservedMeta {
+                pkg_json_ino: Some(99999),
+                pkg_json_mtime_nanos: Some(999),
+                pkg_json_readonly: true,
+            },
+            &ro_hints,
+            &mut bad_ino,
+        );
+        assert!(
+            bad_ino.is_empty(),
+            "inode mismatch must reject warm-hit hints"
+        );
+
+        let mut bad_mtime = crate::v2::WarmHitHintsBatch::default();
+        plan.collect_warm_hit_hints(
+            v2t,
+            &pkg_dir,
+            crate::v2::WarmHitObservedMeta {
+                pkg_json_ino: Some(12345),
+                pkg_json_mtime_nanos: Some(1000),
+                pkg_json_readonly: true,
+            },
+            &ro_hints,
+            &mut bad_mtime,
+        );
+        assert!(
+            bad_mtime.is_empty(),
+            "mtime mismatch must reject warm-hit hints"
+        );
+    }
+}
+
+#[test]
+fn populate_project_link_entry_rejects_existing_on_disk_collision_even_under_force() {
+    use lpm_common::PackageInstanceId;
+    use lpm_store::v2::{LinkerModeTag, PlatformTuple};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"collide-disk","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'a';\n"),
+    ]);
+    let (_, sri, _) = store.extract_object_from_bytes(&tgz, None).unwrap();
+
+    let platform = PlatformTuple::current();
+    let mut seen: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    let mut pair: Option<(String, String)> = None;
+    for batch_start in (0u64..300_000).step_by(4096) {
+        let batch: Vec<Arc<V2Target>> = (batch_start..batch_start + 4096)
+            .map(|i| {
+                let wid = format!("tarball:https://example.invalid/disk-collide-{i:012}.tgz");
+                let mut t = target("collide-disk", "1.0.0", &sri, false);
+                t.instance_id =
+                    PackageInstanceId::derive("collide-disk", "1.0.0", "registry+npm", &wid);
+                std::sync::Arc::make_mut(&mut t.target).wrapper_id = Some(wid);
+                Arc::new(t)
+            })
+            .collect();
+        let km =
+            crate::v2::keymap::derive_graph_keys(&batch, &platform, LinkerModeTag::Hoisted, None)
+                .unwrap();
+        for t in &batch {
+            let key = km.get_for(t).unwrap();
+            let wid = t.target.wrapper_id.clone().unwrap();
+            if let Some((prev_wid, prev_hex)) = seen.insert(
+                key.dir_name().to_owned(),
+                (wid.clone(), key.digest_hex().to_owned()),
+            ) && prev_hex != key.digest_hex()
+            {
+                pair = Some((prev_wid, wid));
+                break;
+            }
+        }
+        if pair.is_some() {
+            break;
+        }
+    }
+    let (wid_a, wid_b) = pair.expect("birthday search must find a 32-bit suffix collision");
+
+    // First install publishes `wid_a` cleanly into `project/node_modules/.lpm`.
+    let mut t_a = target("collide-disk", "1.0.0", &sri, true);
+    t_a.instance_id = PackageInstanceId::derive("collide-disk", "1.0.0", "registry+npm", &wid_a);
+    std::sync::Arc::make_mut(&mut t_a.target).wrapper_id = Some(wid_a);
+    link_packages_v2(&project, vec![t_a], &store, LinkerMode::Linked, None).unwrap();
+
+    // A later install targeting colliding `wid_b` must fail closed both normally
+    // and under `--force` restaging instead of silently overwriting `wid_a`.
+    let mut t_b = target("collide-disk", "1.0.0", &sri, true);
+    t_b.instance_id = PackageInstanceId::derive("collide-disk", "1.0.0", "registry+npm", &wid_b);
+    std::sync::Arc::make_mut(&mut t_b.target).wrapper_id = Some(wid_b);
+
+    let err_normal = link_packages_v2(
+        &project,
+        vec![t_b.clone()],
+        &store,
+        LinkerMode::Linked,
+        None,
+    )
+    .expect_err("colliding pre-existing entry must fail closed on normal install");
+    assert!(
+        err_normal.to_string().contains("collision"),
+        "expected collision error, got: {err_normal}"
+    );
+
+    let force_plan = crate::v2::link_v2_prepare_with_authoritative_peer_context(
+        &project,
+        vec![t_b],
+        &store,
+        LinkerMode::Linked,
+    )
+    .unwrap();
+    let err_force = match crate::v2::link_v2_one_with_post_stage_force_restage(
+        &force_plan,
+        &force_plan.augmented_targets[0],
+        &store,
+        |_, _| Ok(false),
+    ) {
+        Ok(_) => {
+            panic!("colliding pre-existing entry must fail closed even under force_restage")
+        }
+        Err(err) => err,
+    };
+    assert!(
+        err_force.to_string().contains("collision"),
+        "expected collision error under force_restage, got: {err_force}"
+    );
 }
