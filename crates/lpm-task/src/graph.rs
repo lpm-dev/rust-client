@@ -268,8 +268,42 @@ impl WorkspaceGraph {
     /// Returns `Vec<Vec<usize>>` where each inner Vec is a group of independent packages.
     /// Level 0 = packages with no workspace dependencies, Level 1 = depends only on level 0, etc.
     pub fn topological_levels(&self) -> Result<Vec<Vec<usize>>, GraphError> {
-        let all: HashSet<usize> = (0..self.members.len()).collect();
-        self.topological_levels_for_subset(&all)
+        let n = self.members.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut unmet_deps: Vec<usize> = self.edges.iter().map(Vec::len).collect();
+        let mut levels: Vec<Vec<usize>> = Vec::new();
+        let mut current_level: Vec<usize> = (0..n).filter(|&i| unmet_deps[i] == 0).collect();
+        let mut processed = 0usize;
+
+        while !current_level.is_empty() {
+            processed += current_level.len();
+            let mut next_level = Vec::new();
+
+            for &node in &current_level {
+                for &dependent in &self.reverse_edges[node] {
+                    unmet_deps[dependent] -= 1;
+                    if unmet_deps[dependent] == 0 {
+                        next_level.push(dependent);
+                    }
+                }
+            }
+
+            levels.push(current_level);
+            current_level = next_level;
+        }
+
+        if processed != n {
+            let in_cycle: Vec<&str> = (0..n)
+                .filter(|&i| unmet_deps[i] > 0)
+                .map(|i| self.members[i].name.as_str())
+                .collect();
+            return Err(GraphError::Cycle(in_cycle.join(", ")));
+        }
+
+        Ok(levels)
     }
 
     /// Compute the bridge closure of `seeds`: all members on any directed

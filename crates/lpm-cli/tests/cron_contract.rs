@@ -7,6 +7,42 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 
+#[cfg(unix)]
+fn prepend_non_world_writable_node_dir(lpm_home: &Path, cmd: &mut Command) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let Some(raw_path) = std::env::var_os("PATH") else {
+        return;
+    };
+    let mut found_node = None;
+    for dir in std::env::split_paths(&raw_path) {
+        let candidate = dir.join("node");
+        if candidate.is_file() {
+            let world_writable = std::fs::metadata(&dir).is_ok_and(|meta| meta.mode() & 0o002 != 0);
+            if !world_writable {
+                return;
+            }
+            found_node = Some(candidate);
+            break;
+        }
+    }
+    let Some(node_path) = found_node else {
+        return;
+    };
+    let safe_bin = lpm_home.join(".test-node-bin");
+    let _ = std::fs::create_dir_all(&safe_bin);
+    let _ = std::fs::set_permissions(&safe_bin, std::fs::Permissions::from_mode(0o755));
+    let link = safe_bin.join("node");
+    if !link.exists() {
+        let _ = std::os::unix::fs::symlink(&node_path, &link);
+    }
+    let mut entries = vec![safe_bin];
+    entries.extend(std::env::split_paths(&raw_path));
+    if let Ok(joined) = std::env::join_paths(entries) {
+        cmd.env("PATH", joined);
+    }
+}
+
 fn lpm_cron_cmd(lpm_home: &Path, cwd: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_lpm-rs"));
     cmd.current_dir(cwd)
@@ -14,6 +50,8 @@ fn lpm_cron_cmd(lpm_home: &Path, cwd: &Path) -> Command {
         .env("LPM_KEY_STORAGE", "file")
         .env("LPM_CRON_SKIP_OS_SYNC", "1")
         .env_remove("LPM_SCRIPT_CHILD");
+    #[cfg(unix)]
+    prepend_non_world_writable_node_dir(lpm_home, &mut cmd);
     cmd
 }
 

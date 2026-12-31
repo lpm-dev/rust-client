@@ -6,7 +6,6 @@ use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-#[cfg(unix)]
 use support::assertions::parse_json_output;
 #[cfg(unix)]
 use support::tool_fixtures::{

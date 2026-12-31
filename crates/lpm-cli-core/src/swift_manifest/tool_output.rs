@@ -1271,7 +1271,7 @@ pub(super) fn run_forwarding_output_with_diagnostics(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn run_forwarding_output_to(
     command: std::process::Command,
     cancel: Option<&ProcessCancellation>,

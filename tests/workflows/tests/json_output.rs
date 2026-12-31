@@ -7429,7 +7429,48 @@ fn nested_env_values_are_hidden_in_the_cron_log() {
     );
     project.write_file(".env.prod", "NESTED_API_TOKEN=nested-cron-secret-778899\n");
 
-    let add = lpm(&project)
+    let safe_path: Option<std::ffi::OsString> = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            std::env::var_os("PATH").and_then(|raw_path| {
+                let mut found_node = None;
+                for dir in std::env::split_paths(&raw_path) {
+                    let candidate = dir.join("node");
+                    if candidate.is_file() {
+                        let world_writable =
+                            std::fs::metadata(&dir).is_ok_and(|meta| meta.mode() & 0o002 != 0);
+                        if !world_writable {
+                            return None;
+                        }
+                        found_node = Some(candidate);
+                        break;
+                    }
+                }
+                let node_path = found_node?;
+                let safe_bin = project.home().join(".test-node-bin");
+                std::fs::create_dir_all(&safe_bin).ok()?;
+                std::fs::set_permissions(&safe_bin, std::fs::Permissions::from_mode(0o755)).ok()?;
+                let link = safe_bin.join("node");
+                if !link.exists() {
+                    std::os::unix::fs::symlink(&node_path, &link).ok()?;
+                }
+                let mut entries = vec![safe_bin];
+                entries.extend(std::env::split_paths(&raw_path));
+                std::env::join_paths(entries).ok()
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    };
+
+    let mut add_cmd = lpm(&project);
+    if let Some(ref path) = safe_path {
+        add_cmd.env("PATH", path);
+    }
+    let add = add_cmd
         .env("LPM_CRON_SKIP_OS_SYNC", "1")
         .args([
             "cron",
@@ -7449,7 +7490,11 @@ fn nested_env_values_are_hidden_in_the_cron_log() {
         String::from_utf8_lossy(&add.stderr),
     );
 
-    let run = lpm(&project)
+    let mut run_cmd = lpm(&project);
+    if let Some(ref path) = safe_path {
+        run_cmd.env("PATH", path);
+    }
+    let run = run_cmd
         .env("LPM_CRON_SKIP_OS_SYNC", "1")
         .args(["cron", "run", "nested-mask-job", "--json"])
         .output()

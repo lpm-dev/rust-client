@@ -3992,7 +3992,7 @@ fn managed_runtime_sandbox_read_roots(bin_dirs: &[PathBuf]) -> Vec<PathBuf> {
 #[derive(Debug, Default)]
 struct SelectedLifecycleRuntime {
     invocation_path: Option<PathBuf>,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(any(not(test), windows), allow(dead_code))]
     selected_node: Option<PathBuf>,
     read_roots: Vec<PathBuf>,
     volta_home: Option<PathBuf>,

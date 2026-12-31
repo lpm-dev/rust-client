@@ -812,7 +812,7 @@ fn tail_chars(text: &str, max_chars: usize) -> &str {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn result_of_with_masking_state(
     tool: LocalTool,
     command: &str,
@@ -865,7 +865,7 @@ fn result_of_with_masking_state_and_detail(
 /// The tool result for a command that ran to the end: its JSON output, which
 /// is an error when the command reports failure. `lpm audit` exits 1 when it
 /// finds problems, which is its report, not a failure.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn result_of(
     tool: LocalTool,
     command: &str,
@@ -1324,6 +1324,16 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         std::process::Output {
             status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn output(code: i32, stdout: &str, stderr: &str) -> std::process::Output {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(code as u32),
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
         }

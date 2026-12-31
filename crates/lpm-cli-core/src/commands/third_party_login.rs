@@ -10,12 +10,24 @@ const NPM_DISPLAY: &str = "npmjs.org";
 const GITHUB_DISPLAY: &str = "github.com";
 const GITLAB_DISPLAY: &str = "gitlab.com";
 
+fn can_prompt_interactively(json_output: bool, stdin_is_tty: bool, stderr_is_tty: bool) -> bool {
+    !json_output && stdin_is_tty && stderr_is_tty
+}
+
+fn interactive_prompt_available(json_output: bool) -> bool {
+    can_prompt_interactively(
+        json_output,
+        std::io::stdin().is_terminal(),
+        std::io::stderr().is_terminal(),
+    )
+}
+
 /// `lpm login --socket`: checks the token with Socket.dev and stores it.
 /// Which Socket.dev checks run is up to `lpm config socket`.
 pub async fn run_socket(token: Option<String>, json_output: bool) -> Result<(), LpmError> {
     let token = match token {
         Some(token) => token,
-        None if !json_output && std::io::stdin().is_terminal() => {
+        None if interactive_prompt_available(json_output) => {
             cliclack::password("Socket.dev API token (an organization token with packages:list)")
                 .validate(|value: &String| reject_blank_token(value))
                 .interact()
@@ -80,7 +92,7 @@ async fn log_in_to_vercel(token: Option<String>, json_output: bool) -> Result<()
     use crate::vercel::{self, StoredLogin};
 
     let base = vercel::api_base().map_err(LpmError::Config)?;
-    let interactive = !json_output && std::io::stdin().is_terminal();
+    let interactive = interactive_prompt_available(json_output);
     let path = vercel_login_path(
         token,
         interactive,
@@ -517,7 +529,7 @@ fn log_in_to_custom_registry(
                 ),
             });
         }
-        None if !std::io::stdin().is_terminal() => {
+        None if !interactive_prompt_available(false) => {
             return Err(LpmError::Usage {
                 kind: lpm_common::UsageKind::MissingRequiredArgument,
                 message: format!(
@@ -729,7 +741,7 @@ fn token_metadata(
     json_output: bool,
     supports_otp_metadata: bool,
 ) -> Result<TokenMetadata, LpmError> {
-    if json_output || !std::io::stdin().is_terminal() {
+    if !interactive_prompt_available(json_output) {
         return Ok(TokenMetadata::default());
     }
 
@@ -971,5 +983,13 @@ mod tests {
                 "expected invalid days value to be rejected: {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn login_prompt_requires_both_stdin_and_stderr_terminals() {
+        assert!(super::can_prompt_interactively(false, true, true));
+        assert!(!super::can_prompt_interactively(false, true, false));
+        assert!(!super::can_prompt_interactively(false, false, true));
+        assert!(!super::can_prompt_interactively(true, true, true));
     }
 }

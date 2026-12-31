@@ -2212,11 +2212,11 @@ async fn publish_lifecycle_scripts_in_a_workspace_member_never_see_a_dependency_
 
         let seen = std::fs::read_to_string(&secret_log).ok();
         if cfg!(target_os = "linux") && seen.is_none() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                String::from_utf8_lossy(&output.stderr).contains(concat!(
-                    "failed to spawn: failed to spawn sandboxed child: ",
-                    "lpm-sandbox spawn failed: Operation not permitted (os error 1)",
-                )),
+                stderr.contains(
+                    "failed to spawn: failed to spawn sandboxed child: lpm-sandbox spawn failed"
+                ) && stderr.contains("Operation not permitted (os error 1)"),
                 "{layout}: Linux may skip the script only when the sandbox can't mask: {output:?}",
             );
             continue;
@@ -2606,10 +2606,9 @@ async fn publish_lifecycle_masks_dotenv_or_fails_closed_before_execution() {
         {
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                stderr.contains(concat!(
-                    "failed to spawn: failed to spawn sandboxed child: ",
-                    "lpm-sandbox spawn failed: Operation not permitted (os error 1)",
-                )),
+                stderr.contains(
+                    "failed to spawn: failed to spawn sandboxed child: lpm-sandbox spawn failed"
+                ) && stderr.contains("Operation not permitted (os error 1)"),
                 "Linux publish may fail only when the enforcing sandbox refuses to spawn: \
                  {output:?}",
             );

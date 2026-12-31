@@ -3551,7 +3551,8 @@ mod tests {
 
         let directory =
             cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
-        let freed = remove_owned_cmd_shim(&directory, &shim, &target, true).unwrap();
+        let (removed, freed) = remove_owned_cmd_shim(&directory, &shim, &target, true).unwrap();
+        assert!(removed);
         assert!(freed > 0);
 
         assert!(
@@ -3625,12 +3626,14 @@ mod tests {
 
         let directory =
             cap_std::fs::Dir::open_ambient_dir(&bin, cap_std::ambient_authority()).unwrap();
-        for path in [&shim, &other] {
-            assert_eq!(
-                remove_owned_cmd_shim(&directory, path, &target, false).unwrap(),
-                0
-            );
-        }
+        assert_eq!(
+            remove_owned_cmd_shim(&directory, &shim, &target, false).unwrap(),
+            (true, 0)
+        );
+        assert_eq!(
+            remove_owned_cmd_shim(&directory, &other, &target, false).unwrap(),
+            (false, 0)
+        );
 
         assert!(shim.symlink_metadata().is_err());
         assert!(other.is_file(), "a shim for another file must be preserved");
@@ -3660,7 +3663,7 @@ mod tests {
             cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).unwrap();
         assert_eq!(
             remove_owned_cmd_shim(&directory, &shim, &expected_target, true).unwrap(),
-            0
+            (false, 0)
         );
 
         assert!(
