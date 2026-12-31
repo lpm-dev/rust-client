@@ -752,6 +752,9 @@ fn apply_plan(
                 &mut summary.bytes_freed_or_eligible,
                 prune_tombstones.remove_directories(&summary.object_entries_orphaned)?,
             );
+            if !summary.object_entries_orphaned.is_empty() {
+                v2_store.invalidate_object_meta_index();
+            }
             for source_record in &summary.cas_source_record_files_orphaned {
                 add_removed_bytes(
                     &mut summary.bytes_freed_or_eligible,
@@ -2217,17 +2220,26 @@ fn scan_project_local_store_references(
         // graph identity and its `source_sri` object path (matching
         // `inventory.rs`), failing closed on forged/mismatched sidecars rather
         // than silently dropping live CAS references.
-        let Some(expected_dir_name) = lpm_store::v2::GraphKey::canonical_dir_name_from_hex(
+        if lpm_store::v2::GraphKey::canonical_dir_name_from_hex(
             &meta.name,
             &meta.version,
             &meta.graph_key_digest_hex,
-        ) else {
+        )
+        .is_none()
+        {
             return Err(LpmError::Store(format!(
                 "cache prune: invalid graph identity at {}; repair the installation before pruning",
                 entry_path.display()
             )));
-        };
-        if name != std::ffi::OsStr::new(&expected_dir_name) || meta.graph_key != expected_dir_name {
+        }
+        if name != std::ffi::OsStr::new(&meta.graph_key)
+            || !lpm_store::v2::GraphKey::matches_canonical_dir_name_from_hex(
+                &meta.graph_key,
+                &meta.name,
+                &meta.version,
+                &meta.graph_key_digest_hex,
+            )
+        {
             return Err(LpmError::Store(format!(
                 "cache prune: inconsistent link identity at {}; repair the installation before pruning",
                 entry_path.display()

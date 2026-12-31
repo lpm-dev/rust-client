@@ -1322,6 +1322,15 @@ fn link_v2_one_inner(
     Ok((mat, entry.freshly_populated, entry.timings))
 }
 
+/// Observed `package.json` metadata captured during a warm hit without extra
+/// `stat` calls.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WarmHitObservedMeta {
+    pub pkg_json_ino: Option<u64>,
+    pub pkg_json_mtime_nanos: Option<i128>,
+    pub pkg_json_readonly: bool,
+}
+
 /// Fast warm check for a single `V2Target` already materialized inside
 /// `plan.virtual_store_root`.
 pub fn link_v2_try_warm_hit(
@@ -1329,6 +1338,26 @@ pub fn link_v2_try_warm_hit(
     target: &V2Target,
     store: &Store,
 ) -> Result<Option<(MaterializedPackage, lpm_store::v2::LinkEntryTimings)>, LpmError> {
+    Ok(
+        link_v2_try_warm_hit_with_meta(plan, target, store)?
+            .map(|(mat, timings, _)| (mat, timings)),
+    )
+}
+
+/// Variant of [`link_v2_try_warm_hit`] that also returns the live `package.json`
+/// metadata already observed during reuse validation.
+pub fn link_v2_try_warm_hit_with_meta(
+    plan: &LinkPlanV2,
+    target: &V2Target,
+    store: &Store,
+) -> Result<
+    Option<(
+        MaterializedPackage,
+        lpm_store::v2::LinkEntryTimings,
+        WarmHitObservedMeta,
+    )>,
+    LpmError,
+> {
     let start = std::time::Instant::now();
     let ready_state = plan.virtual_store_ready_fast.get().cloned().or_else(|| {
         plan.virtual_store_ready
@@ -1339,7 +1368,7 @@ pub fn link_v2_try_warm_hit(
     if plan.import_method_tightened && !plan.package_import_method.allows_reflink() {
         return Ok(None);
     }
-    let Some(pkg_dir) = project_store::try_warm_project_link_hit(
+    let Some((pkg_dir, meta)) = project_store::try_warm_project_link_hit(
         &plan.virtual_store_root,
         target,
         store,
@@ -1372,7 +1401,73 @@ pub fn link_v2_try_warm_hit(
             reuse_check_ms: elapsed_ms,
             ..Default::default()
         },
+        WarmHitObservedMeta {
+            pkg_json_ino: meta.pkg_json_ino,
+            pkg_json_mtime_nanos: meta.pkg_json_mtime_nanos,
+            pkg_json_readonly: meta.pkg_json_readonly,
+        },
     )))
+}
+
+impl LinkPlanV2 {
+    /// Records verified `ObjectRecord` manifest hints for a warm-hit target so
+    /// finalization and script-blocking can skip re-opening unchanged
+    /// `package.json` files during incremental installs.
+    pub fn record_warm_hit_hints(
+        &self,
+        target: &V2Target,
+        pkg_dir: &Path,
+        meta: WarmHitObservedMeta,
+        hints: &lpm_store::v2::WarmLinkMetaHints,
+        store: &Store,
+    ) {
+        if !hints.no_lifecycle_scripts
+            || target.target.patch_fingerprint.is_some()
+            || target.target.materialization != Materialization::CasBacked
+            || hints.package_json_mtime_nanos.is_none()
+            || hints.package_json_mtime_nanos != meta.pkg_json_mtime_nanos
+        {
+            return;
+        }
+        // On Linux read-only hardlink stores, require the live `package.json` to
+        // still be the exact read-only inode from the object store so coarse
+        // filesystem timestamp ticks cannot mask an in-place edit.
+        #[cfg(target_os = "linux")]
+        if hints.readonly_files
+            && (!meta.pkg_json_readonly
+                || hints.package_json_ino.is_none()
+                || hints.package_json_ino != meta.pkg_json_ino)
+        {
+            return;
+        }
+        let Some(key) = self.key_map.get_for(target) else {
+            return;
+        };
+        if hints.no_optional_peers {
+            self.observed_no_optional_peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key.dir_name().to_owned());
+        } else if let Some(names) = hints.optional_peer_names.as_ref() {
+            self.observed_optional_peer_names
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key.dir_name().to_owned(), names.clone());
+        }
+        if reconcile::is_direct(&target.target) && hints.has_bin == Some(false) {
+            self.observed_no_bin
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key.dir_name().to_owned());
+        }
+        if pkg_dir
+            .join("binding.gyp")
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            store.mark_verified_scriptless_pkg_dir(pkg_dir.to_path_buf());
+        }
+    }
 }
 
 /// Result handle for [`link_v2_finalize`] — separated from

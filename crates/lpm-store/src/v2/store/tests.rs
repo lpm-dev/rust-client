@@ -17362,3 +17362,63 @@ fn lazy_readonly_conversion_strips_only_unshipped_root_junk_and_evicts_tampered_
         "evicted tampered object directory must be removed"
     );
 }
+
+#[test]
+fn object_meta_index_serves_warm_reuse_and_falls_back_to_disk_on_stale_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"indexed-pkg","version":"1.2.3"}"#,
+        ),
+        ("index.js", b"module.exports = 42;\n"),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tgz, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    store.flush_object_meta_index();
+
+    let meta_dir = store.paths().objects_root().join(".lpm-object-meta");
+    assert!(
+        meta_dir.join(".index").is_file(),
+        "flush_object_meta_index must write objects/.lpm-object-meta/.index"
+    );
+
+    // Fresh store instance with a new batch validates through the single `.index`.
+    let reopened = Store::at(dir.path());
+    let batch = reopened.reusable_object_validation_batch();
+    let (reused, _) = reopened
+        .reusable_object_with_timings_in_batch(&sri, &batch)
+        .unwrap();
+    let reused = reused.expect("object must be reusable via .index");
+    assert_eq!(reused.path, extracted.path);
+    assert_eq!(reused.manifest_name.as_deref(), Some("indexed-pkg"));
+    assert_eq!(reused.manifest_version.as_deref(), Some("1.2.3"));
+    assert!(reused.no_optional_peers);
+    assert!(reused.no_lifecycle_scripts);
+
+    // Corrupting an entry's anchor in `.index` (e.g., stale index) must fall back
+    // to the authoritative per-object `<sri>.json` on disk rather than evicting.
+    let seg = sri_to_segment(&sri).unwrap();
+    let entries = super::super::object_meta_index::read_object_meta_index(&meta_dir).unwrap();
+    let mut stale_rec = entries.get(&seg).unwrap().clone();
+    stale_rec.object_dir_mtime_nanos = Some(1);
+    stale_rec.package_json_mtime_nanos = Some(1);
+    let mut stale_update = std::collections::HashMap::new();
+    stale_update.insert(seg, Some(stale_rec));
+    super::super::object_meta_index::merge_and_write_object_meta_index(&meta_dir, stale_update);
+
+    let batch2 = reopened.reusable_object_validation_batch();
+    let (reused_after_stale, _) = reopened
+        .reusable_object_with_timings_in_batch(&sri, &batch2)
+        .unwrap();
+    let reused_after_stale = reused_after_stale
+        .expect("stale .index entry must transparently fall back to live sidecar on disk");
+    assert_eq!(reused_after_stale.path, extracted.path);
+    assert!(extracted.path.is_dir(), "valid object must not be evicted");
+
+    // Invalidate removes `.index` cleanly.
+    reopened.invalidate_object_meta_index();
+    assert!(!meta_dir.join(".index").exists());
+}

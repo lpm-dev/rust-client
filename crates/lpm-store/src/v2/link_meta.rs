@@ -45,12 +45,17 @@ pub const PROJECT_STORE_INDEX_LOCK_FILENAME: &str = ".store-index.lock";
 /// Legacy schema version accepted on read for pre-compaction `.store-index` files.
 pub const PROJECT_STORE_INDEX_LEGACY_SCHEMA_VERSION: u32 = 1;
 
+/// Compact schema version accepted on read before canonical `objects/<sri>`
+/// path elision was introduced in schema 3.
+pub const PROJECT_STORE_INDEX_V2_SCHEMA_VERSION: u32 = 2;
+
 /// Schema version of [`ProjectStoreIndex`].
 ///
-/// Schema 2 hoists the shared host platform to the top level, strips redundant
-/// per-entry `graph_key`/`schema`/`objects/` prefixes, and uses compact keys
-/// (~70% smaller on disk while reconstructing identical [`LinkMeta`] values).
-pub const PROJECT_STORE_INDEX_SCHEMA_VERSION: u32 = 2;
+/// Schema 3 omits the redundant per-entry `o` field whenever `object_path`
+/// equals the canonical `objects/<sri-segment>` derived from `source_sri`
+/// (reconstructing identical [`LinkMeta`] values while trimming ~24% off
+/// `.store-index` size).
+pub const PROJECT_STORE_INDEX_SCHEMA_VERSION: u32 = 3;
 
 /// Maximum `.store-index` size accepted on read (64 MiB).
 pub const PROJECT_STORE_INDEX_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -1009,7 +1014,14 @@ struct CompactLinkMetaEntryRef<'a> {
 impl<'a> CompactLinkMetaEntryRef<'a> {
     fn from_meta(meta: &'a LinkMeta, shared_platform: Option<&'a LinkMetaPlatform>) -> Self {
         let (o, op) = if let Some(stripped) = meta.object_path.strip_prefix("objects/") {
-            (Some(stripped), None)
+            let derived = !meta.linked_directory
+                && crate::v2::store::sri_to_segment(&meta.source_sri)
+                    .is_ok_and(|segment| segment == stripped);
+            if derived {
+                (None, None)
+            } else {
+                (Some(stripped), None)
+            }
         } else if meta.object_path.is_empty() {
             (None, None)
         } else {
@@ -1083,6 +1095,7 @@ impl CompactLinkMetaEntry {
         self,
         key_dir: String,
         shared_platform: Option<&Arc<LinkMetaPlatform>>,
+        schema: u32,
         index_path: &Path,
     ) -> Result<LinkMeta, StoreIndexReadError> {
         let platform = match self.p {
@@ -1102,6 +1115,16 @@ impl CompactLinkMetaEntry {
             (Some(seg), None) if !seg.trim().is_empty() => format!("objects/{seg}"),
             (None, Some(full)) if !full.trim().is_empty() => full,
             (None, None) if self.ld => String::new(),
+            (None, None) if schema >= PROJECT_STORE_INDEX_SCHEMA_VERSION => {
+                let seg = crate::v2::store::sri_to_segment(&self.s).map_err(|_| {
+                    StoreIndexReadError::Malformed(LpmError::Store(format!(
+                        "malformed project virtual-store index at {}: entry '{}' is missing object_path",
+                        index_path.display(),
+                        key_dir
+                    )))
+                })?;
+                format!("objects/{seg}")
+            }
             (Some(_), Some(_)) => {
                 return Err(StoreIndexReadError::Malformed(LpmError::Store(format!(
                     "malformed project virtual-store index at {}: entry '{}' specifies both 'o' and 'op'",
@@ -1360,12 +1383,21 @@ impl ProjectStoreIndex {
             CompactStoreIndex,
         >(&bytes)
         {
-            Ok(compact) if compact.schema == PROJECT_STORE_INDEX_SCHEMA_VERSION => {
+            Ok(compact)
+                if matches!(
+                    compact.schema,
+                    PROJECT_STORE_INDEX_V2_SCHEMA_VERSION | PROJECT_STORE_INDEX_SCHEMA_VERSION
+                ) =>
+            {
                 let shared_platform = compact.platform.map(Arc::new);
                 let mut decoded = HashMap::with_capacity(compact.entries.len());
                 for (key_dir, entry) in compact.entries {
-                    let meta =
-                        entry.into_link_meta(key_dir.clone(), shared_platform.as_ref(), &path)?;
+                    let meta = entry.into_link_meta(
+                        key_dir.clone(),
+                        shared_platform.as_ref(),
+                        compact.schema,
+                        &path,
+                    )?;
                     decoded.insert(key_dir, meta);
                 }
                 (compact.schema, decoded)
@@ -1409,7 +1441,7 @@ impl ProjectStoreIndex {
                             })?;
                         (PROJECT_STORE_INDEX_LEGACY_SCHEMA_VERSION, parsed.entries)
                     }
-                    PROJECT_STORE_INDEX_SCHEMA_VERSION => {
+                    PROJECT_STORE_INDEX_V2_SCHEMA_VERSION | PROJECT_STORE_INDEX_SCHEMA_VERSION => {
                         return Err(StoreIndexReadError::Malformed(LpmError::Store(format!(
                             "malformed project virtual-store index at {}: {compact_err}",
                             path.display()
@@ -1459,7 +1491,12 @@ impl ProjectStoreIndex {
                     key_dir
                 ))));
             };
-            if key_dir != expected_dir_name {
+            if !GraphKey::matches_canonical_dir_name_from_hex(
+                &key_dir,
+                &meta.name,
+                &meta.version,
+                &meta.graph_key_digest_hex,
+            ) {
                 return Err(StoreIndexReadError::Malformed(LpmError::Store(format!(
                     "malformed project virtual-store index at {}: entry '{}' does not match canonical dir '{}'",
                     path.display(),
@@ -2379,6 +2416,62 @@ mod tests {
         assert!(
             LinkMeta::read_sidecar_if_present(&entry_a).is_err(),
             "corrupt per-entry sidecar must fail closed"
+        );
+    }
+
+    #[test]
+    fn project_store_index_v3_elides_default_object_path_and_preserves_non_default_and_v2() {
+        let store_root = tempfile::tempdir().unwrap();
+        let sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let expected_seg = crate::v2::store::sri_to_segment(sri).expect("valid sha512 SRI");
+        let default_obj_path = format!("objects/{expected_seg}");
+        let mut meta_default = sample_meta();
+        meta_default.source_sri = sri.to_string();
+        meta_default.object_path = default_obj_path;
+
+        let mut meta_custom = sample_meta();
+        meta_custom.name = "pkg-custom".to_string();
+        meta_custom.graph_key = format!(
+            "pkg-custom@{} +{}",
+            meta_custom.version,
+            &meta_custom.graph_key_digest_hex[..GraphKey::SHORT_HEX_LEN]
+        )
+        .replace(' ', "");
+        meta_custom.source_sri = sri.to_string();
+        meta_custom.object_path = "objects/custom-non-default-segment".to_string();
+
+        let mut upserts = HashMap::new();
+        upserts.insert(meta_default.graph_key.clone(), meta_default.clone());
+        upserts.insert(meta_custom.graph_key.clone(), meta_custom.clone());
+        ProjectStoreIndex::merge_and_write(store_root.path(), upserts, None).unwrap();
+
+        let index_path = store_root.path().join(PROJECT_STORE_INDEX_FILENAME);
+        let raw = std::fs::read(&index_path).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(json["schema"], PROJECT_STORE_INDEX_SCHEMA_VERSION);
+        assert!(
+            json["entries"][&meta_default.graph_key].get("o").is_none(),
+            "schema-3 must elide redundant default objects/<seg> path"
+        );
+        assert_eq!(
+            json["entries"][&meta_custom.graph_key]["o"].as_str(),
+            Some("custom-non-default-segment"),
+            "schema-3 must retain non-default object_path segment"
+        );
+
+        let loaded = ProjectStoreIndex::read_from(store_root.path())
+            .unwrap()
+            .expect("schema-3 index must decode");
+        assert_eq!(loaded.get(&meta_default.graph_key), Some(&meta_default));
+        assert_eq!(loaded.get(&meta_custom.graph_key), Some(&meta_custom));
+
+        // Schema-2 files missing `o` must still fail closed.
+        let mut v2_missing_o = json;
+        v2_missing_o["schema"] = serde_json::json!(PROJECT_STORE_INDEX_V2_SCHEMA_VERSION);
+        std::fs::write(&index_path, serde_json::to_vec(&v2_missing_o).unwrap()).unwrap();
+        assert!(
+            ProjectStoreIndex::read_from(store_root.path()).is_err(),
+            "schema-2 index with omitted o must still fail closed"
         );
     }
 }
