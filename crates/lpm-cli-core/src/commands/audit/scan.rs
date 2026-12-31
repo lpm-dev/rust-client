@@ -217,39 +217,40 @@ pub(super) async fn run_scan_with_preloaded(
         json_output,
     ));
 
-    let mut behavioral_results = Vec::with_capacity(discovery.packages.len());
-
-    let behavioral = if skip_behavioral {
-        Ok(BehavioralSummary::skipped())
-    } else if let Some(lock_path) = store_lock {
-        let mut summary = None;
-        lpm_common::with_shared_lock_readonly_fallback(lock_path, || {
-            summary = Some(run_behavioral_analysis_with_options(
-                &discovery,
-                &mut behavioral_results,
-                &lpm_packages,
-                json_output,
-                level,
-                store_version,
-                None,
-                baseline_lockfile.as_deref(),
-                prebuilt_index.as_ref(),
+    let behavioral_fut = async {
+        if skip_behavioral {
+            return Ok::<_, LpmError>((
+                discovery,
+                lpm_packages,
+                Vec::new(),
+                BehavioralSummary::skipped(),
             ));
-            Ok(())
-        })
-        .map(|()| summary.expect("behavioral summary is set while the shared lock is held"))
-    } else {
-        Ok(run_behavioral_analysis_with_options(
-            &discovery,
-            &mut behavioral_results,
-            &lpm_packages,
-            json_output,
-            level,
-            store_version,
-            preloaded_analyses,
-            baseline_lockfile.as_deref(),
-            prebuilt_index.as_ref(),
-        ))
+        }
+        let run_blocking = move |preloaded_analyses| async move {
+            tokio::task::spawn_blocking(move || {
+                let mut behavioral_results = Vec::with_capacity(discovery.packages.len());
+                let summary = run_behavioral_analysis_with_options(
+                    &discovery,
+                    &mut behavioral_results,
+                    &lpm_packages,
+                    json_output,
+                    level,
+                    store_version,
+                    preloaded_analyses,
+                    baseline_lockfile.as_deref(),
+                    prebuilt_index.as_ref(),
+                );
+                (discovery, lpm_packages, behavioral_results, summary)
+            })
+            .await
+            .map_err(|error| LpmError::Internal(format!("audit behavioral task failed: {error}")))
+        };
+        if let Some(lock_path) = store_lock {
+            lpm_common::with_shared_lock_async_readonly_fallback(lock_path, run_blocking(None))
+                .await
+        } else {
+            run_blocking(preloaded_analyses).await
+        }
     };
 
     let registry_result = async {
@@ -263,11 +264,12 @@ pub(super) async fn run_scan_with_preloaded(
             None => Ok(None),
         }
     };
-    let (metadata_map, osv_outcome) = tokio::join!(registry_result, osv_task);
+    let (metadata_map, osv_outcome, behavioral_outcome) =
+        tokio::join!(registry_result, osv_task, behavioral_fut);
     let metadata_map = metadata_map?;
     let osv_outcome = osv_outcome
         .map_err(|error| LpmError::Internal(format!("audit OSV task failed: {error}")))?;
-    let behavioral = behavioral?;
+    let (discovery, lpm_packages, behavioral_results, behavioral) = behavioral_outcome?;
 
     let mut results = Vec::with_capacity(lpm_packages.len() + behavioral_results.len());
     let mut checked_lpm = 0usize;
@@ -397,5 +399,128 @@ mod tests {
         assert_eq!(results[0].issues.len(), 1);
         assert_eq!(results[0].issues[0].evidence[0].path, "lib/index.js");
         assert_eq!(results[0].issues[0].source, "combined");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn behavioral_scan_reuses_held_async_store_lock_without_deadlocking_exclusive_waiter() {
+        use axum::{Router, routing::post};
+
+        let app = Router::new().route(
+            "/v1/querybatch",
+            post(|| async { axum::Json(serde_json::json!({ "results": [{}] })) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"audit-lock-project","version":"1.0.0","dependencies":{"demo-pkg":"1.0.0"}}"#,
+        )
+        .unwrap();
+        let source = "registry+https://registry.npmjs.org";
+        let instance_id =
+            lpm_common::PackageInstanceId::derive("demo-pkg", "1.0.0", source, "root/demo-pkg");
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            instance_id: Some(instance_id),
+            name: "demo-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            source: Some(source.to_string()),
+            ..Default::default()
+        });
+        lockfile.root_resolutions.insert(
+            "demo-pkg".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(instance_id),
+                package: "demo-pkg".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some(source.to_string()),
+            },
+        );
+        lockfile
+            .write_all(&project.path().join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("HOME", Some(home.path().as_os_str().to_os_string())),
+            ("USERPROFILE", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_FORCE_FILE_AUTH", Some(std::ffi::OsString::from("1"))),
+            ("LPM_FORCE_FILE_VAULT", Some(std::ffi::OsString::from("1"))),
+            (
+                "LPM_DISABLE_HOST_CLI_AUTH",
+                Some(std::ffi::OsString::from("1")),
+            ),
+            (
+                "LPM_OSV_URL",
+                Some(std::ffi::OsString::from(format!(
+                    "http://{addr}/v1/querybatch"
+                ))),
+            ),
+        ]);
+
+        let store_lock = lpm_common::LpmRoot::from_env().unwrap().store_lock();
+        let client = RegistryClient::new();
+        let exclusive_started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let exclusive_acquired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let waiter = lpm_common::with_shared_lock_async_readonly_fallback(
+            store_lock.clone(),
+            async {
+                let waiter_lock = store_lock.clone();
+                let barrier = std::sync::Arc::clone(&exclusive_started);
+                let acquired = std::sync::Arc::clone(&exclusive_acquired);
+                let waiter = std::thread::spawn(move || {
+                    barrier.wait();
+                    let _ = lpm_common::with_exclusive_lock(waiter_lock, || {
+                        acquired.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    });
+                });
+                exclusive_started.wait();
+                // Give the OS thread a moment to queue on the exclusive flock.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                assert!(
+                    !exclusive_acquired.load(std::sync::atomic::Ordering::SeqCst),
+                    "exclusive waiter must stay blocked while outer shared lock is held"
+                );
+
+                let scan = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    run_scan_with_preloaded(
+                        RegistryAccess::Project(&client),
+                        project.path(),
+                        lpm_store::StoreVersion::V2,
+                        true,
+                        None,
+                        None,
+                        None,
+                        false,
+                    ),
+                )
+                .await
+                .expect("run_scan_with_preloaded must reuse the held shared store lock without deadlocking behind a queued exclusive waiter")
+                .unwrap();
+                assert_eq!(scan.discovery.packages.len(), 1);
+                assert_eq!(
+                    scan.discovery.packages[0].scan_mode,
+                    ScanMode::RegistryAndStore
+                );
+                assert_eq!(scan.osv_degraded_reason, None);
+                Ok::<_, LpmError>(waiter)
+            },
+        )
+        .await
+        .unwrap();
+
+        waiter.join().unwrap();
+        assert!(exclusive_acquired.load(std::sync::atomic::Ordering::SeqCst));
+        server.abort();
     }
 }

@@ -306,6 +306,12 @@ opt-level = "z"
 [profile.release.package.axum-core]
 opt-level = "z"
 
+[profile.release.package.chacha20poly1305]
+opt-level = "z"
+
+[profile.release.package.clap]
+opt-level = "z"
+
 [profile.release.package.clap_builder]
 opt-level = "z"
 
@@ -327,6 +333,9 @@ opt-level = "z"
 [profile.release.package.crypto_box]
 opt-level = "z"
 
+[profile.release.package.curve25519-dalek]
+opt-level = "z"
+
 [profile.release.package.cvss]
 opt-level = "z"
 
@@ -342,7 +351,19 @@ opt-level = "z"
 [profile.release.package.diffy]
 opt-level = "z"
 
+[profile.release.package.ed25519-dalek]
+opt-level = "z"
+
 [profile.release.package.fancy-regex]
+opt-level = "z"
+
+[profile.release.package.ferralk-glob]
+opt-level = "z"
+
+[profile.release.package.glob]
+opt-level = "z"
+
+[profile.release.package.globset]
 opt-level = "z"
 
 [profile.release.package.icu_collections]
@@ -358,6 +379,9 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.icu_provider]
+opt-level = "z"
+
+[profile.release.package.ignore]
 opt-level = "z"
 
 [profile.release.package.indicatif]
@@ -388,6 +412,15 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.lpm-auth]
+opt-level = "z"
+
+[profile.release.package.lpm-broker-client]
+opt-level = "z"
+
+[profile.release.package.lpm-broker-core]
+opt-level = "z"
+
+[profile.release.package.lpm-broker-protocol]
 opt-level = "z"
 
 [profile.release.package.lpm-cert]
@@ -474,10 +507,16 @@ opt-level = "z"
 [profile.release.package.lpm-sessions]
 opt-level = "z"
 
+[profile.release.package.lpm-sigstore]
+opt-level = "z"
+
 [profile.release.package.lpm-skill]
 opt-level = "z"
 
 [profile.release.package.lpm-source-config]
+opt-level = "z"
+
+[profile.release.package.lpm-task]
 opt-level = "z"
 
 [profile.release.package.lpm-triage-advisor]
@@ -501,10 +540,28 @@ opt-level = "z"
 [profile.release.package.oid-registry]
 opt-level = "z"
 
+[profile.release.package.oxc-browserslist]
+opt-level = "z"
+
+[profile.release.package.oxc_compat]
+opt-level = "z"
+
 [profile.release.package.oxc_diagnostics]
 opt-level = "z"
 
+[profile.release.package.oxc_regular_expression]
+opt-level = "z"
+
 [profile.release.package.oxc_sourcemap]
+opt-level = "z"
+
+[profile.release.package.p256]
+opt-level = "z"
+
+[profile.release.package.p384]
+opt-level = "z"
+
+[profile.release.package.pbkdf2]
 opt-level = "z"
 
 [profile.release.package.pem]
@@ -517,6 +574,9 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.pkcs8]
+opt-level = "z"
+
+[profile.release.package.poly1305]
 opt-level = "z"
 
 [profile.release.package.ratatui]
@@ -546,7 +606,19 @@ opt-level = "z"
 [profile.release.package.rusqlite]
 opt-level = "z"
 
+[profile.release.package.rustls-platform-verifier]
+opt-level = "z"
+
+[profile.release.package.rustls-webpki]
+opt-level = "z"
+
+[profile.release.package.salsa20]
+opt-level = "z"
+
 [profile.release.package.schemars]
+opt-level = "z"
+
+[profile.release.package.scrypt]
 opt-level = "z"
 
 [profile.release.package.serde_path_to_error]
@@ -555,16 +627,43 @@ opt-level = "z"
 [profile.release.package.serde_yaml]
 opt-level = "z"
 
+[profile.release.package.shlex]
+opt-level = "z"
+
 [profile.release.package.spdx]
 opt-level = "z"
 
 [profile.release.package.spki]
 opt-level = "z"
 
+[profile.release.package.strsim]
+opt-level = "z"
+
+[profile.release.package.time]
+opt-level = "z"
+
 [profile.release.package.tinystr]
 opt-level = "z"
 
+[profile.release.package.tokio-tungstenite]
+opt-level = "z"
+
+[profile.release.package.toml_datetime]
+opt-level = "z"
+
 [profile.release.package.toml_edit]
+opt-level = "z"
+
+[profile.release.package.toml_writer]
+opt-level = "z"
+
+[profile.release.package.tower-http]
+opt-level = "z"
+
+[profile.release.package.tracing-subscriber]
+opt-level = "z"
+
+[profile.release.package.tungstenite]
 opt-level = "z"
 
 [profile.release.package.x25519-dalek]

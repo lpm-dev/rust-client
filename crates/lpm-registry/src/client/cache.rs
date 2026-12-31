@@ -754,8 +754,9 @@ pub(super) struct OpenedMetadataCacheEntry {
     pub(super) modified: std::time::SystemTime,
 }
 
-/// Open a cache entry and read its header, leaving the reader at the payload.
-pub(super) fn open_regular_cache_file(
+/// Open a regular cache file without following symlinks or Windows reparse
+/// points, returning the opened file handle and its metadata.
+pub fn open_regular_cache_file(
     path: &std::path::Path,
 ) -> Option<(std::fs::File, std::fs::Metadata)> {
     let mut opts = std::fs::OpenOptions::new();
@@ -856,6 +857,19 @@ fn open_metadata_cache_header(
 /// small header buffer instead of allocating a full payload `BufReader`.
 pub(super) fn read_metadata_cache_content_id(path: &std::path::Path) -> Option<u128> {
     Some(open_metadata_cache_header(path, false)?.0.content_id)
+}
+
+/// Validate an on-disk metadata cache entry's header and freshness (including
+/// optional `--prefer-offline` staleness window) using the canonical
+/// `lpm-registry` freshness rules, returning its `content_id` when reusable.
+pub fn valid_metadata_cache_content_id(
+    path: &std::path::Path,
+    prefer_offline_max_staleness: Option<std::time::Duration>,
+) -> Option<u128> {
+    let (header, file_metadata) = open_metadata_cache_header(path, false)?;
+    let modified = file_metadata.modified().ok()?;
+    effective_remaining_freshness_for(&header, modified, prefer_offline_max_staleness)?;
+    Some(header.content_id)
 }
 
 const ZSTD_POOL_MAX: usize = 8;
@@ -1206,12 +1220,46 @@ pub(super) fn decode_metadata_cache_payload<T: serde::de::DeserializeOwned>(
     decode_metadata_cache_payload_with_seed(reader, std::marker::PhantomData::<T>)
 }
 
+fn remaining_freshness_for(
+    header: &MetadataCacheHeader,
+    modified: std::time::SystemTime,
+) -> Option<std::time::Duration> {
+    remaining_cache_freshness(modified).filter(|remaining| *remaining <= header.fresh_for)
+}
+
+fn remaining_staleness_window_for(
+    header: &MetadataCacheHeader,
+    window: std::time::Duration,
+) -> Option<std::time::Duration> {
+    let now = std::time::SystemTime::now();
+    let age = header
+        .validated_at
+        .filter(|validated_at| *validated_at <= now)
+        .and_then(|validated_at| validated_at.checked_sub(header.fresh_for))
+        .and_then(|reflected_at| now.duration_since(reflected_at).ok())?;
+    window
+        .checked_sub(age)
+        .filter(|remaining| !remaining.is_zero())
+}
+
+fn effective_remaining_freshness_for(
+    header: &MetadataCacheHeader,
+    modified: std::time::SystemTime,
+    prefer_offline_max_staleness: Option<std::time::Duration>,
+) -> Option<std::time::Duration> {
+    if let Some(remaining) = remaining_freshness_for(header, modified) {
+        return Some(remaining);
+    }
+    prefer_offline_max_staleness
+        .and_then(|window| remaining_staleness_window_for(header, window))
+        .map(|remaining| remaining.min(METADATA_CACHE_TTL))
+}
+
 impl OpenedMetadataCacheEntry {
     /// Remaining freshness, when the entry is fresh and its expiry is within
     /// the freshness it was written with.
     pub(super) fn remaining_freshness(&self) -> Option<std::time::Duration> {
-        remaining_cache_freshness(self.modified)
-            .filter(|remaining| *remaining <= self.header.fresh_for)
+        remaining_freshness_for(&self.header, self.modified)
     }
 
     /// Remaining freshness for a `UseFresh` read, falling back to the bounded
@@ -1221,31 +1269,7 @@ impl OpenedMetadataCacheEntry {
         &self,
         prefer_offline_max_staleness: Option<std::time::Duration>,
     ) -> Option<std::time::Duration> {
-        if let Some(remaining) = self.remaining_freshness() {
-            return Some(remaining);
-        }
-        prefer_offline_max_staleness
-            .and_then(|window| self.remaining_staleness_window(window))
-            .map(|remaining| remaining.min(METADATA_CACHE_TTL))
-    }
-
-    /// Remaining duration within `window` since the registry state reflected by
-    /// this entry, or `None` when the entry has no recorded validation time,
-    /// has a future validation time, or has aged past `window`.
-    fn remaining_staleness_window(
-        &self,
-        window: std::time::Duration,
-    ) -> Option<std::time::Duration> {
-        let now = std::time::SystemTime::now();
-        let age = self
-            .header
-            .validated_at
-            .filter(|validated_at| *validated_at <= now)
-            .and_then(|validated_at| validated_at.checked_sub(self.header.fresh_for))
-            .and_then(|reflected_at| now.duration_since(reflected_at).ok())?;
-        window
-            .checked_sub(age)
-            .filter(|remaining| !remaining.is_zero())
+        effective_remaining_freshness_for(&self.header, self.modified, prefer_offline_max_staleness)
     }
 
     /// Whether this entry shows the registry as it stood no longer than

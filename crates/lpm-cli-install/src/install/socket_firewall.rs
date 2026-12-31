@@ -67,6 +67,26 @@ pub enum SocketFirewall {
 }
 
 impl SocketFirewall {
+    /// Read-only resolution of the firewall state when no interactive unlock
+    /// or approval prompt is required. Returns `Ok(None)` whenever disabling
+    /// an approved firewall would require user authorization.
+    pub fn peek_without_approval(
+        effective: &crate::security_approval::EffectiveAuthorizedPosture,
+        global: &GlobalConfig,
+    ) -> Result<Option<Self>, LpmError> {
+        let request = crate::socket_config::firewall_request(global)?;
+        let approved = effective.posture.socket_firewall();
+        let enabled = match request.source {
+            lpm_cli_config::socket_config::FirewallRequestSource::Default => approved,
+            _ if request.enabled || !approved => request.enabled,
+            _ => return Ok(None),
+        };
+        if !enabled {
+            return Ok(Some(Self::Off));
+        }
+        Ok(Some(Self::from_scope()))
+    }
+
     /// The firewall a command in `project_dir` runs with, after checking that
     /// turning it off there is approved.
     pub fn resolve(
@@ -77,11 +97,21 @@ impl SocketFirewall {
         if !Self::authorize(global, project_dir, json_output)? {
             return Ok(Self::Off);
         }
-        Ok(match SocketScope::resolve() {
+        Ok(Self::from_scope())
+    }
+
+    /// Resolves the active firewall endpoint from the current [`SocketScope`]
+    /// after the caller has already authorized that the firewall is enabled.
+    pub fn resolve_when_authorized() -> Self {
+        Self::from_scope()
+    }
+
+    fn from_scope() -> Self {
+        match SocketScope::resolve() {
             None => Self::MissingToken,
             Some(Ok(endpoint)) => Self::Active(endpoint),
             Some(Err(reason)) => Self::Unusable(reason),
-        })
+        }
     }
 
     /// Whether the firewall is on for a command in `project_dir`, after
@@ -178,9 +208,31 @@ tokio::task_local! {
     static SOCKET_SCOPE: Arc<SocketScope>;
 }
 
+std::thread_local! {
+    static SYNC_SOCKET_SCOPE: std::cell::RefCell<Option<Arc<SocketScope>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl SocketScope {
     pub fn new() -> Arc<Self> {
         Arc::default()
+    }
+
+    /// Runs `f` synchronously with `scope` shared on the current thread so
+    /// pre-runtime peeks, authorization, and an async fallback share a single
+    /// Socket.dev credential lookup.
+    pub fn run_sync<R>(scope: &Arc<Self>, f: impl FnOnce() -> R) -> R {
+        struct Guard(Option<Arc<SocketScope>>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                SYNC_SOCKET_SCOPE.with(|cell| {
+                    *cell.borrow_mut() = self.0.take();
+                });
+            }
+        }
+        let previous = SYNC_SOCKET_SCOPE.with(|cell| cell.borrow_mut().replace(Arc::clone(scope)));
+        let _guard = Guard(previous);
+        f()
     }
 
     /// Runs `future` with `scope` shared by every check in it.
@@ -188,19 +240,29 @@ impl SocketScope {
         SOCKET_SCOPE.scope(scope, future).await
     }
 
+    fn get_or_init_endpoint(&self) -> ResolvedEndpoint {
+        self.endpoint.get_or_init(Self::resolve_uncached).clone()
+    }
+
+    fn resolve_uncached() -> ResolvedEndpoint {
+        Endpoint::resolve_if_token().map(|endpoint| {
+            endpoint
+                .map(Arc::new)
+                .map_err(|failure| failure.reason.into())
+        })
+    }
+
     /// The endpoint for the current command: the scope's when one is set,
     /// resolved now otherwise.
     fn resolve() -> ResolvedEndpoint {
-        let resolve = || {
-            Endpoint::resolve_if_token().map(|endpoint| {
-                endpoint
-                    .map(Arc::new)
-                    .map_err(|failure| failure.reason.into())
-            })
-        };
-        SOCKET_SCOPE
-            .try_with(|scope| scope.endpoint.get_or_init(resolve).clone())
-            .unwrap_or_else(|_| resolve())
+        if let Ok(resolved) = SOCKET_SCOPE.try_with(|scope| scope.get_or_init_endpoint()) {
+            return resolved;
+        }
+        let sync_scope = SYNC_SOCKET_SCOPE.with(|cell| cell.borrow().clone());
+        if let Some(scope) = sync_scope {
+            return scope.get_or_init_endpoint();
+        }
+        Self::resolve_uncached()
     }
 
     fn note_unchecked() {
@@ -2166,6 +2228,38 @@ mod tests {
         };
         assert!(Arc::ptr_eq(&first, &second));
         assert!(!Arc::ptr_eq(&first, &outside));
+    }
+
+    #[tokio::test]
+    async fn sync_socket_scope_reuses_resolved_endpoint_across_sync_and_async_handoff() {
+        let scope = SocketScope::new();
+        let sync_first = {
+            let _env = crate::test_env::ScopedEnv::set([
+                ("SOCKET_CLI_API_TOKEN", "initial-scope-token".into()),
+                ("LPM_SOCKET_API_URL", "".into()),
+            ]);
+            SocketScope::run_sync(&scope, SocketScope::resolve)
+        };
+
+        let _changed = crate::test_env::ScopedEnv::set([
+            ("SOCKET_CLI_API_TOKEN", "changed-scope-token".into()),
+            ("LPM_SOCKET_API_URL", "".into()),
+        ]);
+        let sync_second = SocketScope::run_sync(&scope, SocketScope::resolve);
+        let async_handed_off =
+            SocketScope::run(Arc::clone(&scope), async { SocketScope::resolve() }).await;
+
+        let (Some(Ok(sync_first)), Some(Ok(sync_second)), Some(Ok(async_handed_off))) =
+            (sync_first, sync_second, async_handed_off)
+        else {
+            panic!("a token in the environment resolves an endpoint");
+        };
+        assert!(Arc::ptr_eq(&sync_first, &sync_second));
+        assert!(Arc::ptr_eq(&sync_first, &async_handed_off));
+        assert_eq!(
+            sync_first.fingerprint("receipt-v1"),
+            async_handed_off.fingerprint("receipt-v1")
+        );
     }
 
     #[tokio::test]

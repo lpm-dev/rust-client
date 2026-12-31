@@ -513,6 +513,8 @@ struct ConsumerDepRanges {
     dependencies: BTreeMap<String, String>,
     #[serde(default)]
     optional_dependencies: BTreeMap<String, String>,
+    #[serde(default)]
+    peer_dependencies: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -531,7 +533,7 @@ fn dedupe_range_cache_dir() -> Option<PathBuf> {
     #[cfg(test)]
     std::env::var_os("LPM_HOME")?;
     let root = lpm_common::LpmRoot::from_env().ok()?;
-    Some(root.cache_metadata().join("dedupe-ranges").join("v1"))
+    Some(root.cache_metadata().join("dedupe-ranges").join("v2"))
 }
 
 fn dedupe_range_cache_path(
@@ -717,13 +719,6 @@ fn prepare_dedupe_fast_graph(lockfile: &Lockfile) -> Result<Option<PreparedDedup
     let mut locked_versions_sets: HashMap<&str, BTreeSet<NpmVersion>> = HashMap::new();
     let mut source_by_dup_name: HashMap<&str, Option<&str>> = HashMap::new();
     for pkg in lockfile_package_iter(lockfile) {
-        if pkg.peer_targets.values().any(|target_id| {
-            by_id
-                .get(target_id)
-                .is_some_and(|child| duplicated_names.contains(child.name.as_str()))
-        }) {
-            return Err(());
-        }
         if !duplicated_names.contains(pkg.name.as_str()) {
             continue;
         }
@@ -788,11 +783,15 @@ fn prepare_dedupe_fast_graph(lockfile: &Lockfile) -> Result<Option<PreparedDedup
         all_reachable.extend(reachable.iter().copied());
         for &parent_id in &reachable {
             let parent = by_id[&parent_id];
-            let touches_duplicate = parent.dependency_targets.values().any(|target_id| {
-                by_id
-                    .get(target_id)
-                    .is_some_and(|child| duplicated_names.contains(child.name.as_str()))
-            });
+            let touches_duplicate = parent
+                .dependency_targets
+                .values()
+                .chain(parent.peer_targets.values())
+                .any(|target_id| {
+                    by_id
+                        .get(target_id)
+                        .is_some_and(|child| duplicated_names.contains(child.name.as_str()))
+                });
             if !touches_duplicate {
                 continue;
             }
@@ -940,8 +939,12 @@ fn classify_prepared_graph(
         };
 
         // 1. Evaluate direct root edges and record declared root versions per
-        //    canonical duplicated package name for this importer.
-        let mut declared_root_versions: HashMap<&str, Vec<NpmVersion>> = HashMap::new();
+        //    canonical package name (for transitive root preference) and per
+        //    local manifest dependency name (for peer binding checks).
+        let mut declared_root_versions_by_canonical: HashMap<&str, Vec<NpmVersion>> =
+            HashMap::new();
+        let mut declared_root_versions_by_local_name: HashMap<&str, Vec<(&str, NpmVersion)>> =
+            HashMap::new();
         for (local_name, raw_spec) in &direct_specs {
             // Any catalog-derived dist-tag root bypasses the fast path so
             // catalog tag pinning stays governed by the full resolver.
@@ -970,7 +973,17 @@ fn classify_prepared_graph(
             let Some(pkg) = prepared.by_id.get(&root_id) else {
                 return DedupeFastClassification::Unknown;
             };
+            let local_matches_duplicated = prepared.duplicated_names.contains(local_name.as_str());
             if !prepared.duplicated_names.contains(pkg.name.as_str()) {
+                if local_matches_duplicated {
+                    let Ok(locked_v) = NpmVersion::parse(&pkg.version) else {
+                        return DedupeFastClassification::Unknown;
+                    };
+                    declared_root_versions_by_local_name
+                        .entry(local_name.as_str())
+                        .or_default()
+                        .push((pkg.name.as_str(), locked_v));
+                }
                 continue;
             }
             let Ok((target_name, range)) = parse_registry_dep_target(local_name, raw_spec) else {
@@ -1011,10 +1024,14 @@ fn classify_prepared_graph(
                 }
             }
 
-            declared_root_versions
+            declared_root_versions_by_canonical
                 .entry(pkg.name.as_str())
                 .or_default()
                 .push(locked_v.clone());
+            declared_root_versions_by_local_name
+                .entry(local_name.as_str())
+                .or_default()
+                .push((pkg.name.as_str(), locked_v.clone()));
             reached_normal_dup_versions.insert((pkg.name.as_str(), locked_v));
         }
 
@@ -1071,7 +1088,7 @@ fn classify_prepared_graph(
                     return DedupeFastClassification::Unknown;
                 }
 
-                let root_pick = declared_root_versions
+                let root_pick = declared_root_versions_by_canonical
                     .get(child.name.as_str())
                     .and_then(|roots| roots.iter().filter(|rv| range.satisfies(rv)).max());
                 let predicted = if let Some(rv) = root_pick {
@@ -1090,6 +1107,116 @@ fn classify_prepared_graph(
                     return DedupeFastClassification::Collapsible;
                 }
                 reached_normal_dup_versions.insert((child.name.as_str(), child_locked_v));
+            }
+        }
+
+        // 2b. Verify every `peer_targets` edge targeting a duplicated package is
+        //     provably unchanged: either the bound version is the sole locked
+        //     candidate satisfying the peer range, or it is the unique root
+        //     resolution and no ancestor of `parent` overrides that package with
+        //     a different version.
+        let mut reverse_normal_parents: Option<HashMap<PackageInstanceId, Vec<PackageInstanceId>>> =
+            None;
+        for &parent_id in reachable {
+            let parent = prepared.by_id[&parent_id];
+            let mut parent_ranges: Option<&ConsumerDepRanges> = None;
+            for (peer_name, target_id) in &parent.peer_targets {
+                let Some(child) = prepared.by_id.get(target_id) else {
+                    return DedupeFastClassification::Unknown;
+                };
+                if !prepared.duplicated_names.contains(child.name.as_str()) {
+                    continue;
+                }
+                let ranges = match parent_ranges {
+                    Some(r) => r,
+                    None => {
+                        let key = consumer_key_for_locked(parent);
+                        let Some(r) = consumer_ranges.get(&key) else {
+                            return DedupeFastClassification::Unknown;
+                        };
+                        parent_ranges = Some(r);
+                        r
+                    }
+                };
+                let Some(raw_spec) = ranges.peer_dependencies.get(peer_name) else {
+                    return DedupeFastClassification::Unknown;
+                };
+                let Ok((target_name, range)) = parse_registry_dep_target(peer_name, raw_spec)
+                else {
+                    return DedupeFastClassification::Unknown;
+                };
+                if target_name != child.name
+                    || range.is_latest_tag()
+                    || range.dist_tag().is_some()
+                    || range.is_dist_tag_union_with_semver()
+                {
+                    return DedupeFastClassification::Unknown;
+                }
+                let Ok(child_locked_v) = NpmVersion::parse(&child.version) else {
+                    return DedupeFastClassification::Unknown;
+                };
+                if !range.satisfies(&child_locked_v) {
+                    return DedupeFastClassification::Unknown;
+                }
+                let Some(candidates) = prepared.locked_versions.get(child.name.as_str()) else {
+                    return DedupeFastClassification::Unknown;
+                };
+                let satisfying_count = candidates.iter().filter(|v| range.satisfies(v)).count();
+                if satisfying_count == 1 {
+                    continue;
+                }
+
+                // Multiple locked versions satisfy this peer range; only prove
+                // unchanged when the root uniquely provides `child_locked_v`
+                // under `peer_name` (never an aliased root dependency) and no
+                // normal ancestor of `parent` supplies a different version.
+                let Some(roots) = declared_root_versions_by_local_name.get(peer_name.as_str())
+                else {
+                    return DedupeFastClassification::Unknown;
+                };
+                if roots.is_empty()
+                    || roots.iter().any(|(root_canonical, rv)| {
+                        *root_canonical != child.name || rv != &child_locked_v
+                    })
+                {
+                    return DedupeFastClassification::Unknown;
+                }
+                let parents_map = reverse_normal_parents.get_or_insert_with(|| {
+                    let mut map: HashMap<PackageInstanceId, Vec<PackageInstanceId>> =
+                        HashMap::with_capacity(reachable.len());
+                    for &node_id in reachable {
+                        let node = prepared.by_id[&node_id];
+                        for &dep_target in node.dependency_targets.values() {
+                            map.entry(dep_target).or_default().push(node_id);
+                        }
+                    }
+                    map
+                });
+                let mut seen_ancestors = HashSet::new();
+                let mut stack = Vec::new();
+                if let Some(direct_parents) = parents_map.get(&parent_id) {
+                    stack.extend(direct_parents.iter().copied());
+                }
+                while let Some(anc_id) = stack.pop() {
+                    if !seen_ancestors.insert(anc_id) {
+                        continue;
+                    }
+                    let anc = prepared.by_id[&anc_id];
+                    let conflicts = anc.dependency_targets.iter().any(|(dep_local, dep_id)| {
+                        *dep_id != *target_id
+                            && (dep_local == peer_name
+                                || prepared
+                                    .by_id
+                                    .get(dep_id)
+                                    .is_some_and(|dep_pkg| dep_pkg.name == child.name))
+                    });
+                    if conflicts {
+                        return DedupeFastClassification::Unknown;
+                    }
+                    if let Some(grandparents) = parents_map.get(&anc_id) {
+                        stack.extend(grandparents.iter().copied());
+                    }
+                }
             }
         }
     }
@@ -1254,6 +1381,7 @@ async fn fetch_single_consumer_ranges(
         ConsumerDepRanges {
             dependencies: version_meta.dependencies.into_iter().collect(),
             optional_dependencies: version_meta.optional_dependencies.into_iter().collect(),
+            peer_dependencies: version_meta.peer_dependencies.into_iter().collect(),
         },
         cacheable,
     ))
@@ -1325,6 +1453,7 @@ async fn fetch_consumer_ranges(
                             .clone()
                             .into_iter()
                             .collect(),
+                        peer_dependencies: vmeta.peer_dependencies.clone().into_iter().collect(),
                     };
                     if let Some(path) = range_cache_path.clone() {
                         let ranges_to_write = ranges.clone();
@@ -1418,16 +1547,291 @@ async fn classify_lockfile_dedupe_fast(
     classify_prepared_graph(&prepared, &consumer_ranges)
 }
 
-pub(crate) async fn run(
+pub(crate) struct SyncDedupePreflight {
+    project_dir: PathBuf,
+    started: Instant,
+    workspace: Option<Arc<lpm_workspace::Workspace>>,
+    old_lockfile: Arc<Lockfile>,
+    standalone_pkg: Option<lpm_workspace::PackageJson>,
+    global: GlobalConfig,
+    fast_check_exhausted: bool,
+}
+
+pub(crate) enum SyncDedupeCheckOutcome {
+    Completed,
+    Fallback(Option<Box<SyncDedupePreflight>>),
+}
+
+/// Synchronous local fast path for `lpm dedupe --check` and `lpm dedupe --dry-run`
+/// (`--strategy locked`). Resolves from local `dedupe-ranges` and `MP8` metadata
+/// projections without initializing Tokio or `RegistryClient`; returns
+/// [`SyncDedupeCheckOutcome::Fallback`] with already-loaded preflight state so
+/// async execution avoids re-reading `lpm.lock` or re-running an exhausted local
+/// fast check.
+pub(crate) fn try_run_check_sync(
+    project_dir: &Path,
+    args: &DedupeArgs,
+    json_output: bool,
+) -> Result<SyncDedupeCheckOutcome, LpmError> {
+    if args.strategy != DedupeStrategyCli::Locked || !(args.check || args.dry_run) {
+        return Ok(SyncDedupeCheckOutcome::Fallback(None));
+    }
+    let started = Instant::now();
+    crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
+    let _eff_prefer_offline = crate::prefer_offline_config::resolve_prefer_offline(
+        project_dir,
+        args.prefer_offline,
+        args.no_prefer_offline,
+        false,
+        None,
+    )?;
+
+    let workspace = lpm_workspace::discover_workspace(project_dir)
+        .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?
+        .map(Arc::new);
+    let target_root = workspace
+        .as_ref()
+        .map_or_else(|| project_dir.to_path_buf(), |ws| ws.root.clone());
+
+    let lockfile_path = target_root.join(lpm_lockfile::LOCKFILE_NAME);
+    if !lockfile_path.is_file() {
+        return Err(LpmError::Lockfile(format!(
+            "no {} found in {}; run `lpm install` first",
+            lpm_lockfile::LOCKFILE_NAME,
+            target_root.display()
+        )));
+    }
+    let old_lockfile = Lockfile::read_shared(&lockfile_path).map_err(|error| {
+        LpmError::Lockfile(format!(
+            "failed to read {}: {error}",
+            lockfile_path.display()
+        ))
+    })?;
+
+    let global = GlobalConfig::load();
+    let standalone_pkg = if workspace.is_none() {
+        lpm_workspace::read_package_json(&target_root.join("package.json")).ok()
+    } else {
+        None
+    };
+
+    if has_active_policy_requiring_full_check(
+        &target_root,
+        workspace.as_deref(),
+        standalone_pkg.as_ref(),
+        &global,
+    ) || !lockfile_matches_current_manifests(
+        &target_root,
+        workspace.as_deref(),
+        standalone_pkg.as_ref(),
+        &old_lockfile,
+        &global,
+    ) {
+        return Ok(SyncDedupeCheckOutcome::Fallback(Some(Box::new(
+            SyncDedupePreflight {
+                project_dir: project_dir.to_path_buf(),
+                started,
+                workspace,
+                old_lockfile,
+                standalone_pkg,
+                global,
+                fast_check_exhausted: true,
+            },
+        ))));
+    }
+
+    let mut fast_check_exhausted = false;
+    let dup_count = if !has_registry_duplicates(&old_lockfile) {
+        Some(0usize)
+    } else {
+        match prepare_dedupe_fast_graph(&old_lockfile) {
+            Ok(None) => Some(0usize),
+            Err(()) => {
+                fast_check_exhausted = true;
+                None
+            }
+            Ok(Some(prepared)) => {
+                if args.no_prefer_offline {
+                    None
+                } else if let Some(ranges) =
+                    resolve_consumer_ranges_sync(&target_root, &prepared.needed_consumers)
+                {
+                    if classify_prepared_graph(&prepared, &ranges)
+                        == DedupeFastClassification::Unchanged
+                    {
+                        Some(
+                            registry_versions_by_name(&old_lockfile)
+                                .values()
+                                .filter(|v| v.len() > 1)
+                                .count(),
+                        )
+                    } else {
+                        fast_check_exhausted = true;
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    };
+
+    let Some(dup_count) = dup_count else {
+        return Ok(SyncDedupeCheckOutcome::Fallback(Some(Box::new(
+            SyncDedupePreflight {
+                project_dir: project_dir.to_path_buf(),
+                started,
+                workspace,
+                old_lockfile,
+                standalone_pkg,
+                global,
+                fast_check_exhausted,
+            },
+        ))));
+    };
+
+    let count = distinct_package_version_count(&old_lockfile);
+    let summary = DedupeSummary {
+        success: true,
+        strategy: strategy_str(args.strategy),
+        mode: mode_str(args),
+        changed: false,
+        already_deduplicated: true,
+        packages_before: count,
+        packages_after: count,
+        removed_instances: 0,
+        duplicate_packages_before: dup_count,
+        duplicate_packages_after: dup_count,
+        collapsed: Vec::new(),
+        updated_lockfile: false,
+        linked_node_modules: false,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    };
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&summary.to_json())?);
+    } else {
+        print_human_summary(&summary);
+    }
+    Ok(SyncDedupeCheckOutcome::Completed)
+}
+
+fn resolve_consumer_ranges_sync(
+    project_dir: &Path,
+    consumers: &[ConsumerKey],
+) -> Option<HashMap<ConsumerKey, ConsumerDepRanges>> {
+    if consumers.is_empty() {
+        return Some(HashMap::new());
+    }
+    #[cfg(debug_assertions)]
+    if std::env::var_os("LPM_INTERNAL_TEST_NPM_REGISTRY_URL").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    if std::env::var_os("LPM_TLS_CERT").is_some() {
+        return None;
+    }
+
+    const PUBLIC_NPM_URL: &str = "https://registry.npmjs.org";
+    let route_table = RouteTable::from_env_and_filesystem(project_dir).ok()?;
+    let lpm_root = lpm_common::LpmRoot::from_env().ok()?;
+    let metadata_cache_dir = lpm_root.cache_metadata();
+    let range_cache_dir = dedupe_range_cache_dir();
+    let expected_npm_base = normalized_registry_base_url(PUBLIC_NPM_URL)?;
+
+    let mut resolved = HashMap::with_capacity(consumers.len());
+    for consumer in consumers {
+        if consumer.name.starts_with("@lpm.dev/") {
+            return None;
+        }
+        if !matches!(
+            route_table.route_for_package(&consumer.name),
+            UpstreamRoute::NpmDirect
+        ) {
+            return None;
+        }
+        if let Some(source) = consumer.source.as_deref() {
+            let locked_url = source.strip_prefix("registry+")?;
+            if normalized_registry_base_url(locked_url)? != expected_npm_base {
+                return None;
+            }
+        }
+        let route_id = format!(
+            "npm-direct:{}:{PUBLIC_NPM_URL}:anon:{}",
+            PUBLIC_NPM_URL.len(),
+            consumer.name
+        );
+        let range_cache_path = range_cache_dir
+            .as_deref()
+            .map(|dir| dedupe_range_cache_path(dir, &route_id, consumer));
+
+        if let Some(path) = range_cache_path.as_deref()
+            && let Some(cached) = read_dedupe_range_cache(path)
+        {
+            resolved.insert(consumer.clone(), cached);
+            continue;
+        }
+
+        if let Some((dependencies, optional_dependencies, peer_dependencies)) =
+            crate::commands::outdated::read_mp8_consumer_dep_ranges(
+                &metadata_cache_dir,
+                PUBLIC_NPM_URL,
+                &consumer.name,
+                &consumer.version,
+                Some(DEDUPE_CACHE_STALENESS),
+            )
+        {
+            let ranges = ConsumerDepRanges {
+                dependencies,
+                optional_dependencies,
+                peer_dependencies,
+            };
+            if let Some(path) = range_cache_path.as_deref() {
+                write_dedupe_range_cache(path, &ranges);
+            }
+            resolved.insert(consumer.clone(), ranges);
+            continue;
+        }
+
+        return None;
+    }
+
+    Some(resolved)
+}
+
+pub(crate) async fn run_with_preflight(
     client: &RegistryClient,
     project_dir: &Path,
     args: DedupeArgs,
     json_output: bool,
+    preflight: Option<Box<SyncDedupePreflight>>,
 ) -> Result<(), LpmError> {
-    let started = Instant::now();
-    let workspace = lpm_workspace::discover_workspace(project_dir)
-        .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?
-        .map(Arc::new);
+    let preflight = preflight.filter(|state| state.project_dir == project_dir);
+    let (started, workspace, preloaded_state) = match preflight {
+        Some(state) => {
+            let SyncDedupePreflight {
+                started,
+                workspace,
+                old_lockfile,
+                standalone_pkg,
+                global,
+                fast_check_exhausted,
+                ..
+            } = *state;
+            (
+                started,
+                workspace,
+                Some((old_lockfile, standalone_pkg, global, fast_check_exhausted)),
+            )
+        }
+        None => {
+            let started = Instant::now();
+            let workspace = lpm_workspace::discover_workspace(project_dir)
+                .map_err(|error| {
+                    LpmError::Workspace(format!("workspace discovery failed: {error}"))
+                })?
+                .map(Arc::new);
+            (started, workspace, None)
+        }
+    };
     let target_root = workspace
         .as_ref()
         .map_or_else(|| project_dir.to_path_buf(), |ws| ws.root.clone());
@@ -1441,41 +1845,60 @@ pub(crate) async fn run(
 
     let execute = async {
         let lockfile_path = target_root.join(lpm_lockfile::LOCKFILE_NAME);
-        if !lockfile_path.is_file() {
-            return Err(LpmError::Lockfile(format!(
-                "no {} found in {}; run `lpm install` first",
-                lpm_lockfile::LOCKFILE_NAME,
-                target_root.display()
-            )));
-        }
-        let old_lockfile = Lockfile::read_shared(&lockfile_path).map_err(|error| {
-            LpmError::Lockfile(format!(
-                "failed to read {}: {error}",
-                lockfile_path.display()
-            ))
-        })?;
+        let (
+            old_lockfile,
+            standalone_pkg,
+            global,
+            fast_check_exhausted,
+            preflight_manifest_checked,
+        ) = match preloaded_state {
+            Some((old_lockfile, standalone_pkg, global, fast_check_exhausted)) => (
+                old_lockfile,
+                standalone_pkg,
+                global,
+                fast_check_exhausted,
+                true,
+            ),
+            None => {
+                if !lockfile_path.is_file() {
+                    return Err(LpmError::Lockfile(format!(
+                        "no {} found in {}; run `lpm install` first",
+                        lpm_lockfile::LOCKFILE_NAME,
+                        target_root.display()
+                    )));
+                }
+                let old_lockfile = Lockfile::read_shared(&lockfile_path).map_err(|error| {
+                    LpmError::Lockfile(format!(
+                        "failed to read {}: {error}",
+                        lockfile_path.display()
+                    ))
+                })?;
 
-        let global = GlobalConfig::load();
-        let standalone_pkg = if workspace.is_none() {
-            lpm_workspace::read_package_json(&target_root.join("package.json")).ok()
-        } else {
-            None
+                let global = GlobalConfig::load();
+                let standalone_pkg = if workspace.is_none() {
+                    lpm_workspace::read_package_json(&target_root.join("package.json")).ok()
+                } else {
+                    None
+                };
+                (old_lockfile, standalone_pkg, global, false, false)
+            }
         };
 
-        if args.strategy == DedupeStrategyCli::Locked
-            && !has_active_policy_requiring_full_check(
-                &target_root,
-                workspace.as_deref(),
-                standalone_pkg.as_ref(),
-                &global,
-            )
-            && lockfile_matches_current_manifests(
-                &target_root,
-                workspace.as_deref(),
-                standalone_pkg.as_ref(),
-                &old_lockfile,
-                &global,
-            )
+        if !fast_check_exhausted
+            && args.strategy == DedupeStrategyCli::Locked
+            && (preflight_manifest_checked
+                || (!has_active_policy_requiring_full_check(
+                    &target_root,
+                    workspace.as_deref(),
+                    standalone_pkg.as_ref(),
+                    &global,
+                ) && lockfile_matches_current_manifests(
+                    &target_root,
+                    workspace.as_deref(),
+                    standalone_pkg.as_ref(),
+                    &old_lockfile,
+                    &global,
+                )))
         {
             let fast_unchanged_duplicates = if !has_registry_duplicates(&old_lockfile) {
                 Some(0usize)
@@ -3032,5 +3455,189 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn fast_classifier_accepts_provably_unchanged_peer_edge_to_duplicated_package() {
+        let src = Some("registry+https://registry.npmjs.org");
+        // Root provides `esbuild@0.25.0`; `other-tool` needs `esbuild@0.21.5`;
+        // `esbuild-register` has a peer edge to root's `esbuild@0.25.0` with
+        // peerDependencies `>=0.12 <1` (both versions satisfy, root uniquely provides 0.25.0).
+        let mut esbuild_register = make_pkg(1, "esbuild-register", "3.6.0", src, &[]);
+        esbuild_register
+            .peer_targets
+            .insert("esbuild".into(), test_instance_id(4));
+        let packages = vec![
+            esbuild_register,
+            make_pkg(2, "other-tool", "1.0.0", src, &[("esbuild", 3)]),
+            make_pkg(3, "esbuild", "0.21.5", src, &[]),
+            make_pkg(4, "esbuild", "0.25.0", src, &[]),
+        ];
+        let mut imp = ImporterSnapshot::default();
+        imp.dependencies.insert("esbuild".into(), "^0.25.0".into());
+        imp.dependencies
+            .insert("esbuild-register".into(), "^3.6.0".into());
+        imp.dependencies
+            .insert("other-tool".into(), "^1.0.0".into());
+        imp.root_resolutions
+            .insert("esbuild".into(), make_root_res("esbuild", "0.25.0", 4));
+        imp.root_resolutions.insert(
+            "esbuild-register".into(),
+            make_root_res("esbuild-register", "3.6.0", 1),
+        );
+        imp.root_resolutions
+            .insert("other-tool".into(), make_root_res("other-tool", "1.0.0", 2));
+        let lock = base_lockfile(packages, imp);
+        let mut ranges = HashMap::new();
+        ranges.insert(
+            consumer_key_for_locked(&lock.packages[0]),
+            ConsumerDepRanges {
+                peer_dependencies: BTreeMap::from([("esbuild".into(), ">=0.12 <1".into())]),
+                ..Default::default()
+            },
+        );
+        ranges.insert(
+            consumer_key_for_locked(&lock.packages[1]),
+            ConsumerDepRanges {
+                dependencies: BTreeMap::from([("esbuild".into(), "^0.21.0".into())]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            classify_lockfile_graph_with_ranges(&lock, &ranges),
+            DedupeFastClassification::Unchanged
+        );
+
+        // If `esbuild-register` were bound to non-root `0.21.5` while root
+        // provides `0.25.0` and the peer range accepts both, it must bail to Unknown.
+        let mut stale_peer_lock = lock.clone();
+        stale_peer_lock.packages[0]
+            .peer_targets
+            .insert("esbuild".into(), test_instance_id(3));
+        assert_eq!(
+            classify_lockfile_graph_with_ranges(&stale_peer_lock, &ranges),
+            DedupeFastClassification::Unknown
+        );
+
+        // If an intermediate ancestor of `esbuild-register` supplies `0.21.5`,
+        // peer resolution depends on ancestor precedence, so bail to Unknown.
+        let mut ancestor_lock = lock;
+        ancestor_lock.packages[1]
+            .dependency_targets
+            .insert("esbuild-register".into(), test_instance_id(1));
+        assert_eq!(
+            classify_lockfile_graph_with_ranges(&ancestor_lock, &ranges),
+            DedupeFastClassification::Unknown
+        );
+    }
+
+    #[test]
+    fn fast_classifier_accepts_peer_edge_when_only_one_locked_version_satisfies_peer_range() {
+        let src = Some("registry+https://registry.npmjs.org");
+        let mut plugin = make_pkg(1, "plugin", "1.0.0", src, &[]);
+        plugin
+            .peer_targets
+            .insert("shared".into(), test_instance_id(4));
+        let packages = vec![
+            plugin,
+            make_pkg(2, "consumer-old", "1.0.0", src, &[("shared", 3)]),
+            make_pkg(3, "shared", "1.0.0", src, &[]),
+            make_pkg(4, "shared", "2.0.0", src, &[]),
+            make_pkg(5, "consumer-new", "1.0.0", src, &[("shared", 4)]),
+        ];
+        let mut imp = ImporterSnapshot::default();
+        imp.dependencies.insert("plugin".into(), "^1.0.0".into());
+        imp.dependencies
+            .insert("consumer-old".into(), "^1.0.0".into());
+        imp.dependencies
+            .insert("consumer-new".into(), "^1.0.0".into());
+        imp.root_resolutions
+            .insert("plugin".into(), make_root_res("plugin", "1.0.0", 1));
+        imp.root_resolutions.insert(
+            "consumer-old".into(),
+            make_root_res("consumer-old", "1.0.0", 2),
+        );
+        imp.root_resolutions.insert(
+            "consumer-new".into(),
+            make_root_res("consumer-new", "1.0.0", 5),
+        );
+        let lock = base_lockfile(packages, imp);
+        let mut ranges = HashMap::new();
+        ranges.insert(
+            consumer_key_for_locked(&lock.packages[0]),
+            ConsumerDepRanges {
+                peer_dependencies: BTreeMap::from([("shared".into(), "^2.0.0".into())]),
+                ..Default::default()
+            },
+        );
+        ranges.insert(
+            consumer_key_for_locked(&lock.packages[1]),
+            ConsumerDepRanges {
+                dependencies: BTreeMap::from([("shared".into(), "^1.0.0".into())]),
+                ..Default::default()
+            },
+        );
+        ranges.insert(
+            consumer_key_for_locked(&lock.packages[4]),
+            ConsumerDepRanges {
+                dependencies: BTreeMap::from([("shared".into(), "^2.0.0".into())]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            classify_lockfile_graph_with_ranges(&lock, &ranges),
+            DedupeFastClassification::Unchanged
+        );
+    }
+
+    #[test]
+    fn fast_classifier_rejects_aliased_root_dependency_for_peer_edge_to_duplicated_package() {
+        let src = Some("registry+https://registry.npmjs.org");
+        let mut plugin = make_pkg(1, "plugin", "1.0.0", src, &[]);
+        plugin
+            .peer_targets
+            .insert("shared".into(), test_instance_id(3));
+        let packages = vec![
+            plugin,
+            make_pkg(2, "consumer-new", "1.0.0", src, &[("shared", 4)]),
+            make_pkg(3, "shared", "1.0.0", src, &[]),
+            make_pkg(4, "shared", "2.0.0", src, &[]),
+        ];
+        let mut imp = ImporterSnapshot::default();
+        imp.dependencies
+            .insert("legacy".into(), "npm:shared@^1.0.0".into());
+        imp.dependencies.insert("plugin".into(), "^1.0.0".into());
+        imp.dependencies
+            .insert("consumer-new".into(), "^1.0.0".into());
+        imp.root_resolutions
+            .insert("legacy".into(), make_root_res("shared", "1.0.0", 3));
+        imp.root_resolutions
+            .insert("plugin".into(), make_root_res("plugin", "1.0.0", 1));
+        imp.root_resolutions.insert(
+            "consumer-new".into(),
+            make_root_res("consumer-new", "1.0.0", 2),
+        );
+        let lock = base_lockfile(packages, imp);
+        let mut ranges = HashMap::new();
+        ranges.insert(
+            consumer_key_for_locked(&lock.packages[0]),
+            ConsumerDepRanges {
+                peer_dependencies: BTreeMap::from([("shared".into(), ">=1.0.0 <3.0.0".into())]),
+                ..Default::default()
+            },
+        );
+        ranges.insert(
+            consumer_key_for_locked(&lock.packages[1]),
+            ConsumerDepRanges {
+                dependencies: BTreeMap::from([("shared".into(), "^2.0.0".into())]),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            classify_lockfile_graph_with_ranges(&lock, &ranges),
+            DedupeFastClassification::Unknown,
+            "aliased root dependency `legacy: npm:shared@1.0.0` must never satisfy a peer requirement on `shared`"
+        );
     }
 }

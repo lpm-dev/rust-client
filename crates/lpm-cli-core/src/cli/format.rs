@@ -48,11 +48,11 @@ pub(super) fn parse_cli_or_exit() -> Cli {
                 });
             }
             if let Some(error) = post_parse_error(&cli) {
-                exit_with_clap_error(error, json_output, help_hint());
+                exit_with_clap_error(error, json_output, help_hint);
             }
             cli
         }
-        Err(error) => exit_with_clap_error(error, json_output, help_hint()),
+        Err(error) => exit_with_clap_error(error, json_output, help_hint),
     }
 }
 
@@ -182,13 +182,18 @@ enum SlimErrorLine {
     Cancelled(install_ui::TerminalLine),
 }
 
-fn exit_with_clap_error(error: clap::Error, json_output: bool, help_hint: Option<String>) -> ! {
+fn exit_with_clap_error(
+    error: clap::Error,
+    json_output: bool,
+    help_hint: impl FnOnce() -> Option<String>,
+) -> ! {
     match error.kind() {
         clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {
             error.exit();
         }
         _ => {
             let exit_code = error.exit_code();
+            let help_hint = help_hint();
             if json_output {
                 print_json_clap_error(&error, help_hint.as_deref());
             } else {

@@ -345,4 +345,55 @@ mod tests {
             Some(&"n1".into())
         );
     }
+
+    #[test]
+    fn update_check_reads_and_writes_same_canonical_account_home() {
+        let account_home = tempfile::tempdir().unwrap();
+        let other_home = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(account_home.path()).unwrap();
+        let _env = lpm_cli_test_support::test_env::ScopedEnv::update([
+            (
+                "LPM_TEST_SELF_UPDATE_ACCOUNT_HOME",
+                Some(account_home.path().as_os_str().to_os_string()),
+            ),
+            ("HOME", Some(other_home.path().as_os_str().to_os_string())),
+            (
+                "USERPROFILE",
+                Some(other_home.path().as_os_str().to_os_string()),
+            ),
+            ("LPM_NO_UPDATE_CHECK", None),
+            ("CI", None),
+            ("GITHUB_ACTIONS", None),
+        ]);
+
+        let expected_path = canonical.join(".lpm").join("update-check.json");
+        assert_eq!(
+            default_cache_path().as_deref(),
+            Some(expected_path.as_path())
+        );
+        assert_eq!(canonical_account_home().unwrap(), canonical);
+
+        let mut cache = UpdateCache::default();
+        cache.record_success_for(
+            ReleaseChannel::from_installed_version(crate::build_version::version()),
+            "99999.0.0".into(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        );
+        write_cache_at(&expected_path, &cache).unwrap();
+
+        let snapshot = UpdateCheckSnapshot::load();
+        assert!(
+            snapshot
+                .cached_notice()
+                .is_some_and(|notice| notice.contains("99999.0.0")),
+            "UpdateCheckSnapshot::load must read from canonical_account_home even when HOME differs"
+        );
+        assert!(
+            !snapshot.should_spawn_background_check(),
+            "fresh cache in canonical_account_home must suppress background refresh"
+        );
+    }
 }

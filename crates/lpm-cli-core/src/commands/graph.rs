@@ -728,10 +728,10 @@ fn build_project_or_workspace_graph(
         return Ok((lockfile, graph));
     }
 
-    // Build an ImporterSet covering either all workspace importers (at root)
-    // or the selected member + all reachable workspace:* members.
-    let mut effective_set = if loaded.importer_set.covers_workspace() {
-        loaded.importer_set.clone()
+    // Merge directly from the borrowed workspace importer set when covering the
+    // whole workspace, avoiding a deep clone of the full workspace lockfile.
+    let owned_filtered_set = if loaded.importer_set.covers_workspace() {
+        None
     } else {
         let full = loaded.importer_set.full_lockfile().clone();
         let mut set = lpm_lockfile::ImporterSet::from_validated(
@@ -744,11 +744,9 @@ fn build_project_or_workspace_graph(
             HashSet::from([loaded.importer_set.selected_importer().to_string()]);
         keep.extend(reachable_member_importers.iter().cloned());
         set.retain_importers(|imp| keep.contains(imp));
-        set
+        (!set.importers().is_empty()).then_some(set)
     };
-    if effective_set.importers().is_empty() {
-        effective_set = loaded.importer_set.clone();
-    }
+    let effective_set = owned_filtered_set.as_ref().unwrap_or(&loaded.importer_set);
 
     let mut merged = effective_set.merge().map_err(|e| {
         LpmError::Lockfile(format!(

@@ -16,14 +16,14 @@ const LATEST_PRESENT: u8 = 1 << 1;
 const COVERED_RANGES_PRESENT: u8 = 1 << 2;
 
 /// Canonical format identifier for `lpm outdated` compact metadata projections.
-pub const OUTDATED_VERSIONS_PROJECTION_FORMAT: &str = "outdated-versions/1";
+pub const OUTDATED_VERSIONS_PROJECTION_FORMAT: &str = "outdated-versions/2";
 
 /// All built-in (and retired) format-suffixed projection formats swept in O(1)
 /// during cache invalidation. Add any new or retired suffixed projection format
 /// here so cross-process invalidation removes its sidecar files without a
 /// directory scan.
 pub(super) const KNOWN_SUFFIXED_PROJECTION_FORMATS: &[&str] =
-    &[OUTDATED_VERSIONS_PROJECTION_FORMAT];
+    &[OUTDATED_VERSIONS_PROJECTION_FORMAT, "outdated-versions/1"];
 
 /// Additional non-resolver, non-built-in projection format strings observed in
 /// this process so cache invalidation can unlink every known sibling in O(1)

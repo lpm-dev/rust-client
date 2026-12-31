@@ -37,7 +37,6 @@ pub fn is_up_to_date(
     if !package.invalid_dependency_specs.is_empty() {
         return Ok(false);
     }
-    let ancestors = scan_ancestors(project_dir)?;
     if crate::install_recovery::pending(project_dir)
         || project_dir.join("Package.swift").exists()
         || !crate::install_state::patched_dependencies_current_for_map(
@@ -50,8 +49,11 @@ pub fn is_up_to_date(
             &package,
         )
         .has_scripts()
-        || ancestors.has_workspace_root
     {
+        return Ok(false);
+    }
+    let ancestors = scan_ancestors(project_dir)?;
+    if ancestors.has_workspace_root {
         return Ok(false);
     }
     let global = lpm_cli_config::GlobalConfig::load_checked()?;

@@ -349,6 +349,40 @@ function buildSyntheticCorpus() {
     },
     peers: {},
   });
+  specs.push({
+    name: '@acme/peer-optional-host',
+    hasBin: false,
+    deps: {
+      'leaf-4': '^1.4.0',
+    },
+    peers: {},
+  });
+  for (let i = 0; i < 6; i += 1) {
+    specs.push({
+      name: `@acme/peer-consumer-${i}`,
+      hasBin: false,
+      deps: {
+        [`leaf-${(i + 2) % 14}`]: '^1.4.0',
+      },
+      peers: {
+        '@acme/peer-host': i < 3 ? '^2.0.0' : '^1.4.0 || ^2.0.0',
+        '@acme/peer-optional-host': '^2.0.0',
+      },
+      peerMeta: {
+        '@acme/peer-optional-host': { optional: true },
+      },
+    });
+  }
+  specs.push({
+    name: '@acme/legacy-peer-bridge',
+    hasBin: false,
+    deps: {
+      '@acme/peer-host': '^1.4.0',
+      '@acme/peer-consumer-3': '^2.0.0',
+      '@acme/peer-consumer-4': '^2.0.0',
+    },
+    peers: {},
+  });
   for (let i = 0; i < 8; i += 1) {
     specs.push({
       name: `app-lib-${i}`,
@@ -451,6 +485,9 @@ function buildSyntheticCorpus() {
       };
       if (Object.keys(spec.peers).length > 0) {
         pkgJson.peerDependencies = spec.peers;
+      }
+      if (spec.peerMeta) {
+        pkgJson.peerDependenciesMeta = spec.peerMeta;
       }
       if (spec.scripts) {
         pkgJson.scripts = spec.scripts;
@@ -992,12 +1029,17 @@ function writeSingleProject(dir, registryUrl) {
   fs.writeFileSync(path.join(dir, '.npmrc'), `registry=${registryUrl}/\n`, 'utf8');
   const dependencies = {
     '@acme/peer-host': '^2.0.0',
+    '@acme/peer-optional-host': '^2.0.0',
+    '@acme/legacy-peer-bridge': '^2.0.0',
     '@acme/heavy-framework': '^2.0.0',
     '@acme/large-packument': '^2.0.0',
     '@acme/prepare-only': '^2.0.0',
     '@acme/scripted-dep': '^2.0.0',
     '@acme/deprecated-latest': '^2.0.0',
   };
+  for (let i = 0; i < 6; i += 1) {
+    dependencies[`@acme/peer-consumer-${i}`] = '^2.0.0';
+  }
   for (let i = 0; i < 8; i += 1) {
     dependencies[`app-lib-${i}`] = '^2.0.0';
   }
@@ -1374,9 +1416,10 @@ async function main() {
     const installFlags = ['install', '--policy=deny', '--no-security-summary', '--no-skills'];
     const t0 = Date.now();
 
-    log('startup (--version, --help)');
+    log('startup (--version, -h, --help)');
     for (let i = 0; i < 3; i += 1) {
       await runLpm(opts.lpmBin, ['--version'], workDir, env, `version-${i + 1}`);
+      await runLpm(opts.lpmBin, ['-h'], workDir, env, `help-short-${i + 1}`);
       await runLpm(opts.lpmBin, ['--help'], workDir, env, `help-${i + 1}`);
     }
 
@@ -1479,7 +1522,7 @@ async function main() {
     rmSafe(path.join(lpmHome, 'cache'));
     await runLpm(opts.lpmBin, [...installFlags, '--frozen-lockfile'], singleDir, env, 'single-ci-cold');
 
-    log('single-package: up-to-date x5 + post-.cache noop + why + run');
+    log('single-package: up-to-date x5 + post-.cache noop + why + graph + dedupe + outdated + run + incremental add');
     for (let i = 0; i < 5; i += 1) {
       await runLpm(opts.lpmBin, installFlags, singleDir, env, `single-up-to-date-${i + 1}`);
     }
@@ -1489,8 +1532,29 @@ async function main() {
     fs.writeFileSync(path.join(singleDir, 'node_modules', '.cache', 'vite', 'dep.js'), 'export {};\n', 'utf8');
     await runLpm(opts.lpmBin, installFlags, singleDir, env, 'single-post-cache-noop-1');
     await runLpm(opts.lpmBin, installFlags, singleDir, env, 'single-post-cache-noop-2');
-    await runLpm(opts.lpmBin, ['--json', 'why', '@acme/peer-host'], singleDir, env, 'single-why');
-    await runLpm(opts.lpmBin, ['run', 'check'], singleDir, env, 'single-run');
+    for (let i = 0; i < 2; i += 1) {
+      await runLpm(opts.lpmBin, ['--json', 'why', '@acme/peer-host'], singleDir, env, `single-why-${i + 1}`);
+      await runLpm(opts.lpmBin, ['graph'], singleDir, env, `single-graph-${i + 1}`);
+      await runLpm(opts.lpmBin, ['dedupe', '--check'], singleDir, env, `single-dedupe-check-${i + 1}`);
+      await runLpm(opts.lpmBin, ['outdated', '--prefer-offline'], singleDir, env, `single-outdated-${i + 1}`);
+    }
+    for (let i = 0; i < 3; i += 1) {
+      await runLpm(opts.lpmBin, ['run', 'check'], singleDir, env, `single-run-${i + 1}`);
+    }
+    await runLpm(
+      opts.lpmBin,
+      ['install', 'leaf-15@1.4.0', '--policy=deny', '--no-security-summary', '--no-skills'],
+      singleDir,
+      env,
+      'single-incremental-add-1',
+    );
+    await runLpm(
+      opts.lpmBin,
+      ['install', 'leaf-16@1.4.0', '--policy=deny', '--no-security-summary', '--no-skills'],
+      singleDir,
+      env,
+      'single-incremental-add-2',
+    );
 
     log('workspace monorepo: cold install');
     await runLpm(opts.lpmBin, installFlags, wsDir, env, 'ws-cold');

@@ -38,6 +38,7 @@ FEATURES="${FEATURES:-}"
 EXTRA_RUSTFLAGS="${RUSTFLAGS:-}"
 PASS1_LTO="${PGO_PASS1_LTO:-thin}"
 ENABLE_MACOS_ORDER="${ENABLE_MACOS_ORDER:-1}"
+ENABLE_LINUX_ORDER="${ENABLE_LINUX_ORDER:-1}"
 if [[ -n "${ENABLE_BOLT:-}" && "${ENABLE_BOLT}" != "0" ]]; then
 	echo "error: BOLT support has been removed; unset ENABLE_BOLT" >&2
 	exit 1
@@ -46,6 +47,7 @@ PROFRAW_DIR="$OUT_DIR/pgo-profraw"
 PROFDATA_DIR="$OUT_DIR/pgo-profdata"
 PROFDATA="$PROFDATA_DIR/merged.profdata"
 RAW_ORDER="$PROFDATA_DIR/lpm-raw.order"
+LINUX_ORDER="$PROFDATA_DIR/lpm-linux.order"
 
 SYSROOT="$(rustc --print sysroot)"
 HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
@@ -88,17 +90,23 @@ mkdir -p "$BUILD_PROFRAW_DIR"
 
 EFFECTIVE_TARGET="${TARGET:-$HOST_TRIPLE}"
 USE_MACOS_ORDER=0
+USE_LINUX_ORDER=0
+GCC_LD_DIR="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/gcc-ld"
 if [[ "$ENABLE_MACOS_ORDER" == "1" && "$EFFECTIVE_TARGET" == *-apple-darwin ]]; then
 	USE_MACOS_ORDER=1
+elif [[ "$ENABLE_LINUX_ORDER" == "1" && "$EFFECTIVE_TARGET" == *-linux-* && -x "$GCC_LD_DIR/ld.lld" ]]; then
+	USE_LINUX_ORDER=1
 fi
 
 # A Cargo profile override changes crate hashes between passes. A global rustc
 # LTO flag breaks dependencies that emit both a Rust library and a cdylib.
 PASS1_RUSTFLAGS="${EXTRA_RUSTFLAGS:+$EXTRA_RUSTFLAGS }-Cprofile-generate=$PROFRAW_DIR"
-if [[ "$USE_MACOS_ORDER" -eq 1 ]]; then
+if [[ "$USE_MACOS_ORDER" -eq 1 || "$USE_LINUX_ORDER" -eq 1 ]]; then
 	PASS1_RUSTFLAGS="$PASS1_RUSTFLAGS -Cllvm-args=-pgo-temporal-instrumentation"
 fi
-if [[ "$EFFECTIVE_TARGET" == aarch64-*linux* ]]; then
+if [[ "$USE_LINUX_ORDER" -eq 1 ]]; then
+	PASS1_RUSTFLAGS="$PASS1_RUSTFLAGS -C link-arg=-B$GCC_LD_DIR -C link-arg=-fuse-ld=lld"
+elif [[ "$EFFECTIVE_TARGET" == aarch64-*linux* ]]; then
 	# Instrumented pass-1 `.text` can exceed AArch64's 128 MiB BL branch range
 	# under GNU ld.bfd without explicit stub-group placement.
 	PASS1_RUSTFLAGS="$PASS1_RUSTFLAGS -C link-arg=-Wl,--stub-group-size=67108864"
@@ -129,7 +137,7 @@ node "$REPO_ROOT/scripts/release/pgo-train.mjs" \
 
 echo "▶ pass 3: merge .profraw -> .profdata"
 MERGE_ARGS=(merge -o "$PROFDATA")
-if [[ "$USE_MACOS_ORDER" -eq 1 ]]; then
+if [[ "$USE_MACOS_ORDER" -eq 1 || "$USE_LINUX_ORDER" -eq 1 ]]; then
 	MERGE_ARGS+=(--temporal-profile-max-trace-length=100000)
 fi
 "$LLVM_PROFDATA" "${MERGE_ARGS[@]}" "$PROFRAW_DIR"/*.profraw
@@ -139,10 +147,16 @@ echo "  merged profile: $PROFDATA ($PROFDATA_SIZE bytes)"
 if [[ "$USE_MACOS_ORDER" -eq 1 ]]; then
 	echo "▶ pass 3b: generate macOS temporal function order"
 	"$LLVM_PROFDATA" order --output="$RAW_ORDER" "$PROFDATA"
+elif [[ "$USE_LINUX_ORDER" -eq 1 ]]; then
+	echo "▶ pass 3b: generate Linux temporal function order"
+	"$LLVM_PROFDATA" order --output="$LINUX_ORDER" "$PROFDATA"
 fi
 
 echo "▶ pass 4: PGO release build (full LTO)"
 PASS2_RUSTFLAGS="${EXTRA_RUSTFLAGS:+$EXTRA_RUSTFLAGS }-Cprofile-use=$PROFDATA"
+if [[ "$USE_LINUX_ORDER" -eq 1 ]]; then
+	PASS2_RUSTFLAGS="$PASS2_RUSTFLAGS -C link-arg=-B$GCC_LD_DIR -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,--symbol-ordering-file=$LINUX_ORDER -C link-arg=-Wl,--no-warn-symbol-ordering"
+fi
 PASS2_ENV=(CARGO_TARGET_DIR="$PASS2_TARGET_DIR")
 if [[ "$USE_MACOS_ORDER" -eq 1 ]]; then
 	TRIPLE_UPPER="$(printf '%s' "$EFFECTIVE_TARGET" | tr '[:lower:]-' '[:upper:]_')"
