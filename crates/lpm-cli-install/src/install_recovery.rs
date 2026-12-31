@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _, OpenOptionsSyncExt as _};
@@ -18,9 +18,11 @@ mod source;
 pub use cancellation::cancellation_flag;
 
 pub(crate) const DIRECTORY: &str = "install-recovery";
+const RETIRED_PREFIX: &str = "install-recovery-retired-";
 const COMMITTED: &str = "committed";
 const RECORD_LIMIT: u64 = 32 * 1024 * 1024;
 const TOTAL_LIMIT: usize = 128 * 1024 * 1024;
+static RETIRED_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +68,7 @@ struct Recovery {
     sources: Option<source::Sources>,
     moves: Option<moves::Moves>,
     mutation_started: Arc<AtomicBool>,
+    dir_full_synced: bool,
     finished: bool,
 }
 
@@ -200,6 +203,69 @@ fn sync_directory(directory: &Dir) -> io::Result<()> {
     Ok(())
 }
 
+fn sync_directory_ordered(directory: &Dir) -> io::Result<()> {
+    lpm_common::atomic_write::sync_cap_dir_ordered(directory)
+}
+
+fn rename_in_dir_with_retry(dir: &Dir, from: &str, to: &str) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        dir.rename(from, dir, to)
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const BACKOFF_MS: [u64; 5] = [2, 4, 8, 16, 32];
+
+        for delay_ms in BACKOFF_MS {
+            match dir.rename(from, dir, to) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                        || (err.raw_os_error() == Some(ERROR_ACCESS_DENIED)
+                            && dir.symlink_metadata(to).is_err()) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        dir.rename(from, dir, to)
+    }
+}
+
+fn is_retired_recovery_dir_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(RETIRED_PREFIX) else {
+        return false;
+    };
+    let Some((pid, seq)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !seq.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_recognized_manifest_recovery_file(name: &OsStr) -> bool {
+    if name == OsStr::new(COMMITTED) {
+        return true;
+    }
+    let Some(s) = name.to_str() else {
+        return false;
+    };
+    if lpm_common::atomic_write::is_atomic_temp_name(s) {
+        return true;
+    }
+    s.strip_suffix(".json").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 fn write_record(directory: &Dir, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
     lpm_common::write_file_atomic_in_dir_with(directory, name, |file| {
         #[cfg(unix)]
@@ -213,14 +279,96 @@ fn write_record(directory: &Dir, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
     sync_directory(directory)
 }
 
+fn write_record_ordered(directory: &Dir, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+    write_record_ordered_with_sync(directory, name, bytes, sync_directory_ordered)
+}
+
+fn write_record_ordered_with_sync(
+    directory: &Dir,
+    name: &OsStr,
+    bytes: &[u8],
+    sync_dir: impl FnOnce(&Dir) -> io::Result<()>,
+) -> io::Result<()> {
+    lpm_common::write_file_atomic_in_dir_with_options(
+        directory,
+        name,
+        lpm_common::AtomicWriteOptions::new()
+            .unix_mode(0o600)
+            .durability(lpm_common::atomic_write::Durability::Ordered),
+        |file| file.write_all(bytes),
+    )?;
+    sync_dir(directory)
+}
+
+fn remove_retired_directory(lpm: &Dir, name: &OsStr) -> io::Result<()> {
+    let retired = match lpm.open_dir_nofollow(name) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut has_unrecognized = false;
+    for entry in retired.entries()? {
+        let entry = entry?;
+        let entry_name = entry.file_name();
+        if !is_recognized_manifest_recovery_file(&entry_name) {
+            has_unrecognized = true;
+            continue;
+        }
+        let meta = match retired.symlink_metadata(&entry_name) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            has_unrecognized = true;
+            continue;
+        }
+        match retired.remove_file(&entry_name) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if has_unrecognized {
+        return Ok(());
+    }
+    match retired.remove_open_dir() {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 impl Recovery {
-    fn state_directory(&self, create: bool) -> io::Result<Option<Dir>> {
+    fn state_directory(&mut self, create: bool) -> io::Result<Option<Dir>> {
+        self.state_directory_with_sync(create, true)
+    }
+
+    fn state_directory_with_sync(
+        &mut self,
+        create: bool,
+        full_sync: bool,
+    ) -> io::Result<Option<Dir>> {
         let lpm = self.directory.open_dir_nofollow(".lpm")?;
         if create {
             lpm_common::keep_state_dir_ignored_or_warn(&lpm, &self.root.join(".lpm"));
         }
         match lpm.open_dir_nofollow(DIRECTORY) {
-            Ok(directory) => Ok(Some(directory)),
+            Ok(directory) => {
+                if create && full_sync && !self.dir_full_synced {
+                    sync_directory(&directory)?;
+                    sync_directory(&lpm)?;
+                    self.dir_full_synced = true;
+                }
+                Ok(Some(directory))
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound && !create => Ok(None),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let builder = cap_std::fs::DirBuilder::new();
@@ -232,11 +380,87 @@ impl Recovery {
                     builder
                 };
                 lpm.create_dir_with(DIRECTORY, &builder)?;
-                sync_directory(&lpm)?;
+                if full_sync {
+                    sync_directory(&lpm)?;
+                    self.dir_full_synced = true;
+                } else {
+                    sync_directory_ordered(&lpm)?;
+                }
                 lpm.open_dir_nofollow(DIRECTORY).map(Some)
             }
             Err(error) => Err(error),
         }
+    }
+
+    fn cleanup_retired_directories(&self) -> io::Result<()> {
+        let lpm = match self.directory.open_dir_nofollow(".lpm") {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in lpm.entries()? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !name.to_str().is_some_and(is_retired_recovery_dir_name) {
+                continue;
+            }
+            let Ok(meta) = lpm.symlink_metadata(&name) else {
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let _ = remove_retired_directory(&lpm, &name);
+        }
+        Ok(())
+    }
+
+    fn retire_manifest_recovery(&self) -> bool {
+        self.retire_manifest_recovery_with(rename_in_dir_with_retry)
+    }
+
+    fn retire_manifest_recovery_with(
+        &self,
+        rename_fn: impl FnMut(&Dir, &str, &str) -> io::Result<()>,
+    ) -> bool {
+        self.retire_manifest_recovery_with_sync(rename_fn, sync_directory_ordered)
+    }
+
+    fn retire_manifest_recovery_with_sync(
+        &self,
+        mut rename_fn: impl FnMut(&Dir, &str, &str) -> io::Result<()>,
+        mut sync_fn: impl FnMut(&Dir) -> io::Result<()>,
+    ) -> bool {
+        let lpm = match self.directory.open_dir_nofollow(".lpm") {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        };
+        for _ in 0..32 {
+            let seq = RETIRED_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = format!("{RETIRED_PREFIX}{}-{seq}", std::process::id());
+            match rename_fn(&lpm, DIRECTORY, &candidate) {
+                Ok(()) => {
+                    // The manifest is already committed and the journal is retired
+                    // by the rename; keep the post-retire barrier best-effort so a
+                    // sync error cannot fail a committed install or skip cleanup.
+                    let _ = sync_fn(&lpm);
+                    let _ = remove_retired_directory(&lpm, OsStr::new(&candidate));
+                    return true;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return false,
+            }
+        }
+        false
     }
 
     fn conflict(&self, path: &Path, can_force_discard: bool) -> io::Error {
@@ -253,6 +477,7 @@ impl Recovery {
     }
 
     fn recover(&mut self, discard_manifest_conflicts: bool) -> io::Result<()> {
+        self.cleanup_retired_directories()?;
         let Some(state) = self.state_directory(false)? else {
             return Ok(());
         };
@@ -557,9 +782,13 @@ impl Recovery {
             return Err(invalid("install recovery record exceeds its size limit"));
         }
         let state = self
-            .state_directory(true)?
+            .state_directory_with_sync(true, self.sources.is_some() || self.moves.is_some())?
             .ok_or_else(|| invalid("missing install recovery directory"))?;
-        write_record(&state, OsStr::new(&name), &bytes)?;
+        if self.sources.is_some() || self.moves.is_some() {
+            write_record(&state, OsStr::new(&name), &bytes)?;
+        } else {
+            write_record_ordered(&state, OsStr::new(&name), &bytes)?;
+        }
 
         on_before_open();
 
@@ -593,6 +822,25 @@ impl Recovery {
         expected: &str,
         contents: &[u8],
         staged_placeholders: &[StagedPlaceholder],
+        on_verified_before_write: impl FnOnce(),
+    ) -> io::Result<()> {
+        self.write_with_hooks(
+            path,
+            expected,
+            contents,
+            staged_placeholders,
+            sync_directory_ordered,
+            on_verified_before_write,
+        )
+    }
+
+    fn write_with_hooks(
+        &mut self,
+        path: &Path,
+        expected: &str,
+        contents: &[u8],
+        staged_placeholders: &[StagedPlaceholder],
+        sync_ordered_record_dir: impl FnOnce(&Dir) -> io::Result<()>,
         on_verified_before_write: impl FnOnce(),
     ) -> io::Result<()> {
         self.ensure_not_finished()?;
@@ -660,10 +908,19 @@ impl Recovery {
             return Err(invalid("install recovery record exceeds its size limit"));
         }
         let state = self
-            .state_directory(true)?
+            .state_directory_with_sync(true, self.sources.is_some() || self.moves.is_some())?
             .ok_or_else(|| invalid("missing install recovery directory"))?;
         // Persist the intended bytes before replacement so interruption in either write is recoverable.
-        write_record(&state, OsStr::new(&name), &bytes)?;
+        if self.sources.is_some() || self.moves.is_some() {
+            write_record(&state, OsStr::new(&name), &bytes)?;
+        } else {
+            write_record_ordered_with_sync(
+                &state,
+                OsStr::new(&name),
+                &bytes,
+                sync_ordered_record_dir,
+            )?;
+        }
         self.mutation_started
             .store(true, std::sync::atomic::Ordering::Release);
         on_verified_before_write();
@@ -755,9 +1012,13 @@ impl Recovery {
             return Err(invalid("install recovery record exceeds its size limit"));
         }
         let state = self
-            .state_directory(true)?
+            .state_directory_with_sync(true, self.sources.is_some() || self.moves.is_some())?
             .ok_or_else(|| invalid("missing install recovery directory"))?;
-        write_record(&state, OsStr::new(&name), &bytes)?;
+        if self.sources.is_some() || self.moves.is_some() {
+            write_record(&state, OsStr::new(&name), &bytes)?;
+        } else {
+            write_record_ordered(&state, OsStr::new(&name), &bytes)?;
+        }
         self.total_bytes = next_total_bytes;
         self.records.insert(relative, candidate);
         on_record_persisted();
@@ -778,13 +1039,26 @@ impl Recovery {
     }
 
     fn finish(&mut self, success: bool) -> io::Result<()> {
+        self.finish_with_retire(success, |recovery| recovery.retire_manifest_recovery())
+    }
+
+    fn finish_with_retire(
+        &mut self,
+        success: bool,
+        retire: impl FnOnce(&Self) -> bool,
+    ) -> io::Result<()> {
         self.finished = true;
         if self.records.is_empty() && self.sources.is_none() && self.moves.is_none() {
             return Ok(());
         }
-        if success && let Some(state) = self.state_directory(false)? {
-            write_record(&state, OsStr::new(COMMITTED), b"1\n")?;
-            test_pause("after-source-commit");
+        if success {
+            if self.sources.is_none() && self.moves.is_none() && retire(self) {
+                return Ok(());
+            }
+            if let Some(state) = self.state_directory(false)? {
+                write_record(&state, OsStr::new(COMMITTED), b"1\n")?;
+                test_pause("after-source-commit");
+            }
         }
         self.recover(false)
     }
@@ -1310,6 +1584,7 @@ pub fn recover_pending_sync(root: &Path, directory: Dir) -> Result<(), LpmError>
         total_bytes: 0,
         sources: None,
         moves: None,
+        dir_full_synced: false,
         finished: false,
         mutation_started: Arc::new(AtomicBool::new(false)),
     };
@@ -1486,6 +1761,7 @@ where
         sources: None,
         moves: None,
         mutation_started: Arc::new(AtomicBool::new(false)),
+        dir_full_synced: false,
         finished: false,
     };
     recovery.recover(discard_manifest_conflicts_active())?;
@@ -2493,5 +2769,358 @@ mod tests {
             "concurrent user edits on newly created package.json must survive rollback"
         );
         assert!(!pending(&root));
+    }
+
+    #[tokio::test]
+    async fn retired_manifest_recovery_directory_commits_without_rollback_and_cleans_up_on_startup()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let lpm_dir = root.join(".lpm");
+        std::fs::create_dir_all(&lpm_dir).unwrap();
+        let manifest_path = root.join("package.json");
+        let original = r#"{"name":"demo","version":"1.0.0"}"#;
+        let updated = r#"{"name":"demo","version":"1.0.0","dependencies":{"nanoid":"^5.1.5"}}"#;
+        std::fs::write(&manifest_path, original).unwrap();
+
+        // Successful manifest-only scope commits via retire-rename and leaves no recovery dirs.
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        scope(&root, root_dir, async {
+            write_manifest(&manifest_path, original, updated.as_bytes())?;
+            Ok::<(), LpmError>(())
+        })
+        .await
+        .expect("manifest-only install scope must commit cleanly");
+        assert_eq!(std::fs::read_to_string(&manifest_path).unwrap(), updated);
+        assert!(!pending(&root));
+        let leftover: Vec<_> = std::fs::read_dir(&lpm_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n == DIRECTORY || n.starts_with(RETIRED_PREFIX))
+            })
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "committed scope must remove retired recovery directory"
+        );
+
+        // Simulate a crash after the atomic retire-rename but before unlinking the retired dir.
+        let retired_dir = lpm_dir.join(format!("{RETIRED_PREFIX}99999-0"));
+        std::fs::create_dir_all(&retired_dir).unwrap();
+        let record = Record {
+            schema_version: 1,
+            path: PathBuf::from("package.json"),
+            original: original.to_string(),
+            written: vec![digest(updated.as_bytes())],
+            staged_placeholders: Vec::new(),
+            originally_absent: false,
+        };
+        std::fs::write(
+            retired_dir.join(record.name()),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        // Retired directory does not mark recovery pending and startup cleans it without rolling back.
+        assert!(!pending(&root));
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        recover_pending_sync(&root, root_dir).expect("startup cleanup must succeed");
+        assert!(
+            !retired_dir.exists(),
+            "startup recovery must remove leftover retired directories"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&manifest_path).unwrap(),
+            updated,
+            "leftover retired directory must never roll back a committed manifest"
+        );
+
+        // Symlinks with the retired prefix must not be followed or removed through their targets.
+        #[cfg(unix)]
+        {
+            let victim_dir = dir.path().join("outside-target");
+            std::fs::create_dir_all(&victim_dir).unwrap();
+            let victim_file = victim_dir.join("keep.txt");
+            std::fs::write(&victim_file, "preserve").unwrap();
+            let retired_link = lpm_dir.join(format!("{RETIRED_PREFIX}symlink"));
+            std::os::unix::fs::symlink(&victim_dir, &retired_link).unwrap();
+            let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+            recover_pending_sync(&root, root_dir).expect("startup recovery must ignore symlinks");
+            assert!(
+                victim_file.exists(),
+                "startup cleanup must never follow a retired-prefix symlink"
+            );
+        }
+    }
+
+    #[test]
+    fn cleanup_retired_directories_preserves_arbitrary_files_and_user_named_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let lpm_dir = root.join(".lpm");
+        std::fs::create_dir_all(&lpm_dir).unwrap();
+
+        // User-named directory sharing the retired prefix must be left untouched.
+        let user_backup_dir = lpm_dir.join(format!("{RETIRED_PREFIX}backup"));
+        std::fs::create_dir_all(&user_backup_dir).unwrap();
+        let user_keep = user_backup_dir.join("keep.txt");
+        std::fs::write(&user_keep, "do-not-delete").unwrap();
+
+        // Even a pid-seq retired directory containing an unrecognized file must
+        // preserve that file and stay non-empty while cleaning recognized records.
+        let mixed_retired_dir = lpm_dir.join(format!("{RETIRED_PREFIX}42424-7"));
+        std::fs::create_dir_all(&mixed_retired_dir).unwrap();
+        let mixed_keep = mixed_retired_dir.join("keep.txt");
+        std::fs::write(&mixed_keep, "preserve-me").unwrap();
+        let record = Record {
+            schema_version: 1,
+            path: PathBuf::from("package.json"),
+            original: "{}".to_string(),
+            written: vec![digest(b"{}")],
+            staged_placeholders: Vec::new(),
+            originally_absent: false,
+        };
+        let record_path = mixed_retired_dir.join(record.name());
+        std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        recover_pending_sync(&root, root_dir).expect("startup recovery must succeed");
+
+        assert!(
+            user_keep.exists(),
+            "user-named retired-prefix directory contents must never be unlinked"
+        );
+        assert!(
+            mixed_keep.exists(),
+            "unrecognized files inside a retired directory must never be unlinked"
+        );
+        assert!(
+            mixed_retired_dir.is_dir(),
+            "retired directory containing preserved files must not be removed"
+        );
+        assert!(
+            !record_path.exists(),
+            "recognized manifest recovery records inside a pid-seq retired dir should still clean up"
+        );
+    }
+
+    #[test]
+    fn retire_manifest_recovery_rename_error_falls_back_to_committed_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let lpm_dir = root.join(".lpm");
+        std::fs::create_dir_all(&lpm_dir).unwrap();
+        let manifest_path = root.join("package.json");
+        let original = r#"{"name":"demo","version":"1.0.0"}"#;
+        let updated = r#"{"name":"demo","version":"1.0.0","dependencies":{"nanoid":"^5.1.5"}}"#;
+        std::fs::write(&manifest_path, original).unwrap();
+
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let mut recovery = Recovery {
+            root: root.clone(),
+            directory: root_dir,
+            records: HashMap::new(),
+            total_bytes: 0,
+            sources: None,
+            moves: None,
+            mutation_started: Arc::new(AtomicBool::new(false)),
+            dir_full_synced: false,
+            finished: false,
+        };
+        recovery
+            .write_with_verified_hook(&manifest_path, original, updated.as_bytes(), &[], || {})
+            .expect("manifest recovery write must succeed");
+        assert!(pending(&root));
+
+        let retired = recovery.retire_manifest_recovery_with(|_, _, _| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "simulated Windows sharing lock",
+            ))
+        });
+        assert!(!retired, "rename error must fall back to COMMITTED marker");
+        assert!(
+            pending(&root),
+            "install-recovery directory must still exist for COMMITTED fallback"
+        );
+
+        recovery
+            .finish_with_retire(true, |r| {
+                r.retire_manifest_recovery_with(|_, _, _| {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "simulated Windows sharing lock",
+                    ))
+                })
+            })
+            .expect("finish must fall back to COMMITTED marker and clean up cleanly");
+        assert!(
+            !pending(&root),
+            "COMMITTED fallback must clean up install-recovery directory"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&manifest_path).unwrap(),
+            updated,
+            "COMMITTED fallback must preserve the committed manifest without rolling back"
+        );
+    }
+
+    #[test]
+    fn ordered_recovery_record_syncs_recovery_directory_after_publish_and_before_manifest_mutation()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let lpm_dir = root.join(".lpm");
+        std::fs::create_dir_all(&lpm_dir).unwrap();
+        let manifest_path = root.join("package.json");
+        let original = r#"{"name":"demo","version":"1.0.0"}"#;
+        let updated = r#"{"name":"demo","version":"1.0.0","dependencies":{"nanoid":"^5.1.5"}}"#;
+        std::fs::write(&manifest_path, original).unwrap();
+
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let mut recovery = Recovery {
+            root,
+            directory: root_dir,
+            records: HashMap::new(),
+            total_bytes: 0,
+            sources: None,
+            moves: None,
+            mutation_started: Arc::new(AtomicBool::new(false)),
+            dir_full_synced: false,
+            finished: false,
+        };
+
+        let expected_record_name = Record {
+            schema_version: 1,
+            path: PathBuf::from("package.json"),
+            original: original.to_string(),
+            written: vec![digest(updated.as_bytes())],
+            staged_placeholders: Vec::new(),
+            originally_absent: false,
+        }
+        .name();
+
+        let events = std::cell::RefCell::new(Vec::new());
+        recovery
+            .write_with_hooks(
+                &manifest_path,
+                original,
+                updated.as_bytes(),
+                &[],
+                |state_dir| {
+                    assert!(
+                        state_dir.exists(&expected_record_name),
+                        "recovery record must already be renamed into place before directory barrier"
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(&manifest_path).unwrap(),
+                        original,
+                        "package.json must not be mutated before the recovery directory barrier runs"
+                    );
+                    events.borrow_mut().push("record_dir_synced");
+                    sync_directory_ordered(state_dir)
+                },
+                || {
+                    events.borrow_mut().push("before_manifest_write");
+                },
+            )
+            .expect("ordered manifest write must succeed");
+        assert_eq!(
+            *events.borrow(),
+            vec!["record_dir_synced", "before_manifest_write"],
+            "recovery directory barrier must run after publishing the record and before mutating package.json"
+        );
+        assert_eq!(std::fs::read_to_string(&manifest_path).unwrap(), updated);
+
+        // If the publication barrier fails, the write aborts before mutating package.json.
+        let updated_again =
+            r#"{"name":"demo","version":"1.0.0","dependencies":{"nanoid":"^5.1.6"}}"#;
+        let err = recovery
+            .write_with_hooks(
+                &manifest_path,
+                updated,
+                updated_again.as_bytes(),
+                &[],
+                |_| Err(io::Error::other("simulated recovery directory sync error")),
+                || panic!("manifest write hook must not run when publication barrier fails"),
+            )
+            .expect_err("publication barrier error must abort before mutating package.json");
+        assert!(
+            err.to_string()
+                .contains("simulated recovery directory sync error")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&manifest_path).unwrap(),
+            updated,
+            "package.json must stay untouched when the recovery directory publication barrier fails"
+        );
+    }
+
+    #[test]
+    fn post_retire_directory_sync_error_does_not_fail_committed_install_or_skip_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let lpm_dir = root.join(".lpm");
+        std::fs::create_dir_all(&lpm_dir).unwrap();
+        let manifest_path = root.join("package.json");
+        let original = r#"{"name":"demo","version":"1.0.0"}"#;
+        let updated = r#"{"name":"demo","version":"1.0.0","dependencies":{"nanoid":"^5.1.5"}}"#;
+        std::fs::write(&manifest_path, original).unwrap();
+
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let mut recovery = Recovery {
+            root: root.clone(),
+            directory: root_dir,
+            records: HashMap::new(),
+            total_bytes: 0,
+            sources: None,
+            moves: None,
+            mutation_started: Arc::new(AtomicBool::new(false)),
+            dir_full_synced: false,
+            finished: false,
+        };
+        recovery
+            .write_with_verified_hook(&manifest_path, original, updated.as_bytes(), &[], || {})
+            .expect("manifest recovery write must succeed");
+        assert!(pending(&root));
+
+        let mut sync_called = false;
+        recovery
+            .finish_with_retire(true, |r| {
+                r.retire_manifest_recovery_with_sync(rename_in_dir_with_retry, |_| {
+                    sync_called = true;
+                    Err(io::Error::other("simulated post-retire sync failure"))
+                })
+            })
+            .expect("post-retire sync failure must not fail an already-committed install");
+
+        assert!(sync_called, "post-retire sync must still be attempted");
+        assert!(
+            !pending(&root),
+            "install-recovery directory must be retired"
+        );
+        let leftover: Vec<_> = std::fs::read_dir(&lpm_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n == DIRECTORY || n.starts_with(RETIRED_PREFIX))
+            })
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "retired directory cleanup must still run after a post-retire sync failure"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&manifest_path).unwrap(),
+            updated,
+            "committed manifest must be preserved"
+        );
     }
 }

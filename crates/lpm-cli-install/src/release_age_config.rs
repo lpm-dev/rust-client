@@ -281,6 +281,106 @@ impl ReleaseAgeResolver {
         )
     }
 
+    /// Read-only release-age config lookup for default, non-prompting paths.
+    /// Returns `Ok(None)` whenever any project, workspace, global, or fallback
+    /// override could require an approval prompt, suppression notice, or
+    /// managed-policy refusal so callers fall back to full authorization.
+    pub fn peek_config_without_approval(
+        effective_authorized: &crate::security_approval::EffectiveAuthorizedPosture,
+        global: &lpm_cli_config::GlobalConfig,
+        project_dir: &Path,
+    ) -> Result<Option<ReleaseAgeConfig>, LpmError> {
+        use crate::security_approval::{AuthorityDecision, AuthorityFloors, ReleaseAgeSecs};
+
+        if effective_authorized.managed_policy.is_some()
+            || crate::security_floor::force_security_floor_enabled(global)
+        {
+            return Ok(None);
+        }
+        let approved_age = ReleaseAgeSecs(
+            effective_authorized
+                .approved_posture
+                .minimum_release_age_secs(),
+        );
+        let approved_policy = effective_authorized.approved_posture.release_age_policy();
+        let package_config =
+            read_package_json_release_age_config(&project_dir.join("package.json"))?
+                .unwrap_or_default();
+        let (workspace_root_dir, workspace_root_age_config) =
+            match declaring_workspace_root(project_dir)? {
+                Some((root_dir, config)) => (Some(root_dir), config.unwrap_or_default()),
+                None => (None, PackageReleaseAgeConfig::default()),
+            };
+        if package_config.minimum_release_age_secs.is_some()
+            || package_config.minimum_release_age_policy.is_some()
+            || !package_config.minimum_release_age_exclude.is_empty()
+            || workspace_root_age_config.minimum_release_age_secs.is_some()
+            || workspace_root_age_config
+                .minimum_release_age_policy
+                .is_some()
+            || !workspace_root_age_config
+                .minimum_release_age_exclude
+                .is_empty()
+        {
+            return Ok(None);
+        }
+        let global_release_age_config = match global_config_path() {
+            Some(path) => Some(parse_global_release_age_config_from_table(
+                &path,
+                global.table(),
+            )?),
+            None => None,
+        };
+        if let Some(ref global_cfg) = global_release_age_config
+            && (!global_cfg.minimum_release_age_exclude.is_empty()
+                || !global_cfg.allow_unverifiable_registries.is_empty())
+        {
+            return Ok(None);
+        }
+        let global_age = global_release_age_config
+            .as_ref()
+            .and_then(|config| config.minimum_release_age_secs);
+        let global_policy = global_release_age_config
+            .as_ref()
+            .and_then(|config| config.minimum_release_age_policy);
+        if global_age.is_some_and(|secs| secs < approved_age.0) {
+            return Ok(None);
+        }
+        let policy_floors = AuthorityFloors::new(None, approved_policy, global_policy);
+        let effective_policy = match global_policy {
+            Some(policy) => match policy_floors.evaluate(Some(policy)) {
+                AuthorityDecision::Allow(effective) => effective,
+                AuthorityDecision::NeedsUserApproval { .. }
+                | AuthorityDecision::ManagedDenied { .. } => return Ok(None),
+            },
+            None => policy_floors.effective_floor(),
+        };
+        let effective_age_floor_secs = global_age.map_or(approved_age.0, |g| approved_age.0.max(g));
+        if global_age.is_none() {
+            let fallback = crate::package_manager_release_age::peek_silent(
+                project_dir,
+                workspace_root_dir.as_deref(),
+            );
+            if fallback.had_warning
+                || fallback
+                    .age
+                    .is_some_and(|age| age.secs >= effective_age_floor_secs)
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(ReleaseAgeConfig {
+            minimum_release_age_secs: effective_age_floor_secs,
+            minimum_release_age_exclude: Vec::new(),
+            minimum_release_age_policy: effective_policy,
+            release_age_strict: true,
+            checks_locked_versions: effective_policy.is_strict(),
+            managed_cooldown_active: false,
+            allow_unverifiable_registries: Vec::new(),
+            package_manager_setting: None,
+        }))
+    }
+
     pub fn resolve_config(
         project_dir: &Path,
         cli_override: Option<u64>,
@@ -3298,6 +3398,74 @@ minimum-release-age-exclude = ["global-pkg"]
         assert_eq!(
             managed_cfg.allow_unverifiable_registries,
             vec!["https://npm.internal.example.com".to_string()]
+        );
+    }
+
+    #[test]
+    fn peek_config_without_approval_silently_bails_on_malformed_npmrc_min_release_age() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct WarnCounter(Arc<AtomicUsize>);
+        impl tracing::Subscriber for WarnCounter {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() <= tracing::Level::WARN
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(project.path().join(".npmrc"), "min-release-age=7d\n").unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("HOME", Some(home.path().as_os_str().to_os_string())),
+            ("USERPROFILE", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_FORCE_FILE_AUTH", Some(std::ffi::OsString::from("1"))),
+            ("LPM_FORCE_FILE_VAULT", Some(std::ffi::OsString::from("1"))),
+            (
+                "LPM_DISABLE_HOST_CLI_AUTH",
+                Some(std::ffi::OsString::from("1")),
+            ),
+        ]);
+
+        let effective = crate::security_approval::load_effective_authorized_posture().unwrap();
+        let global = lpm_cli_config::GlobalConfig::load_checked().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        tracing::subscriber::with_default(WarnCounter(Arc::clone(&count)), || {
+            let peeked = ReleaseAgeResolver::peek_config_without_approval(
+                &effective,
+                &global,
+                project.path(),
+            )
+            .unwrap();
+            assert!(
+                peeked.is_none(),
+                "malformed min-release-age=7d must bail out of silent peek so full resolution emits the warning once"
+            );
+        });
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            0,
+            "peek_config_without_approval must not emit tracing warnings"
         );
     }
 }

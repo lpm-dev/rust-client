@@ -87,7 +87,7 @@ pub use store::{
     ENV_V2_OBJECT_INTEGRITY, ExtractedObject, FreshObjectIntegrity, FusedExtractResult,
     FusedLinkSpec, LinkEntry, LinkEntryFiles, LinkEntryRequest, LinkEntryTimings,
     LinkPrecloneSessionGuard, LinkedDirectoryEntryRequest, LocalSourcePopulation,
-    ObjectIntegrityPolicy, ReusableObject, ReusableObjectCheckTimings,
+    ObjectIntegrityPolicy, ObjectLinkHints, ReusableObject, ReusableObjectCheckTimings,
     ReusableObjectValidationBatch, Store, StoreV2Paths, V2ObjectVerifyOutcome,
     VerifiedObjectIntegrity, VolumePopulatePermit, clone_guards_distrusted, compat_island_key,
     declared_nested_self_dep_symlink, distrust_clone_guards, read_manifest_identity_from_dir,

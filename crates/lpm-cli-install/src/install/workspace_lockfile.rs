@@ -3,7 +3,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use lpm_common::LpmError;
 
@@ -26,6 +26,13 @@ struct PendingConflictNotice {
 pub(crate) type WorkspacePublishTimeMap =
     std::collections::HashMap<(String, String, String, String), String>;
 
+struct DroppedExistingSummary {
+    importers: BTreeSet<String>,
+    relabel: bool,
+    holds_unrecordable: bool,
+    sync_noop_flags: (bool, bool),
+}
+
 pub(super) struct WorkspaceLockfileCoordinator {
     root: PathBuf,
     initial_lockfile_fingerprint: Mutex<Option<crate::manifest_tx::PathFingerprint>>,
@@ -35,7 +42,8 @@ pub(super) struct WorkspaceLockfileCoordinator {
     initial_root_symlink_target: Option<PathBuf>,
     repaired_conflict: bool,
     pending_conflict_notice: Mutex<Option<PendingConflictNotice>>,
-    existing: Option<lpm_lockfile::ValidatedLockfile>,
+    existing: RwLock<Option<lpm_lockfile::ValidatedLockfile>>,
+    dropped_existing_summary: Mutex<Option<DroppedExistingSummary>>,
     migrated_staging: Option<lpm_lockfile::ValidatedLockfile>,
     migrated_direct_pins: Option<Arc<lpm_migrate::DirectImporterPins>>,
     /// The union as the root lockfile held it, before members' own older
@@ -586,7 +594,8 @@ impl WorkspaceLockfileCoordinator {
             initial_root_symlink_target,
             repaired_conflict,
             pending_conflict_notice: Mutex::new(pending_conflict_notice),
-            existing,
+            existing: RwLock::new(existing),
+            dropped_existing_summary: Mutex::new(None),
             migrated_staging,
             migrated_direct_pins,
             union_before_legacy_importers,
@@ -614,10 +623,74 @@ impl WorkspaceLockfileCoordinator {
         })
     }
 
+    fn existing_read(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, Option<lpm_lockfile::ValidatedLockfile>> {
+        self.existing
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Drop the parsed existing workspace lockfile and cached projection
+    /// metadata once planning has finished on a read-only warm replay (before
+    /// `link_await`), preserving only the small metadata summary needed by
+    /// `commit()`.
+    pub(super) fn drop_existing_for_warm_replay(&self, capture: bool) -> bool {
+        if capture || self.migration_pending || self.exact_graph_migration_pending {
+            return false;
+        }
+        let staged_empty = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        if !staged_empty {
+            return false;
+        }
+        let mut existing_guard = self
+            .existing
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(existing) = existing_guard.as_ref() else {
+            return false;
+        };
+        let lockfile = existing.as_lockfile();
+        let relabel = lockfile.upgradable_version() > lockfile.metadata.lockfile_version;
+        let holds_unrecordable = holds_unrecordable_tarball_hint(lockfile);
+        let has_obsolete_importers = lockfile
+            .importers
+            .keys()
+            .any(|importer| !self.valid_importers.contains(importer));
+        if relabel || holds_unrecordable || has_obsolete_importers {
+            return false;
+        }
+        let summary = DroppedExistingSummary {
+            importers: lockfile.importers.keys().cloned().collect(),
+            relabel,
+            holds_unrecordable,
+            sync_noop_flags: lockfile_sync_noop_flags(lockfile),
+        };
+        *self
+            .dropped_existing_summary
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(summary);
+        self.existing_projection_metadata
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.projection_content
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        *existing_guard = None;
+        true
+    }
+
     fn existing_publish_times(&self) -> Arc<WorkspacePublishTimeMap> {
         Arc::clone(self.existing_publish_times.get_or_init(|| {
             let mut map = WorkspacePublishTimeMap::new();
-            if let Some(existing) = self.existing.as_ref() {
+            let existing_guard = self.existing_read();
+            if let Some(existing) = existing_guard.as_ref() {
                 let lockfile = existing.as_lockfile();
                 for pkg in lockfile
                     .packages
@@ -650,7 +723,15 @@ impl WorkspaceLockfileCoordinator {
         {
             return Some(flags);
         }
-        self.existing
+        if let Some(summary) = self
+            .dropped_existing_summary
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            return Some(summary.sync_noop_flags);
+        }
+        self.existing_read()
             .as_ref()
             .map(|existing| lockfile_sync_noop_flags(existing.as_lockfile()))
     }
@@ -739,18 +820,24 @@ impl WorkspaceLockfileCoordinator {
         Ok(())
     }
 
-    pub(super) fn existing_lockfile(&self) -> Option<&lpm_lockfile::Lockfile> {
-        self.existing
+    pub(super) fn existing_lockfile(&self) -> Option<Arc<lpm_lockfile::Lockfile>> {
+        self.existing_read()
             .as_ref()
-            .map(lpm_lockfile::ValidatedLockfile::as_lockfile)
+            .map(lpm_lockfile::ValidatedLockfile::as_arc)
     }
 
     pub(super) fn is_multi_importer(&self) -> bool {
         self.valid_importers.len() > 1
             || self
-                .existing
+                .existing_read()
                 .as_ref()
                 .is_some_and(|existing| existing.as_lockfile().importers.len() > 1)
+            || self
+                .dropped_existing_summary
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|summary| summary.importers.len() > 1)
     }
 
     pub(super) fn projection_shared(
@@ -765,7 +852,8 @@ impl WorkspaceLockfileCoordinator {
         {
             return Ok(Arc::clone(lockfile));
         }
-        let existing = self.existing.as_ref().ok_or_else(|| {
+        let existing_guard = self.existing_read();
+        let existing = existing_guard.as_ref().ok_or_else(|| {
             lpm_lockfile::LockfileError::NotFound("workspace lockfile does not exist".to_string())
         })?;
         #[cfg(test)]
@@ -786,7 +874,8 @@ impl WorkspaceLockfileCoordinator {
         {
             return Ok(lockfile.as_ref().clone());
         }
-        let existing = self.existing.as_ref().ok_or_else(|| {
+        let existing_guard = self.existing_read();
+        let existing = existing_guard.as_ref().ok_or_else(|| {
             lpm_lockfile::LockfileError::NotFound("workspace lockfile does not exist".to_string())
         })?;
         #[cfg(test)]
@@ -838,7 +927,8 @@ impl WorkspaceLockfileCoordinator {
                 }
                 (Arc::new(toml), v_ok, has_engines)
             } else {
-                let existing = self.existing.as_ref().ok_or_else(|| {
+                let existing_guard = self.existing_read();
+                let existing = existing_guard.as_ref().ok_or_else(|| {
                     lpm_lockfile::LockfileError::NotFound(
                         "workspace lockfile does not exist".to_string(),
                     )
@@ -886,7 +976,8 @@ impl WorkspaceLockfileCoordinator {
     }
 
     pub(super) fn importer_package_count(&self, importer: &str) -> Option<usize> {
-        let lockfile = self.existing.as_ref()?.as_lockfile();
+        let existing_guard = self.existing_read();
+        let lockfile = existing_guard.as_ref()?.as_lockfile();
         if let Some(snapshot) = lockfile.importers.get(importer) {
             return Some(snapshot.locked_packages.len());
         }
@@ -896,7 +987,8 @@ impl WorkspaceLockfileCoordinator {
 
     pub(super) fn importer_replay_weight(&self, importer: &str) -> Option<usize> {
         const FALLBACK_PKG_KIB: u64 = 64;
-        let lockfile = self.existing.as_ref()?.as_lockfile();
+        let existing_guard = self.existing_read();
+        let lockfile = existing_guard.as_ref()?.as_lockfile();
         if let Some(snapshot) = lockfile.importers.get(importer) {
             let mut total_kib = 0u64;
             for id in &snapshot.locked_packages {
@@ -932,7 +1024,8 @@ impl WorkspaceLockfileCoordinator {
         &self,
         importers: Option<&std::collections::HashSet<String>>,
     ) -> Vec<String> {
-        let Some(existing) = self.existing.as_ref() else {
+        let existing_guard = self.existing_read();
+        let Some(existing) = existing_guard.as_ref() else {
             return Vec::new();
         };
         let lockfile = existing.as_lockfile();
@@ -985,7 +1078,8 @@ impl WorkspaceLockfileCoordinator {
         &self,
         store_paths: &lpm_store::v2::StoreV2Paths,
     ) -> bool {
-        let Some(existing) = self.existing.as_ref() else {
+        let existing_guard = self.existing_read();
+        let Some(existing) = existing_guard.as_ref() else {
             return true;
         };
         let lockfile = existing.as_lockfile();
@@ -1101,7 +1195,8 @@ impl WorkspaceLockfileCoordinator {
         dependency_engine_policy: &crate::engine_check::DependencyEnginePolicy,
         scoped_importers: Option<&[&str]>,
     ) -> Vec<super::InstallPackage> {
-        let Some(existing) = self.existing.as_ref() else {
+        let existing_guard = self.existing_read();
+        let Some(existing) = existing_guard.as_ref() else {
             return Vec::new();
         };
         let lockfile = existing.as_lockfile();
@@ -1201,15 +1296,18 @@ impl WorkspaceLockfileCoordinator {
         {
             return specs;
         }
-        let Some(existing) = self.existing.as_ref() else {
-            return specs;
-        };
-        let lockfile = existing.as_lockfile();
-        if lockfile.metadata.lockfile_version
-            < super::MIN_LOCKFILE_VERSION_WITH_AUTHORITATIVE_PEER_STATE
-            || !lockfile.patches.is_empty()
         {
-            return specs;
+            let existing_guard = self.existing_read();
+            let Some(existing) = existing_guard.as_ref() else {
+                return specs;
+            };
+            let lockfile = existing.as_lockfile();
+            if lockfile.metadata.lockfile_version
+                < super::MIN_LOCKFILE_VERSION_WITH_AUTHORITATIVE_PEER_STATE
+                || !lockfile.patches.is_empty()
+            {
+                return specs;
+            }
         }
         for (importer, target_path) in importers {
             let Ok(plan_result) = self.with_projection_packages(importer, |metadata, rows| {
@@ -1429,7 +1527,8 @@ impl WorkspaceLockfileCoordinator {
         if let Some(lockfile) = existing_projection_metadata.get(importer) {
             return Ok(Arc::clone(lockfile));
         }
-        let existing = self.existing.as_ref().ok_or_else(|| {
+        let existing_guard = self.existing_read();
+        let existing = existing_guard.as_ref().ok_or_else(|| {
             lpm_lockfile::LockfileError::NotFound("workspace lockfile does not exist".to_string())
         })?;
         #[cfg(test)]
@@ -1456,8 +1555,8 @@ impl WorkspaceLockfileCoordinator {
             return Ok(inspect(Arc::clone(&lockfile), &packages));
         }
         let metadata = self.projection_metadata_shared(importer)?;
-        let packages = self
-            .existing
+        let existing_guard = self.existing_read();
+        let packages = existing_guard
             .as_ref()
             .ok_or_else(|| {
                 lpm_lockfile::LockfileError::NotFound(
@@ -1472,7 +1571,8 @@ impl WorkspaceLockfileCoordinator {
         &self,
         importers: &[&str],
     ) -> Result<(), lpm_lockfile::LockfileError> {
-        let existing = self.existing.as_ref().ok_or_else(|| {
+        let existing_guard = self.existing_read();
+        let existing = existing_guard.as_ref().ok_or_else(|| {
             lpm_lockfile::LockfileError::NotFound("workspace lockfile does not exist".to_string())
         })?;
         let missing = {
@@ -1589,7 +1689,8 @@ impl WorkspaceLockfileCoordinator {
                     .to_string(),
             ));
         }
-        if let Some(existing) = &self.existing {
+        let existing_guard = self.existing_read();
+        if let Some(existing) = existing_guard.as_ref() {
             if !self
                 .fixed_point_verified
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -1614,6 +1715,33 @@ impl WorkspaceLockfileCoordinator {
             }
             if let Some(importer) = importer
                 && !existing.as_lockfile().importers.contains_key(importer)
+                && !self
+                    .non_persisting_importers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(importer)
+            {
+                return Err(LpmError::Lockfile(format!(
+                    "workspace importer {importer:?} is missing from lpm.lock in frozen mode. Run `lpm install` to update lpm.lock."
+                )));
+            }
+        } else if let Some(summary) = self
+            .dropped_existing_summary
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            if let Some(obsolete) = summary
+                .importers
+                .iter()
+                .find(|existing_importer| !self.valid_importers.contains(*existing_importer))
+            {
+                return Err(LpmError::Lockfile(format!(
+                    "workspace lockfile contains removed importer {obsolete:?} and cannot be modified in frozen mode. Run `lpm install` to update lpm.lock."
+                )));
+            }
+            if let Some(importer) = importer
+                && !summary.importers.contains(importer)
                 && !self
                     .non_persisting_importers
                     .lock()
@@ -1657,7 +1785,8 @@ impl WorkspaceLockfileCoordinator {
             .non_persisting_importers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(existing) = &self.existing else {
+        let existing_guard = self.existing_read();
+        let Some(existing) = existing_guard.as_ref() else {
             if targets
                 .iter()
                 .any(|(importer, _)| !non_persisting.contains(*importer))
@@ -1720,7 +1849,27 @@ impl WorkspaceLockfileCoordinator {
         non_persisting_importers: &BTreeSet<String>,
     ) -> Result<(), LpmError> {
         self.validate_frozen_preflight()?;
-        let Some(existing) = &self.existing else {
+        let existing_guard = self.existing_read();
+        let Some(existing) = existing_guard.as_ref() else {
+            if let Some(summary) = self
+                .dropped_existing_summary
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                for importer in required_importers {
+                    if !summary.importers.contains(importer)
+                        && !non_persisting_importers.contains(importer)
+                    {
+                        return Err(LpmError::Lockfile(format!(
+                            "workspace importer {importer:?} is missing from lpm.lock in frozen mode. Run `lpm install` to update lpm.lock."
+                        )));
+                    }
+                }
+                if staged.is_empty() {
+                    return Ok(());
+                }
+            }
             if staged.is_empty()
                 && required_importers
                     .iter()
@@ -1810,15 +1959,48 @@ impl WorkspaceLockfileCoordinator {
                 captured: None,
             });
         }
+        let existing_guard = self.existing_read();
+        if staged.is_empty()
+            && !self.migration_pending
+            && !capture
+            && existing_guard.is_none()
+            && let Some(summary) = self
+                .dropped_existing_summary
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            && !summary.relabel
+            && !summary.holds_unrecordable
+            && summary
+                .importers
+                .iter()
+                .all(|importer| self.valid_importers.contains(importer))
+            && required_importers.iter().all(|importer| {
+                summary.importers.contains(importer) || non_persisting_importers.contains(importer)
+            })
+        {
+            if write_to_disk {
+                *self
+                    .committed_sync_noop_flags
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(summary.sync_noop_flags);
+            }
+            return Ok(WorkspaceCommitOutcome {
+                committed: true,
+                wrote_lockfile: false,
+                captured: None,
+            });
+        }
         // Read at commit, once this install's libc answers are in.
-        let relabel = self.existing.as_ref().is_some_and(|existing| {
+        let relabel = existing_guard.as_ref().is_some_and(|existing| {
             let lockfile = existing.as_lockfile();
             lockfile.upgradable_version() > lockfile.metadata.lockfile_version
         });
         if staged.is_empty()
             && !self.migration_pending
             && !relabel
-            && let Some(existing) = &self.existing
+            && let Some(existing) = existing_guard.as_ref()
             && !holds_unrecordable_tarball_hint(existing.as_lockfile())
             && existing
                 .as_lockfile()
@@ -1877,7 +2059,7 @@ impl WorkspaceLockfileCoordinator {
         }
         for importer in required_importers {
             let has_projection = staged.contains_key(importer)
-                || self.existing.as_ref().is_some_and(|existing| {
+                || existing_guard.as_ref().is_some_and(|existing| {
                     self.valid_importers.contains(importer)
                         && existing.as_lockfile().importers.contains_key(importer)
                 });
@@ -1893,7 +2075,7 @@ impl WorkspaceLockfileCoordinator {
             })?;
         }
         if self.exact_graph_migration_pending
-            && let Some(existing) = &self.existing
+            && let Some(existing) = existing_guard.as_ref()
             && let Some(importer) = existing
                 .as_lockfile()
                 .importers
@@ -1914,7 +2096,7 @@ impl WorkspaceLockfileCoordinator {
         if !self.migration_pending
             && !relabel
             && !self.exact_graph_migration_pending
-            && let Some(existing) = &self.existing
+            && let Some(existing) = existing_guard.as_ref()
             && !holds_unrecordable_tarball_hint(existing.as_lockfile())
             && existing
                 .as_lockfile()
@@ -1965,7 +2147,7 @@ impl WorkspaceLockfileCoordinator {
                 }
             };
 
-        let union = if let Some(existing) = &self.existing
+        let union = if let Some(existing) = existing_guard.as_ref()
             && !self.migration_pending
         {
             let staged_owned = take_staged_owned(&mut staged);
@@ -1974,7 +2156,7 @@ impl WorkspaceLockfileCoordinator {
                 .map_err(lockfile_error)?
         } else {
             let mut projections = BTreeMap::new();
-            if let Some(existing) = &self.existing
+            if let Some(existing) = existing_guard.as_ref()
                 && !self.exact_graph_migration_pending
             {
                 for importer in existing
@@ -2044,8 +2226,7 @@ impl WorkspaceLockfileCoordinator {
             });
         }
         if !self.migration_pending
-            && self
-                .existing
+            && existing_guard
                 .as_ref()
                 .is_some_and(|existing| existing.as_lockfile() == &union)
         {
@@ -3359,7 +3540,14 @@ pub(super) fn active_workspace_freezes_auto() -> Option<bool> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(&root)
                     .copied()
-                    .unwrap_or_else(|| coordinator.existing.is_some())
+                    .unwrap_or_else(|| {
+                        coordinator.existing_read().is_some()
+                            || coordinator
+                                .dropped_existing_summary
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .is_some()
+                    })
             })
         })
         .ok()
@@ -3440,7 +3628,8 @@ pub(super) fn lazy_recorded_locked_integrities()
         coord
             .recorded_locked_integrities
             .get_or_init(|| {
-                let Some(existing) = coord.existing.as_ref() else {
+                let existing_guard = coord.existing_read();
+                let Some(existing) = existing_guard.as_ref() else {
                     return Ok(None);
                 };
                 super::LockedIntegrities::from_recorded_lockfile(existing.as_lockfile()).map_err(
@@ -3720,12 +3909,13 @@ pub(super) fn existing_root_importer_patch_state(
         }
         None => RootImporterPatchState::MissingRootImporter,
     };
-    if let Ok(result) =
-        ACTIVE_TARGET.try_with(|target| match target.coordinator.existing.as_ref() {
+    if let Ok(result) = ACTIVE_TARGET.try_with(|target| {
+        let existing_guard = target.coordinator.existing_read();
+        match existing_guard.as_ref() {
             Some(existing) => extract(existing.as_lockfile()),
             None => RootImporterPatchState::Unavailable,
-        })
-    {
+        }
+    }) {
         return result;
     }
     let Some(root_dir) = workspace_root_dir else {
@@ -3930,9 +4120,8 @@ pub(super) fn with_existing_workspace_packages<R>(
     }
     let mut inspect = Some(inspect);
     if let Ok(result) = ACTIVE_TARGET.try_with(|target| {
-        let existing = target
-            .coordinator
-            .existing
+        let existing_guard = target.coordinator.existing_read();
+        let existing = existing_guard
             .as_ref()
             .or(target.coordinator.migrated_staging.as_ref())?;
         let packages = collect_packages(existing.as_lockfile());
@@ -3942,9 +4131,8 @@ pub(super) fn with_existing_workspace_packages<R>(
         return result;
     }
     if let Ok(result) = ACTIVE_TRANSACTION.try_with(|transaction| {
-        let existing = transaction
-            .coordinator
-            .existing
+        let existing_guard = transaction.coordinator.existing_read();
+        let existing = existing_guard
             .as_ref()
             .or(transaction.coordinator.migrated_staging.as_ref())?;
         let packages = collect_packages(existing.as_lockfile());
@@ -4201,7 +4389,8 @@ pub(super) fn active_workspace_projection_for_hash() -> Option<ActiveWorkspacePr
                 });
             }
 
-            if let Some(existing) = coordinator.existing.as_ref() {
+            let existing_guard = coordinator.existing_read();
+            if let Some(existing) = existing_guard.as_ref() {
                 let version_ok = existing.as_lockfile().metadata.lockfile_version
                     >= lpm_lockfile::LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES;
                 let has_dep_node_engines = version_ok
@@ -4216,6 +4405,7 @@ pub(super) fn active_workspace_projection_for_hash() -> Option<ActiveWorkspacePr
                         s.workspace_root_peer_providers_fingerprint.is_some()
                             || !s.ambient_peer_installs.is_empty()
                     });
+                drop(existing_guard);
                 return Some(ActiveWorkspaceProjectionHash {
                     path,
                     version_ok,
@@ -4223,7 +4413,8 @@ pub(super) fn active_workspace_projection_for_hash() -> Option<ActiveWorkspacePr
                     uses_root_peer_providers,
                     stream_projection: Box::new(move |hasher: &mut sha2::Sha256| {
                         use sha2::Digest as _;
-                        let existing = coordinator.existing.as_ref().ok_or_else(|| {
+                        let existing_guard = coordinator.existing_read();
+                        let existing = existing_guard.as_ref().ok_or_else(|| {
                             lpm_lockfile::LockfileError::NotFound(
                                 "workspace lockfile does not exist".to_string(),
                             )
@@ -6329,5 +6520,122 @@ mod tests {
         assert!(is_workspace_root_patch_deferred(&member, "foo@1.0.0"));
         assert_eq!(patch_base_dir(&undeclared, "foo@1.0.0"), undeclared);
         assert!(!is_workspace_root_patch_deferred(&undeclared, "foo@1.0.0"));
+    }
+
+    #[test]
+    fn drop_existing_for_warm_replay_commits_cleanly_and_refuses_capture_or_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let app_a = root.join("packages/a");
+        std::fs::create_dir_all(&app_a).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app_a.join("package.json"),
+            r#"{"name":"a","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let mut a_lock = lpm_lockfile::Lockfile::new();
+        add_exact_root(
+            &mut a_lock,
+            "chalk",
+            "5.0.0",
+            exact_package("chalk", "5.0.0", "id-chalk-5"),
+        );
+
+        let mut union = lpm_lockfile::Lockfile::new();
+        union
+            .absorb_importer(".", lpm_lockfile::Lockfile::new())
+            .unwrap();
+        union.absorb_importer("packages/a", a_lock.clone()).unwrap();
+        let lock_path = root.join(lpm_lockfile::LOCKFILE_NAME);
+        union.write_to_file(&lock_path).unwrap();
+
+        // 1. Clean warm replay with capture=false drops existing and commits cleanly.
+        let coord =
+            WorkspaceLockfileCoordinator::new(root, &[("packages/a".to_string(), app_a.clone())])
+                .unwrap();
+        assert!(
+            !coord.drop_existing_for_warm_replay(true),
+            "must refuse to drop existing lockfile when capture is requested"
+        );
+        assert!(
+            coord.drop_existing_for_warm_replay(false),
+            "clean read-only warm replay must drop existing lockfile"
+        );
+        let required = vec![".".to_string(), "packages/a".to_string()];
+        let outcome = coord
+            .commit_with_capture(&required, WorkspaceCommitMode::WriteOnly)
+            .expect("commit after warm-replay drop must succeed");
+        assert!(outcome.committed);
+        assert!(!outcome.wrote_lockfile);
+
+        // 2. Capture mode retains existing so WriteAndCapture returns the captured lockfile.
+        let capture_coord =
+            WorkspaceLockfileCoordinator::new(root, &[("packages/a".to_string(), app_a.clone())])
+                .unwrap();
+        assert!(!capture_coord.drop_existing_for_warm_replay(true));
+        let capture_outcome = capture_coord
+            .commit_with_capture(&required, WorkspaceCommitMode::WriteAndCapture)
+            .expect("capture commit must succeed");
+        assert!(capture_outcome.committed);
+        assert!(
+            capture_outcome.captured.is_some(),
+            "WriteAndCapture must return the retained lockfile"
+        );
+
+        // 3. When lockfile contains an obsolete removed member, refuse drop and prune on commit.
+        let mut with_removed = lpm_lockfile::Lockfile::new();
+        with_removed
+            .absorb_importer(".", lpm_lockfile::Lockfile::new())
+            .unwrap();
+        with_removed
+            .absorb_importer("packages/a", a_lock.clone())
+            .unwrap();
+        with_removed
+            .absorb_importer("packages/removed", a_lock)
+            .unwrap();
+        with_removed.write_to_file(&lock_path).unwrap();
+
+        let prune_coord =
+            WorkspaceLockfileCoordinator::new(root, &[("packages/a".to_string(), app_a.clone())])
+                .unwrap();
+        assert!(
+            !prune_coord.drop_existing_for_warm_replay(false),
+            "must refuse to drop existing lockfile when obsolete importers require pruning"
+        );
+        let prune_outcome = prune_coord
+            .commit_with_capture(&required, WorkspaceCommitMode::WriteOnly)
+            .expect("commit must prune removed member cleanly");
+        assert!(prune_outcome.committed);
+        assert!(prune_outcome.wrote_lockfile);
+        let pruned = lpm_lockfile::Lockfile::read_from_file(&lock_path).unwrap();
+        assert!(
+            !pruned.importers.contains_key("packages/removed"),
+            "obsolete removed importer must be pruned from lpm.lock"
+        );
+
+        // 4. When lockfile holds an unrecordable tarball hint, refuse drop so commit rewrites it.
+        let mut unrecordable = lpm_lockfile::Lockfile::new();
+        unrecordable
+            .absorb_importer(".", lpm_lockfile::Lockfile::new())
+            .unwrap();
+        let mut unrec_pkg = exact_package("chalk", "5.0.0", "id-chalk-5");
+        unrec_pkg.tarball = Some("https://user:pass@example.com/chalk.tgz".to_string());
+        let mut unrec_a = lpm_lockfile::Lockfile::new();
+        add_exact_root(&mut unrec_a, "chalk", "5.0.0", unrec_pkg);
+        unrecordable.absorb_importer("packages/a", unrec_a).unwrap();
+        unrecordable.write_to_file(&lock_path).unwrap();
+
+        let unrec_coord =
+            WorkspaceLockfileCoordinator::new(root, &[("packages/a".to_string(), app_a)]).unwrap();
+        assert!(
+            !unrec_coord.drop_existing_for_warm_replay(false),
+            "must refuse to drop existing lockfile when holds_unrecordable is true"
+        );
     }
 }

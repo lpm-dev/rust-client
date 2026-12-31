@@ -104,6 +104,598 @@ pub fn package_depends_on_react_native_or_expo(pkg: &PackageJson) -> Option<&'st
     })
 }
 
+fn is_shell_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn token_basename(token: &str) -> &str {
+    token.rsplit(['/', '\\']).next().unwrap_or(token)
+}
+
+fn is_jest_executable_token(token: &str, allow_jest_js: bool) -> bool {
+    let base = token_basename(token);
+    matches!(base, "jest" | "jest.cmd" | "jest.exe")
+        || (allow_jest_js && base == "jest.js")
+        || base
+            .strip_prefix("jest@")
+            .is_some_and(|rest| !rest.is_empty())
+}
+
+fn is_node_executable_token(token: &str) -> bool {
+    matches!(token_basename(token), "node" | "node.exe")
+}
+
+fn node_option_takes_separate_value(opt: &str) -> bool {
+    matches!(
+        opt,
+        "-r" | "--require"
+            | "--import"
+            | "-C"
+            | "--conditions"
+            | "--loader"
+            | "--experimental-loader"
+            | "--env-file"
+            | "--env-file-if-exists"
+            | "--input-type"
+            | "--max-old-space-size"
+            | "--redirect-warnings"
+            | "--diagnostic-dir"
+            | "--heapsnapshot-signal"
+            | "--title"
+    )
+}
+
+fn split_shell_command_segments(script: &str) -> Vec<Vec<String>> {
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut current_segment: Vec<String> = Vec::new();
+    let mut current_token = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = script.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current_token.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                if matches!(chars.peek(), Some('"' | '\\' | '$' | '`' | '\n')) {
+                    current_token.push(chars.next().unwrap());
+                } else {
+                    current_token.push('\\');
+                }
+            } else if ch == '"' {
+                in_double = false;
+            } else {
+                current_token.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\\' => {
+                if let Some(&next) = chars.peek()
+                    && (next.is_whitespace()
+                        || matches!(next, '\'' | '"' | ';' | '&' | '|' | '(' | ')' | '`' | '\\'))
+                {
+                    current_token.push(chars.next().unwrap());
+                } else {
+                    current_token.push('\\');
+                }
+            }
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '$' if chars.peek() == Some(&'(') => {
+                current_token.push('$');
+                current_token.push(chars.next().unwrap());
+                let mut sub_depth = 1usize;
+                let mut sub_single = false;
+                let mut sub_double = false;
+                while let Some(sub_ch) = chars.next() {
+                    current_token.push(sub_ch);
+                    if sub_single {
+                        if sub_ch == '\'' {
+                            sub_single = false;
+                        }
+                    } else if sub_double {
+                        if sub_ch == '\\' {
+                            if let Some(esc) = chars.next() {
+                                current_token.push(esc);
+                            }
+                        } else if sub_ch == '"' {
+                            sub_double = false;
+                        }
+                    } else {
+                        match sub_ch {
+                            '\\' => {
+                                if let Some(esc) = chars.next() {
+                                    current_token.push(esc);
+                                }
+                            }
+                            '\'' => sub_single = true,
+                            '"' => sub_double = true,
+                            '(' => sub_depth += 1,
+                            ')' => {
+                                sub_depth -= 1;
+                                if sub_depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            '`' => {
+                current_token.push('`');
+                while let Some(sub_ch) = chars.next() {
+                    current_token.push(sub_ch);
+                    if sub_ch == '\\' {
+                        if let Some(esc) = chars.next() {
+                            current_token.push(esc);
+                        }
+                    } else if sub_ch == '`' {
+                        break;
+                    }
+                }
+            }
+            ';' | '&' | '|' | '(' | ')' | '\n' => {
+                if !current_token.is_empty() {
+                    current_segment.push(std::mem::take(&mut current_token));
+                }
+                if !current_segment.is_empty() {
+                    segments.push(std::mem::take(&mut current_segment));
+                }
+            }
+            c if c.is_whitespace() => {
+                if !current_token.is_empty() {
+                    current_segment.push(std::mem::take(&mut current_token));
+                }
+            }
+            _ => current_token.push(ch),
+        }
+    }
+    if !current_token.is_empty() {
+        current_segment.push(current_token);
+    }
+    if !current_segment.is_empty() {
+        segments.push(current_segment);
+    }
+    segments
+}
+
+fn command_substitution_inner(token: &str) -> Option<&str> {
+    token
+        .strip_prefix("$(")
+        .and_then(|s| s.strip_suffix(')'))
+        .or_else(|| token.strip_prefix('`').and_then(|s| s.strip_suffix('`')))
+}
+
+fn command_substitution_invokes_jest(token: &str, depth: usize) -> bool {
+    let Some(cmd) = command_substitution_inner(token) else {
+        return false;
+    };
+    if script_invokes_jest_depth(cmd, depth + 1) {
+        return true;
+    }
+    // `node ... $(yarn bin jest)` passes the path printed by `yarn bin jest`
+    // directly as Node's entry script.
+    split_shell_command_segments(cmd).into_iter().any(|tokens| {
+        let mut i = 0usize;
+        while i < tokens.len() && is_shell_env_assignment(&tokens[i]) {
+            i += 1;
+        }
+        let Some(first) = tokens.get(i) else {
+            return false;
+        };
+        if token_basename(first) != "yarn" {
+            return false;
+        }
+        let j = skip_wrapper_flags(&tokens, i + 1, &["--cwd"]);
+        tokens.get(j).map(String::as_str) == Some("bin")
+            && tokens
+                .get(j + 1)
+                .is_some_and(|next| is_jest_executable_token(next, false))
+    })
+}
+
+fn skip_wrapper_flags(tokens: &[String], mut i: usize, value_flags: &[&str]) -> usize {
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "--" {
+            i += 1;
+            break;
+        }
+        if value_flags.contains(&tok) {
+            i += 2;
+        } else if tok.starts_with('-') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn segment_invokes_jest_depth(tokens: &[String], depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    // Command substitutions anywhere in a segment execute their inner command,
+    // so e.g. `echo \`jest --listTests\`` executes Jest, whereas `yarn bin jest`
+    // only prints a path unless placed in executable or Node entry position.
+    if tokens.iter().any(|tok| {
+        command_substitution_inner(tok).is_some_and(|cmd| script_invokes_jest_depth(cmd, depth + 1))
+    }) {
+        return true;
+    }
+    let mut i = 0usize;
+    loop {
+        while i < tokens.len() && is_shell_env_assignment(&tokens[i]) {
+            i += 1;
+        }
+        let Some(cmd) = tokens.get(i) else {
+            return false;
+        };
+        let base = token_basename(cmd);
+        match base {
+            "env" => {
+                i += 1;
+                while i < tokens.len() {
+                    let tok = tokens[i].as_str();
+                    if tok == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(
+                        tok,
+                        "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
+                    ) {
+                        i += 2;
+                    } else if tok.starts_with('-') || is_shell_env_assignment(tok) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "cross-env" | "cross-env-shell" => {
+                let is_shell_variant = base == "cross-env-shell";
+                i += 1;
+                while i < tokens.len() {
+                    if tokens[i] == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if tokens[i].starts_with('-') || is_shell_env_assignment(&tokens[i]) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if is_shell_variant
+                    && let Some(arg) = tokens.get(i)
+                    && arg.chars().any(|c| {
+                        c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`')
+                    })
+                {
+                    return script_invokes_jest_depth(arg, depth + 1);
+                }
+            }
+            "dotenv" => {
+                i = skip_wrapper_flags(
+                    tokens,
+                    i + 1,
+                    &["-e", "--env", "-f", "--file", "-v", "--variable"],
+                );
+            }
+            "env-cmd" => {
+                i = skip_wrapper_flags(
+                    tokens,
+                    i + 1,
+                    &["-f", "--file", "-e", "--environments", "-r", "--rc-file"],
+                );
+            }
+            "nyc" => {
+                i = skip_wrapper_flags(
+                    tokens,
+                    i + 1,
+                    &[
+                        "-r",
+                        "--reporter",
+                        "--report-dir",
+                        "--temp-dir",
+                        "--temp-directory",
+                        "-n",
+                        "--include",
+                        "-x",
+                        "--exclude",
+                        "--extension",
+                        "--cwd",
+                        "--nycrc-path",
+                        "-i",
+                        "--require",
+                        "--branches",
+                        "--lines",
+                        "--functions",
+                        "--statements",
+                        "--watermarks",
+                    ],
+                );
+            }
+            "c8" => {
+                i = skip_wrapper_flags(
+                    tokens,
+                    i + 1,
+                    &[
+                        "-r",
+                        "--reporter",
+                        "-o",
+                        "--reports-dir",
+                        "--temp-directory",
+                        "-n",
+                        "--include",
+                        "-x",
+                        "--exclude",
+                        "--src",
+                        "--resolve",
+                        "--wrapper-length",
+                        "--branches",
+                        "--lines",
+                        "--functions",
+                        "--statements",
+                        "-c",
+                        "--config",
+                    ],
+                );
+            }
+            "time" => {
+                i = skip_wrapper_flags(tokens, i + 1, &["-f", "--format", "-o", "--output"]);
+            }
+            "concurrently" => {
+                let value_flags = [
+                    "-n",
+                    "--names",
+                    "-c",
+                    "--prefix-colors",
+                    "-p",
+                    "--prefix",
+                    "-t",
+                    "--timestamp-format",
+                    "-m",
+                    "--max-processes",
+                    "--name-separator",
+                    "--prefix-length",
+                    "-s",
+                    "--success",
+                    "--restart-tries",
+                    "--restart-after",
+                    "--default-input-target",
+                    "--cwd",
+                    "--hide",
+                ];
+                let mut j = i + 1;
+                let mut after_double_dash = false;
+                while j < tokens.len() {
+                    let tok = tokens[j].as_str();
+                    if !after_double_dash {
+                        if tok == "--" {
+                            after_double_dash = true;
+                            j += 1;
+                            continue;
+                        }
+                        if value_flags.contains(&tok) {
+                            j += 2;
+                            continue;
+                        }
+                        if tok.starts_with('-') {
+                            j += 1;
+                            continue;
+                        }
+                    }
+                    if script_invokes_jest_depth(tok, depth + 1) {
+                        return true;
+                    }
+                    j += 1;
+                }
+                return false;
+            }
+            "exec" | "command" => {
+                i = skip_wrapper_flags(tokens, i + 1, &[]);
+            }
+            "npx" | "pnpx" | "bunx" | "lpx" => {
+                i = skip_wrapper_flags(
+                    tokens,
+                    i + 1,
+                    &["-p", "--package", "-w", "--workspace", "--prefix", "-C"],
+                );
+            }
+            "lpm" | "npm" | "pnpm" | "yarn" | "bun" => {
+                // Keep value-taking flags per package manager so boolean flags
+                // like pnpm's `-r`, `-w`, `-c` or lpm's `-r` never swallow the
+                // subcommand or executable that follows them.
+                let value_flags: &[&str] = match base {
+                    "pnpm" => &["-F", "--filter", "--filter-prod", "-C", "--dir"],
+                    "npm" => &["-w", "--workspace", "--prefix", "-C"],
+                    "yarn" => &["--cwd"],
+                    "bun" => &[
+                        "-F",
+                        "--filter",
+                        "--cwd",
+                        "--env-file",
+                        "-c",
+                        "--config",
+                        "-r",
+                        "--preload",
+                    ],
+                    "lpm" => &[
+                        "-F",
+                        "--filter",
+                        "--filter-prod",
+                        "--env",
+                        "--workspace-concurrency",
+                        "--base",
+                        "--token",
+                        "--registry",
+                        "-C",
+                        "--cwd",
+                    ],
+                    _ => &[],
+                };
+                let j = skip_wrapper_flags(tokens, i + 1, value_flags);
+                match tokens.get(j).map(String::as_str) {
+                    Some("exec" | "dlx" | "x") => {
+                        i = skip_wrapper_flags(tokens, j + 1, value_flags);
+                    }
+                    Some("run") => {
+                        let k = skip_wrapper_flags(tokens, j + 1, value_flags);
+                        return tokens
+                            .get(k)
+                            .is_some_and(|next| is_jest_executable_token(next, false));
+                    }
+                    Some("workspace") if base == "yarn" => {
+                        let k = skip_wrapper_flags(tokens, j + 2, value_flags);
+                        match tokens.get(k).map(String::as_str) {
+                            Some("exec") => {
+                                i = skip_wrapper_flags(tokens, k + 1, value_flags);
+                            }
+                            Some("run") => {
+                                let m = skip_wrapper_flags(tokens, k + 1, value_flags);
+                                return tokens
+                                    .get(m)
+                                    .is_some_and(|next| is_jest_executable_token(next, false));
+                            }
+                            Some("node") => {
+                                i = k;
+                                break;
+                            }
+                            Some(next) if is_jest_executable_token(next, false) => {
+                                return true;
+                            }
+                            _ => return false,
+                        }
+                    }
+                    Some("node") if base == "yarn" => {
+                        i = j;
+                        break;
+                    }
+                    Some(next)
+                        if matches!(base, "pnpm" | "yarn" | "bun")
+                            && is_jest_executable_token(next, false) =>
+                    {
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+            _ => break,
+        }
+    }
+
+    let Some(cmd) = tokens.get(i) else {
+        return false;
+    };
+    if is_jest_executable_token(cmd, true) || command_substitution_invokes_jest(cmd, depth) {
+        return true;
+    }
+    if is_node_executable_token(cmd) {
+        let mut j = i + 1;
+        while let Some(tok) = tokens.get(j).map(String::as_str) {
+            if tok == "--" {
+                return tokens.get(j + 1).is_some_and(|script| {
+                    is_jest_executable_token(script, true)
+                        || command_substitution_invokes_jest(script, depth)
+                });
+            }
+            if matches!(tok, "-e" | "--eval" | "-p" | "--print") {
+                return false;
+            }
+            if node_option_takes_separate_value(tok) {
+                j += 2;
+                continue;
+            }
+            if tok.starts_with('-') {
+                j += 1;
+                continue;
+            }
+            return is_jest_executable_token(tok, true)
+                || command_substitution_invokes_jest(tok, depth);
+        }
+    }
+    false
+}
+
+fn script_invokes_jest_depth(script: &str, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    split_shell_command_segments(script)
+        .iter()
+        .any(|segment| segment_invokes_jest_depth(segment, depth))
+}
+
+fn script_invokes_jest(script: &str) -> bool {
+    script_invokes_jest_depth(script, 0)
+}
+
+/// Returns `true` when `pkg` declares a top-level `"jest"` config key, depends
+/// on Jest or a React Native / Expo Jest preset, or invokes `jest` from one of
+/// its scripts.
+pub fn package_uses_jest(pkg: &PackageJson) -> bool {
+    pkg.has_jest_config
+        || ["jest", "jest-expo", "@react-native/jest-preset"]
+            .into_iter()
+            .any(|name| {
+                pkg.dependencies.contains_key(name)
+                    || pkg.dev_dependencies.contains_key(name)
+                    || pkg.optional_dependencies.contains_key(name)
+            })
+        || pkg
+            .scripts
+            .values()
+            .any(|script| script_invokes_jest(script))
+}
+
+/// Returns `true` when `pkg` (optionally within `workspace_root_pkg`)
+/// qualifies for React Native / Expo Jest auto-hoisting.
+pub fn package_auto_hoists_for_react_native(
+    pkg: &PackageJson,
+    workspace_root_pkg: Option<&PackageJson>,
+) -> bool {
+    package_depends_on_react_native_or_expo(pkg).is_some()
+        && (package_uses_jest(pkg) || workspace_root_pkg.is_some_and(package_uses_jest))
+}
+
+fn workspace_root_uses_jest(project_dir: &Path) -> bool {
+    if let Some((_, distinct_workspace)) =
+        crate::workspace_discovery_cache::active_workspace_linker_context(project_dir)
+    {
+        return distinct_workspace
+            .as_ref()
+            .is_some_and(|ws| package_uses_jest(&ws.root_package));
+    }
+    match lpm_workspace::find_workspace_location_with_package(project_dir) {
+        Ok(Some((location, root_pkg))) => {
+            location.undeclared_project.is_none()
+                && !lpm_workspace::is_same_directory(&location.root, project_dir)
+                && package_uses_jest(&root_pkg)
+        }
+        Ok(None) | Err(_) => false,
+    }
+}
+
 fn project_already_installed_hoisted(project_dir: &Path) -> bool {
     if !project_dir.join("node_modules").is_dir() {
         return false;
@@ -156,6 +748,7 @@ pub fn emit_react_native_linker_notice(
 
     if linker_mode != LinkerMode::Hoisted
         && let Some(framework) = package_depends_on_react_native_or_expo(pkg)
+        && (package_uses_jest(pkg) || workspace_root_uses_jest(project_dir))
     {
         let pattern = jest_transform_ignore_patterns_for_framework(framework);
         let message = format!(
@@ -325,7 +918,7 @@ pub fn resolve_effective_linker_with_source_and_workspace_root(
             .map_err(|e| format!("invalid `linker` in ~/.lpm/config.toml: {e}"))?;
         return Ok((mode, LinkerModeSource::GlobalConfig));
     }
-    if package_depends_on_react_native_or_expo(pkg).is_some() {
+    if package_auto_hoists_for_react_native(pkg, workspace_root_pkg) {
         return Ok((
             LinkerMode::Hoisted,
             LinkerModeSource::ReactNativeAutoDetected,
@@ -1757,34 +2350,230 @@ mod tests {
     }
 
     #[test]
-    fn react_native_and_expo_projects_default_to_hoisted_unless_explicitly_configured() {
+    fn react_native_and_expo_projects_auto_hoist_only_when_using_jest() {
         let _env = ScopedEnv::update([("LPM_LINKER", None)]);
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("app");
         std::fs::create_dir_all(&project).unwrap();
 
         for dep in ["react-native", "expo"] {
-            let mut pkg = PackageJson::default();
-            pkg.dependencies
+            // Without Jest, React Native and Expo projects stay in linked mode.
+            let mut no_jest_pkg = PackageJson::default();
+            no_jest_pkg
+                .dependencies
                 .insert(dep.to_string(), "1.0.0".to_string());
-            let (mode, source) =
-                resolve_effective_linker_with_source_and_workspace(None, &pkg, &empty_cfg(), false)
-                    .unwrap();
-            assert_eq!(mode, LinkerMode::Hoisted);
-            assert_eq!(source, LinkerModeSource::ReactNativeAutoDetected);
+            no_jest_pkg
+                .scripts
+                .insert("test".to_string(), "vitest run".to_string());
+            let (mode, source) = resolve_effective_linker_with_source_and_workspace(
+                None,
+                &no_jest_pkg,
+                &empty_cfg(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(mode, LinkerMode::Linked);
+            assert_eq!(source, LinkerModeSource::Default);
 
-            // Even inside a workspace, an importer directly depending on
-            // react-native or expo defaults to hoisted when unconfigured.
-            let (ws_mode, ws_source) =
-                resolve_effective_linker_with_source_and_workspace(None, &pkg, &empty_cfg(), true)
+            let (ws_mode, ws_source) = resolve_effective_linker_with_source_and_workspace(
+                None,
+                &no_jest_pkg,
+                &empty_cfg(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(ws_mode, LinkerMode::Linked);
+            assert_eq!(ws_source, LinkerModeSource::WorkspaceAutoDetected);
+
+            // Substring matches and non-executed `jest.js` arguments (e.g. linting
+            // a helper file named `jest.js` or passing `--env jest`) do not trigger
+            // Jest detection.
+            for script in [
+                "digest && majestic",
+                "eslint scripts/jest.js",
+                "prettier --check \"config/jest.js\"",
+                "node scripts/lint.js scripts/jest.js",
+                "eslint --env jest",
+                "yarn bin jest",
+                "eslint $(yarn bin jest)",
+                "eslint `yarn bin jest`",
+                "bun --filter jest lint",
+                "concurrently -n jest,lint \"eslint scripts/jest.js\" \"tsc --noEmit\"",
+                "cross-env-shell NODE_ENV=test \"eslint scripts/jest.js\"",
+            ] {
+                let mut non_jest_script_pkg = no_jest_pkg.clone();
+                non_jest_script_pkg
+                    .scripts
+                    .insert("lint".to_string(), script.to_string());
+                assert!(
+                    !package_uses_jest(&non_jest_script_pkg),
+                    "script `{script}` must not trigger jest detection"
+                );
+                let (non_jest_mode, non_jest_source) =
+                    resolve_effective_linker_with_source_and_workspace(
+                        None,
+                        &non_jest_script_pkg,
+                        &empty_cfg(),
+                        true,
+                    )
                     .unwrap();
-            assert_eq!(ws_mode, LinkerMode::Hoisted);
-            assert_eq!(ws_source, LinkerModeSource::ReactNativeAutoDetected);
+                assert_eq!(
+                    non_jest_mode,
+                    LinkerMode::Linked,
+                    "script `{script}` must not auto-hoist an Expo/RN project"
+                );
+                assert_eq!(non_jest_source, LinkerModeSource::WorkspaceAutoDetected);
+            }
+
+            // Direct Jest or preset dependencies auto-switch to hoisted mode.
+            for jest_dep in ["jest", "jest-expo", "@react-native/jest-preset"] {
+                let mut jest_pkg = PackageJson::default();
+                jest_pkg
+                    .dependencies
+                    .insert(dep.to_string(), "1.0.0".to_string());
+                jest_pkg
+                    .dev_dependencies
+                    .insert(jest_dep.to_string(), "29.0.0".to_string());
+                let (mode, source) = resolve_effective_linker_with_source_and_workspace(
+                    None,
+                    &jest_pkg,
+                    &empty_cfg(),
+                    false,
+                )
+                .unwrap();
+                assert_eq!(mode, LinkerMode::Hoisted);
+                assert_eq!(source, LinkerModeSource::ReactNativeAutoDetected);
+
+                let (ws_mode, ws_source) = resolve_effective_linker_with_source_and_workspace(
+                    None,
+                    &jest_pkg,
+                    &empty_cfg(),
+                    true,
+                )
+                .unwrap();
+                assert_eq!(ws_mode, LinkerMode::Hoisted);
+                assert_eq!(ws_source, LinkerModeSource::ReactNativeAutoDetected);
+            }
+
+            // A script invoking `jest`, `jest.js`, Windows paths, or wrapper/runner
+            // forms also triggers hoisted auto-detection.
+            for script in [
+                "NODE_ENV=test jest --watchAll=false",
+                "NODE_OPTIONS='--experimental-vm-modules' jest --ci",
+                "./node_modules/.bin/jest --watchAll=false",
+                "./node_modules/jest/bin/jest.js --ci",
+                "node ./node_modules/jest/bin/jest.js --ci",
+                "node --experimental-vm-modules ./node_modules/jest/bin/jest.js --ci",
+                r".\node_modules\.bin\jest.cmd --ci",
+                r"node_modules\.bin\jest",
+                r#"node ".\node_modules\jest\bin\jest.js" --ci"#,
+                "npx jest --watchAll=false",
+                "npx jest@29 --watchAll=false",
+                "npx -w app jest --ci",
+                "lpx jest --ci",
+                "lpm exec jest -- --ci",
+                "lpm -r exec jest --ci",
+                "lpm exec --env staging jest",
+                "lpm run --filter-prod app jest",
+                "npm exec -w app jest --ci",
+                "pnpm --filter app exec jest",
+                "pnpm -r jest --ci",
+                "pnpm -w jest",
+                "pnpm -r exec cross-env NODE_ENV=test jest --ci",
+                "pnpm -r exec node ./node_modules/jest/bin/jest.js",
+                "pnpm -w exec node node_modules/jest/bin/jest.js --ci",
+                "pnpm --parallel -r exec npx jest",
+                "pnpm -c exec node node_modules/jest/bin/jest.js",
+                "bun jest",
+                "bun --bun jest",
+                "bun --filter app jest",
+                "yarn run jest",
+                "yarn workspace app jest",
+                "yarn node --experimental-vm-modules $(yarn bin jest)",
+                "yarn node --experimental-vm-modules \"$(yarn bin jest)\"",
+                "yarn node --experimental-vm-modules `yarn bin jest`",
+                "$(yarn bin jest) --ci",
+                "$(echo \"(\") && jest",
+                "echo `jest --listTests`",
+                "echo $(jest --listTests)",
+                r#"echo $(printf \"hello\") && jest"#,
+                "env -u FOO jest --ci",
+                "dotenv -e .env -- jest --ci",
+                "env-cmd -f .env jest --ci",
+                "cross-env-shell NODE_ENV=test \"jest --ci\"",
+                "cross-env-shell NODE_ENV=test jest --ci",
+                "nyc jest",
+                "c8 jest",
+                "time jest",
+                "concurrently \"jest --watch\" \"tsc --watch\"",
+            ] {
+                let mut script_jest_pkg = PackageJson::default();
+                script_jest_pkg
+                    .dependencies
+                    .insert(dep.to_string(), "1.0.0".to_string());
+                script_jest_pkg
+                    .scripts
+                    .insert("test".to_string(), script.to_string());
+                let (mode, source) = resolve_effective_linker_with_source_and_workspace(
+                    None,
+                    &script_jest_pkg,
+                    &empty_cfg(),
+                    true,
+                )
+                .unwrap();
+                assert_eq!(
+                    mode,
+                    LinkerMode::Hoisted,
+                    "script `{script}` must detect jest"
+                );
+                assert_eq!(source, LinkerModeSource::ReactNativeAutoDetected);
+            }
+
+            // A top-level `"jest"` configuration object in package.json also triggers hoisted auto-detection.
+            let jest_config_pkg: PackageJson = serde_json::from_str(&format!(
+                r#"{{"dependencies":{{"{dep}":"1.0.0"}},"jest":{{"preset":"jest-expo"}}}}"#
+            ))
+            .unwrap();
+            assert!(package_uses_jest(&jest_config_pkg));
+            assert!(package_auto_hoists_for_react_native(&jest_config_pkg, None));
+            let (cfg_mode, cfg_source) = resolve_effective_linker_with_source_and_workspace(
+                None,
+                &jest_config_pkg,
+                &empty_cfg(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(cfg_mode, LinkerMode::Hoisted);
+            assert_eq!(cfg_source, LinkerModeSource::ReactNativeAutoDetected);
+
+            // Workspace-root Jest dependency applies to RN/Expo members.
+            let mut ws_root_with_jest = PackageJson::default();
+            ws_root_with_jest
+                .dev_dependencies
+                .insert("jest".to_string(), "29.0.0".to_string());
+            let (inherited_mode, inherited_source) =
+                resolve_effective_linker_with_source_and_workspace_root(
+                    None,
+                    &no_jest_pkg,
+                    Some(&ws_root_with_jest),
+                    &empty_cfg(),
+                    true,
+                )
+                .unwrap();
+            assert_eq!(inherited_mode, LinkerMode::Hoisted);
+            assert_eq!(inherited_source, LinkerModeSource::ReactNativeAutoDetected);
 
             // Explicit CLI or package.json configuration overrides the default.
+            let mut jest_pkg = PackageJson::default();
+            jest_pkg
+                .dependencies
+                .insert(dep.to_string(), "1.0.0".to_string());
+            jest_pkg
+                .dev_dependencies
+                .insert("jest".to_string(), "29.0.0".to_string());
             let (cli_mode, cli_source) = resolve_effective_linker_with_source_and_workspace(
                 Some(LinkerMode::Linked),
-                &pkg,
+                &jest_pkg,
                 &empty_cfg(),
                 false,
             )
@@ -1793,7 +2582,7 @@ mod tests {
             assert_eq!(cli_source, LinkerModeSource::CliFlag);
 
             let explicit_pkg: PackageJson = serde_json::from_str(&format!(
-                r#"{{"dependencies":{{"{dep}":"1.0.0"}},"lpm":{{"linker":"isolated"}}}}"#
+                r#"{{"dependencies":{{"{dep}":"1.0.0"}},"devDependencies":{{"jest":"29.0.0"}},"lpm":{{"linker":"isolated"}}}}"#
             ))
             .unwrap();
             let (pkg_mode, pkg_source) = resolve_effective_linker_with_source_and_workspace(

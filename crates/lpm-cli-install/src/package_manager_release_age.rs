@@ -25,6 +25,29 @@ pub struct PackageManagerReleaseAge {
     pub setting: &'static str,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WarningMode {
+    Styled,
+    Tracing,
+    Silent,
+}
+
+impl WarningMode {
+    fn from_json_output(json_output: bool) -> Self {
+        if json_output {
+            Self::Tracing
+        } else {
+            Self::Styled
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PackageManagerReleaseAgeRead {
+    pub age: Option<PackageManagerReleaseAge>,
+    pub had_warning: bool,
+}
+
 /// The longer wait of the ones npm and pnpm are configured with for the
 /// project, or `None` when neither is. With both, only a package that both
 /// exclude skips it.
@@ -37,14 +60,15 @@ pub fn read(
     json_output: bool,
 ) -> Option<PackageManagerReleaseAge> {
     struct OfWorkspace(Option<PackageManagerReleaseAge>);
+    let mode = WarningMode::from_json_output(json_output);
     let workspace = crate::workspace_discovery_cache::active_workspace(project_dir)
         .filter(|workspace| workspace_root.unwrap_or(project_dir) == workspace.root);
     let Some(workspace) = workspace else {
-        return read_files(project_dir, workspace_root, json_output);
+        return read_files(project_dir, workspace_root, mode).age;
     };
     // The members follow the root's settings.
     let read = || {
-        let found = read_files(&workspace.root, None, json_output);
+        let found = read_files(&workspace.root, None, mode).age;
         Ok::<_, std::convert::Infallible>(OfWorkspace(found))
     };
     match crate::workspace_discovery_cache::memoized(&workspace, read) {
@@ -53,12 +77,27 @@ pub fn read(
     }
 }
 
+/// Silent read-only probe used by pre-authorization fast paths: emits neither
+/// styled warnings nor `tracing::warn!`, does not populate the once-only
+/// warning deduplication table, and reports whether full resolution would
+/// have emitted a warning.
+pub(crate) fn peek_silent(
+    project_dir: &Path,
+    workspace_root: Option<&Path>,
+) -> PackageManagerReleaseAgeRead {
+    read_files(project_dir, workspace_root, WarningMode::Silent)
+}
+
 fn read_files(
     project_dir: &Path,
     workspace_root: Option<&Path>,
-    json_output: bool,
-) -> Option<PackageManagerReleaseAge> {
-    let warn = |message: String| warn_once(message, json_output);
+    mode: WarningMode,
+) -> PackageManagerReleaseAgeRead {
+    let mut had_warning = false;
+    let mut warn = |message: String| {
+        had_warning = true;
+        emit_warning(message, mode);
+    };
     let [
         npm_days,
         npm_exclude,
@@ -97,7 +136,7 @@ fn read_files(
             npmrc_strict.unwrap_or(true),
         ),
     };
-    [
+    let age = [
         (
             "npm's min-release-age",
             "days",
@@ -148,7 +187,8 @@ fn read_files(
             strict,
             ..longer
         }
-    })
+    });
+    PackageManagerReleaseAgeRead { age, had_warning }
 }
 
 fn parse_age(value: &str, unit_secs: f64) -> Option<u64> {
@@ -227,27 +267,46 @@ pub fn announce(setting: &str, secs: u64) {
         "New releases wait {} before they install ({setting})",
         crate::release_age_config::describe_minimum_release_age(secs)
     );
-    if first_time(&message) {
+    if first_time(WarningChannel::Styled, &message) {
         crate::install_ui::phase_untrusted(&message);
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum WarningChannel {
+    Tracing,
+    Styled,
+}
+
 /// An install resolves its release age more than once, and each member of a
 /// workspace does.
-fn warn_once(message: String, json_output: bool) {
-    if json_output {
-        tracing::warn!("{message}");
-    } else if first_time(&message) {
-        crate::install_ui::warn_untrusted(&message);
+fn emit_warning(message: String, mode: WarningMode) {
+    match mode {
+        WarningMode::Silent => {}
+        WarningMode::Tracing => {
+            if first_time(WarningChannel::Tracing, &message) {
+                tracing::warn!("{message}");
+            }
+        }
+        WarningMode::Styled => {
+            if first_time(WarningChannel::Styled, &message) {
+                crate::install_ui::warn_untrusted(&message);
+            }
+        }
     }
 }
 
-fn first_time(message: &str) -> bool {
-    static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-    SEEN.lock()
+fn seen_warnings() -> &'static Mutex<Option<HashSet<(WarningChannel, String)>>> {
+    static SEEN: Mutex<Option<HashSet<(WarningChannel, String)>>> = Mutex::new(None);
+    &SEEN
+}
+
+fn first_time(channel: WarningChannel, message: &str) -> bool {
+    seen_warnings()
+        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_or_insert_with(HashSet::new)
-        .insert(message.to_string())
+        .insert((channel, message.to_string()))
 }
 
 #[cfg(test)]
@@ -387,5 +446,82 @@ mod tests {
         let inherited = read(inherited_dir.path(), None, false).expect("release age should parse");
         assert_eq!(inherited.secs, 1440 * 60);
         assert_eq!(inherited.exclude, vec!["lodash".to_string()]);
+    }
+
+    #[test]
+    fn malformed_npmrc_min_release_age_silent_peek_emits_no_warning_and_json_warns_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct WarnCounter(Arc<AtomicUsize>);
+        impl tracing::Subscriber for WarnCounter {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() <= tracing::Level::WARN
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        static TRACING_WARN_TEST_GUARD: Mutex<()> = Mutex::new(());
+        let _guard = TRACING_WARN_TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(seen) = seen_warnings()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            seen.retain(|(channel, _)| *channel != WarningChannel::Tracing);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(dir.path().join(".npmrc"), "min-release-age=7d\n").unwrap();
+
+        let count = Arc::new(AtomicUsize::new(0));
+        tracing::subscriber::with_default(WarnCounter(Arc::clone(&count)), || {
+            let peeked = peek_silent(dir.path(), None);
+            assert!(peeked.age.is_none());
+            assert!(
+                peeked.had_warning,
+                "silent peek must report that full resolution would warn"
+            );
+            assert_eq!(
+                count.load(Ordering::SeqCst),
+                0,
+                "silent peek must emit neither tracing::warn nor styled warnings"
+            );
+
+            assert!(read(dir.path(), None, true).is_none());
+            assert_eq!(
+                count.load(Ordering::SeqCst),
+                1,
+                "first json read must emit exactly one tracing warning"
+            );
+            assert!(read(dir.path(), None, true).is_none());
+            assert_eq!(
+                count.load(Ordering::SeqCst),
+                1,
+                "repeated json reads must deduplicate tracing warnings"
+            );
+            assert!(
+                first_time(
+                    WarningChannel::Styled,
+                    "npm's min-release-age is not a number of days, so it is ignored"
+                ),
+                "tracing-mode deduplication must not swallow styled warnings"
+            );
+        });
     }
 }

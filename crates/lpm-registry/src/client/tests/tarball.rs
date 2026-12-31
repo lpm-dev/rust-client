@@ -2005,11 +2005,11 @@ fn adaptive_in_memory_tarball_tiers_follow_host_memory_limit() {
         crate::client::tarball::effective_in_memory_tarball_budget_bytes_for_memory_limit(Some(
             4 * GIB
         )),
-        24 * 1024 * 1024
+        16 * 1024 * 1024
     );
     assert_eq!(
         crate::client::tarball::effective_in_memory_tarball_budget_bytes_for_memory_limit(None),
-        24 * 1024 * 1024
+        16 * 1024 * 1024
     );
 }
 

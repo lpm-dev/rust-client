@@ -6634,3 +6634,866 @@ fn package_import_method_copy_produces_independent_owner_writable_files_and_deta
         );
     }
 }
+
+#[test]
+fn cached_optional_peer_names_and_has_bin_preserve_hidden_fallback_and_bin_shims() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let build_tgz = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let gz = flate2::write::GzEncoder::new(&mut tar_bytes, flate2::Compression::fast());
+            let mut tar = tar::Builder::new(gz);
+            for (rel, content) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, format!("package/{rel}"), *content)
+                    .unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        tar_bytes
+    };
+
+    let host_tgz = build_tgz(&[
+        (
+            "package.json",
+            br#"{
+                "name": "@acme/host",
+                "version": "1.0.0",
+                "dependencies": { "@acme/sibling": "1.0.0" },
+                "peerDependencies": { "opt-peer": "^1.0.0" },
+                "peerDependenciesMeta": { "opt-peer": { "optional": true } }
+            }"#,
+        ),
+        ("index.js", b"module.exports = 'host';\n"),
+    ]);
+    let sibling_tgz = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"@acme/sibling","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'sibling';\n"),
+    ]);
+    let opt_peer_tgz = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"opt-peer","version":"2.0.0","bin":{"opt-cli":"./cli.js"}}"#,
+        ),
+        ("cli.js", b"#!/usr/bin/env node\n"),
+    ]);
+
+    let (_, host_sri, _) = store.extract_object_from_bytes(&host_tgz, None).unwrap();
+    let (_, sibling_sri, _) = store.extract_object_from_bytes(&sibling_tgz, None).unwrap();
+    let (_, opt_sri, _) = store
+        .extract_object_from_bytes(&opt_peer_tgz, None)
+        .unwrap();
+
+    let host_reused = store.reusable_object(&host_sri).unwrap().unwrap();
+    let sibling_reused = store.reusable_object(&sibling_sri).unwrap().unwrap();
+    let opt_reused = store.reusable_object(&opt_sri).unwrap().unwrap();
+
+    let mut host_target = target("@acme/host", "1.0.0", &host_sri, true);
+    host_target.verified_object_integrity = Some(host_reused.object_integrity);
+    host_target.warm_object_hints = Some(crate::v2::WarmObjectHints {
+        readonly_files: host_reused.readonly_files,
+        clean_package_root: host_reused.clean_package_root,
+        no_optional_peers: host_reused.no_optional_peers,
+        no_lifecycle_scripts: host_reused.no_lifecycle_scripts,
+        source_dir: Some(host_reused.path),
+        published_record_identity: host_reused.published_record_identity,
+        expected_file_count: host_reused.expected_file_count,
+        expected_total_bytes: host_reused.expected_total_bytes,
+    });
+    let mut sibling_target = target("@acme/sibling", "1.0.0", &sibling_sri, false);
+    sibling_target.verified_object_integrity = Some(sibling_reused.object_integrity);
+    let mut opt_target = target("opt-peer", "2.0.0", &opt_sri, true);
+    opt_target.verified_object_integrity = Some(opt_reused.object_integrity);
+    Arc::make_mut(&mut host_target.target)
+        .dependencies
+        .push(LinkDependency::registry("@acme/sibling", "1.0.0"));
+    host_target
+        .dependency_targets
+        .insert("@acme/sibling".to_string(), sibling_target.instance_id);
+
+    let plan = crate::v2::link_v2_prepare_with_authoritative_peer_context(
+        &project,
+        vec![host_target, sibling_target, opt_target],
+        &store,
+        LinkerMode::Linked,
+    )
+    .unwrap();
+    let result = link_packages_v2_with_plan(&project, plan, &store, None).unwrap();
+    assert_eq!(result.bin_linked, 1, "only opt-peer declares a bin shim");
+    assert!(
+        !project
+            .join("node_modules/.lpm/node_modules/opt-peer")
+            .exists(),
+        "unresolved optional peer must be excluded from hidden fallback via cached optional_peer_names"
+    );
+    assert!(
+        project
+            .join("node_modules/.lpm/node_modules/@acme/sibling")
+            .exists(),
+        "sibling scoped dependency must be linked cleanly in hidden fallback"
+    );
+    let host_mat = result
+        .materialized
+        .iter()
+        .find(|m| m.name == "@acme/host")
+        .unwrap();
+    let host_nm = host_mat.destination.parent().unwrap().parent().unwrap();
+    assert!(
+        host_nm.join("@acme/sibling/package.json").exists(),
+        "sibling scoped dep inside @acme/host node_modules must resolve cleanly"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_warm_hardlink_fails_closed_when_package_json_is_made_writable() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let tmp = tempfile::tempdir().unwrap();
+    if lpm_store::v2::linux_dir_supports_reflink(tmp.path()) {
+        return;
+    }
+
+    let store = V2Store::at(tmp.path().join("store")).with_readonly_hardlink_objects(true);
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let mut tar_bytes = Vec::new();
+    {
+        let gz = flate2::write::GzEncoder::new(&mut tar_bytes, flate2::Compression::fast());
+        let mut tar = tar::Builder::new(gz);
+        for (rel, content) in [
+            (
+                "package/package.json",
+                br#"{"name":"tamper-ro","version":"1.0.0"}"#.as_slice(),
+            ),
+            ("package/index.js", b"module.exports = 'safe';\n".as_slice()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, rel, content).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+    let (obj_dir, sri, _) = store.extract_object_from_bytes(&tar_bytes, None).unwrap();
+    std::fs::set_permissions(
+        obj_dir.join("package.json"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let reused = store.reusable_object(&sri).unwrap().unwrap();
+    assert!(!reused.object_integrity.source_known_readonly());
+
+    let mut t = target("tamper-ro", "1.0.0", &sri, true);
+    t.verified_object_integrity = Some(reused.object_integrity);
+    t.warm_object_hints = Some(crate::v2::WarmObjectHints {
+        readonly_files: reused.readonly_files,
+        clean_package_root: reused.clean_package_root,
+        no_optional_peers: reused.no_optional_peers,
+        no_lifecycle_scripts: reused.no_lifecycle_scripts,
+        source_dir: Some(reused.path),
+        published_record_identity: reused.published_record_identity,
+        expected_file_count: reused.expected_file_count,
+        expected_total_bytes: reused.expected_total_bytes,
+    });
+
+    let result = link_packages_v2(&project, vec![t], &store, LinkerMode::Isolated, None).unwrap();
+    let store_meta = std::fs::metadata(obj_dir.join("index.js")).unwrap();
+    let live_meta = std::fs::metadata(result.materialized[0].destination.join("index.js")).unwrap();
+    assert_ne!(
+        (store_meta.dev(), store_meta.ino()),
+        (live_meta.dev(), live_meta.ino()),
+        "writable package.json must fail closed and copy instead of hardlinking store inodes"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_warm_hardlink_copies_writable_nested_file_even_without_anchor_drift() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let tmp = tempfile::tempdir().unwrap();
+    if lpm_store::v2::linux_dir_supports_reflink(tmp.path()) {
+        return;
+    }
+
+    let store = V2Store::at(tmp.path().join("store")).with_readonly_hardlink_objects(true);
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let mut tar_bytes = Vec::new();
+    {
+        let gz = flate2::write::GzEncoder::new(&mut tar_bytes, flate2::Compression::fast());
+        let mut tar = tar::Builder::new(gz);
+        for (rel, content) in [
+            (
+                "package/package.json",
+                br#"{"name":"nested-chmod","version":"1.0.0"}"#.as_slice(),
+            ),
+            (
+                "package/lib/index.js",
+                b"module.exports = 'original-store';\n".as_slice(),
+            ),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, rel, content).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+    let (obj_dir, sri, _) = store.extract_object_from_bytes(&tar_bytes, None).unwrap();
+
+    // Mutate only a nested file's permissions to writable without touching
+    // `package.json` or the object root directory anchors.
+    let store_nested = obj_dir.join("lib/index.js");
+    std::fs::set_permissions(&store_nested, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let reused = store.reusable_object(&sri).unwrap().unwrap();
+    assert!(
+        !reused.object_integrity.source_known_readonly(),
+        "no-drift warm reuse must not claim source_known_readonly"
+    );
+
+    let mut t = target("nested-chmod", "1.0.0", &sri, true);
+    t.verified_object_integrity = Some(reused.object_integrity);
+    t.warm_object_hints = Some(crate::v2::WarmObjectHints {
+        readonly_files: reused.readonly_files,
+        clean_package_root: reused.clean_package_root,
+        no_optional_peers: reused.no_optional_peers,
+        no_lifecycle_scripts: reused.no_lifecycle_scripts,
+        source_dir: Some(reused.path),
+        published_record_identity: reused.published_record_identity,
+        expected_file_count: reused.expected_file_count,
+        expected_total_bytes: reused.expected_total_bytes,
+    });
+
+    let result = link_packages_v2(&project, vec![t], &store, LinkerMode::Isolated, None).unwrap();
+    let live_nested = result.materialized[0].destination.join("lib/index.js");
+    let store_meta = std::fs::metadata(&store_nested).unwrap();
+    let live_meta = std::fs::metadata(&live_nested).unwrap();
+    assert_ne!(
+        (store_meta.dev(), store_meta.ino()),
+        (live_meta.dev(), live_meta.ino()),
+        "writable nested file must be copied privately instead of hardlinked into project"
+    );
+
+    // Editing the linked project file must leave the shared store file untouched.
+    std::fs::write(&live_nested, b"module.exports = 'mutated-in-project';\n").unwrap();
+    assert_eq!(
+        std::fs::read(&store_nested).unwrap(),
+        b"module.exports = 'original-store';\n",
+        "editing a privately copied nested file must not mutate the shared store object"
+    );
+}
+
+#[test]
+fn refresh_links_after_package_mutation_ignores_cached_has_bin_and_optional_peer_hints() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let build_tgz = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let gz = flate2::write::GzEncoder::new(&mut tar_bytes, flate2::Compression::fast());
+            let mut tar = tar::Builder::new(gz);
+            for (rel, content) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, format!("package/{rel}"), *content)
+                    .unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        tar_bytes
+    };
+
+    let tool_tgz = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"mutable-tool","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'tool';\n"),
+    ]);
+    let peer_tgz = build_tgz(&[
+        ("package.json", br#"{"name":"late-peer","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 'peer';\n"),
+    ]);
+    let (_, tool_sri, _) = store.extract_object_from_bytes(&tool_tgz, None).unwrap();
+    let (_, peer_sri, _) = store.extract_object_from_bytes(&peer_tgz, None).unwrap();
+
+    let tool_reused = store.reusable_object(&tool_sri).unwrap().unwrap();
+    assert_eq!(tool_reused.object_integrity.has_bin(), Some(false));
+    assert!(tool_reused.no_optional_peers);
+    let peer_reused = store.reusable_object(&peer_sri).unwrap().unwrap();
+
+    let mut tool_target = target("mutable-tool", "1.0.0", &tool_sri, true);
+    tool_target.verified_object_integrity = Some(tool_reused.object_integrity);
+    tool_target.warm_object_hints = Some(crate::v2::WarmObjectHints {
+        readonly_files: tool_reused.readonly_files,
+        clean_package_root: tool_reused.clean_package_root,
+        no_optional_peers: tool_reused.no_optional_peers,
+        no_lifecycle_scripts: tool_reused.no_lifecycle_scripts,
+        source_dir: Some(tool_reused.path),
+        published_record_identity: tool_reused.published_record_identity,
+        expected_file_count: tool_reused.expected_file_count,
+        expected_total_bytes: tool_reused.expected_total_bytes,
+    });
+    let mut peer_target = target("late-peer", "1.0.0", &peer_sri, false);
+    peer_target.verified_object_integrity = Some(peer_reused.object_integrity);
+
+    let plan = crate::v2::link_v2_prepare_with_authoritative_peer_context(
+        &project,
+        vec![tool_target, peer_target],
+        &store,
+        LinkerMode::Linked,
+    )
+    .unwrap();
+    let mut materialized = Vec::new();
+    for target in &plan.augmented_targets {
+        let (mat, _) = crate::v2::link_v2_one(&plan, target, &store).unwrap();
+        materialized.push(mat);
+    }
+    let finalize = crate::v2::link_v2_finalize(&project, &plan, &store, None).unwrap();
+    assert_eq!(finalize.bin_count, 0);
+    assert!(
+        project
+            .join("node_modules/.lpm/node_modules/late-peer")
+            .exists(),
+        "initially late-peer is visible in hidden fallback"
+    );
+
+    let tool_dir = materialized
+        .iter()
+        .find(|m| m.name == "mutable-tool")
+        .unwrap()
+        .destination
+        .clone();
+    // Simulate a patch or lifecycle script adding both a bin entry and an
+    // optional peer declaration after initial materialization.
+    let pkg_json = tool_dir.join("package.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if std::fs::symlink_metadata(&pkg_json)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o200
+            == 0
+        {
+            let _ = std::fs::remove_file(&pkg_json);
+        }
+    }
+    std::fs::write(
+        &pkg_json,
+        br#"{
+            "name": "mutable-tool",
+            "version": "1.0.0",
+            "bin": { "post-cli": "./cli.js" },
+            "peerDependencies": { "late-peer": "^1.0.0" },
+            "peerDependenciesMeta": { "late-peer": { "optional": true } }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(tool_dir.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+
+    let refreshed_bins =
+        crate::v2::refresh_links_after_package_mutation(&project, &plan, &store).unwrap();
+    assert_eq!(
+        refreshed_bins, 1,
+        "refresh_links_after_package_mutation must re-read package.json and emit the new bin shim"
+    );
+    #[cfg(unix)]
+    assert!(
+        project
+            .join("node_modules/.bin/post-cli")
+            .symlink_metadata()
+            .is_ok(),
+        "post-cli shim must exist after refresh"
+    );
+    assert!(
+        !project
+            .join("node_modules/.lpm/node_modules/late-peer")
+            .exists(),
+        "refresh_links_after_package_mutation must re-read package.json and drop newly declared optional peer from hidden fallback"
+    );
+
+    // Also verify refresh_links_after_mutated_packages ignores stale has_bin=Some(false).
+    std::fs::write(
+        &pkg_json,
+        br#"{
+            "name": "mutable-tool",
+            "version": "1.0.0",
+            "bin": { "post-cli": "./cli.js", "post-cli-2": "./cli.js" }
+        }"#,
+    )
+    .unwrap();
+    let mutated: std::collections::HashSet<&Path> = [tool_dir.as_path()].into_iter().collect();
+    let partial_bins =
+        crate::v2::refresh_links_after_mutated_packages(&project, &plan, &store, &mutated).unwrap();
+    assert_eq!(
+        partial_bins,
+        Some(2),
+        "refresh_links_after_mutated_packages must re-read mutated package.json and emit both bin shims"
+    );
+}
+
+#[test]
+fn package_with_postinstall_adding_bin_retains_shim_across_subsequent_warm_install() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let build_tgz = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let gz = flate2::write::GzEncoder::new(&mut tar_bytes, flate2::Compression::fast());
+            let mut tar = tar::Builder::new(gz);
+            for (rel, content) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, format!("package/{rel}"), *content)
+                    .unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        tar_bytes
+    };
+
+    let tool_tgz = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"postinstall-tool","version":"1.0.0","scripts":{"postinstall":"node gen.js"}}"#,
+        ),
+        ("index.js", b"module.exports = 'tool';\n"),
+    ]);
+    let (_, tool_sri, _) = store.extract_object_from_bytes(&tool_tgz, None).unwrap();
+
+    let make_target = || {
+        let reused = store.reusable_object(&tool_sri).unwrap().unwrap();
+        assert!(
+            !reused.no_lifecycle_scripts,
+            "package with postinstall must not claim no_lifecycle_scripts"
+        );
+        assert_eq!(reused.object_integrity.has_bin(), Some(false));
+        let mut t = target("postinstall-tool", "1.0.0", &tool_sri, true);
+        t.verified_object_integrity = Some(reused.object_integrity);
+        t.warm_object_hints = Some(crate::v2::WarmObjectHints {
+            readonly_files: reused.readonly_files,
+            clean_package_root: reused.clean_package_root,
+            no_optional_peers: reused.no_optional_peers,
+            no_lifecycle_scripts: reused.no_lifecycle_scripts,
+            source_dir: Some(reused.path),
+            published_record_identity: reused.published_record_identity,
+            expected_file_count: reused.expected_file_count,
+            expected_total_bytes: reused.expected_total_bytes,
+        });
+        t
+    };
+
+    // First install: no bin shim yet.
+    let plan1 = crate::v2::link_v2_prepare_with_authoritative_peer_context(
+        &project,
+        vec![make_target()],
+        &store,
+        LinkerMode::Linked,
+    )
+    .unwrap();
+    let (mat1, _) = crate::v2::link_v2_one(&plan1, &plan1.augmented_targets[0], &store).unwrap();
+    let fin1 = crate::v2::link_v2_finalize(&project, &plan1, &store, None).unwrap();
+    assert_eq!(fin1.bin_count, 0);
+
+    // Simulate postinstall mutating package.json to declare a new bin entry.
+    let pkg_json = mat1.destination.join("package.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if std::fs::symlink_metadata(&pkg_json)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o200
+            == 0
+        {
+            let _ = std::fs::remove_file(&pkg_json);
+        }
+    }
+    std::fs::write(
+        &pkg_json,
+        br#"{
+            "name": "postinstall-tool",
+            "version": "1.0.0",
+            "scripts": { "postinstall": "node gen.js" },
+            "bin": { "gen-cli": "./cli.js" }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(mat1.destination.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+
+    let mutated: std::collections::HashSet<&Path> =
+        [mat1.destination.as_path()].into_iter().collect();
+    let refreshed =
+        crate::v2::refresh_links_after_mutated_packages(&project, &plan1, &store, &mutated)
+            .unwrap();
+    assert_eq!(refreshed, Some(1));
+
+    // Subsequent warm install: reusing the link entry must still read the
+    // mutated package.json because the package has lifecycle scripts.
+    let mut plan2 = crate::v2::link_v2_prepare_with_authoritative_peer_context(
+        &project,
+        vec![make_target()],
+        &store,
+        LinkerMode::Linked,
+    )
+    .unwrap();
+    plan2.trust_existing_local_store = true;
+    let _ = crate::v2::link_v2_one(&plan2, &plan2.augmented_targets[0], &store).unwrap();
+    let fin2 = crate::v2::link_v2_finalize(&project, &plan2, &store, None).unwrap();
+    assert_eq!(
+        fin2.bin_count, 1,
+        "warm install must retain bin shim added by postinstall instead of trusting cached has_bin=false"
+    );
+    #[cfg(unix)]
+    assert!(
+        project
+            .join("node_modules/.bin/gen-cli")
+            .symlink_metadata()
+            .is_ok(),
+        "gen-cli shim must survive the subsequent warm install"
+    );
+}
+
+#[test]
+fn refresh_links_after_mutated_packages_updates_hidden_fallback_optional_peer_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let build_tgz = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let gz = flate2::write::GzEncoder::new(&mut tar_bytes, flate2::Compression::fast());
+            let mut tar = tar::Builder::new(gz);
+            for (rel, content) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, format!("package/{rel}"), *content)
+                    .unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        tar_bytes
+    };
+
+    let host_tgz = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"host-pkg","version":"1.0.0","scripts":{"postinstall":"node setup.js"}}"#,
+        ),
+        ("index.js", b"module.exports = 'host';\n"),
+    ]);
+    let peer_tgz = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"late-opt-peer","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'peer';\n"),
+    ]);
+    let (_, host_sri, _) = store.extract_object_from_bytes(&host_tgz, None).unwrap();
+    let (_, peer_sri, _) = store.extract_object_from_bytes(&peer_tgz, None).unwrap();
+
+    let host_reused = store.reusable_object(&host_sri).unwrap().unwrap();
+    let peer_reused = store.reusable_object(&peer_sri).unwrap().unwrap();
+
+    let mut host_target = target("host-pkg", "1.0.0", &host_sri, true);
+    host_target.verified_object_integrity = Some(host_reused.object_integrity);
+    host_target.warm_object_hints = Some(crate::v2::WarmObjectHints {
+        readonly_files: host_reused.readonly_files,
+        clean_package_root: host_reused.clean_package_root,
+        no_optional_peers: host_reused.no_optional_peers,
+        no_lifecycle_scripts: host_reused.no_lifecycle_scripts,
+        source_dir: Some(host_reused.path),
+        published_record_identity: host_reused.published_record_identity,
+        expected_file_count: host_reused.expected_file_count,
+        expected_total_bytes: host_reused.expected_total_bytes,
+    });
+    let mut peer_target = target("late-opt-peer", "1.0.0", &peer_sri, false);
+    peer_target.verified_object_integrity = Some(peer_reused.object_integrity);
+
+    let plan = crate::v2::link_v2_prepare_with_authoritative_peer_context(
+        &project,
+        vec![host_target, peer_target],
+        &store,
+        LinkerMode::Linked,
+    )
+    .unwrap();
+    let mut materialized = Vec::new();
+    for v2t in &plan.augmented_targets {
+        let (mat, _) = crate::v2::link_v2_one(&plan, v2t, &store).unwrap();
+        materialized.push(mat);
+    }
+    let _ = crate::v2::link_v2_finalize(&project, &plan, &store, None).unwrap();
+    assert!(
+        project
+            .join("node_modules/.lpm/node_modules/late-opt-peer")
+            .exists(),
+        "initially late-opt-peer must be exposed in hidden fallback"
+    );
+
+    let host_dir = materialized
+        .iter()
+        .find(|m| m.name == "host-pkg")
+        .unwrap()
+        .destination
+        .clone();
+    let pkg_json = host_dir.join("package.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if std::fs::symlink_metadata(&pkg_json)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o200
+            == 0
+        {
+            let _ = std::fs::remove_file(&pkg_json);
+        }
+    }
+    std::fs::write(
+        &pkg_json,
+        br#"{
+            "name": "host-pkg",
+            "version": "1.0.0",
+            "scripts": { "postinstall": "node setup.js" },
+            "peerDependencies": { "late-opt-peer": "^1.0.0" },
+            "peerDependenciesMeta": { "late-opt-peer": { "optional": true } }
+        }"#,
+    )
+    .unwrap();
+
+    let mutated: std::collections::HashSet<&Path> = [host_dir.as_path()].into_iter().collect();
+    let _ =
+        crate::v2::refresh_links_after_mutated_packages(&project, &plan, &store, &mutated).unwrap();
+    assert!(
+        !project
+            .join("node_modules/.lpm/node_modules/late-opt-peer")
+            .exists(),
+        "refresh_links_after_mutated_packages must refresh hidden fallback so newly declared optional peers are excluded immediately"
+    );
+}
+
+#[test]
+fn refresh_links_after_mutated_packages_preserves_hidden_fallback_when_store_pruning_deferred() {
+    for strict_hoist in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = V2Store::at(tmp.path().join("store"));
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let host_tgz = build_test_tarball(&[
+            (
+                "package.json",
+                br#"{"name":"host-pkg","version":"1.0.0","scripts":{"postinstall":"node setup.js"}}"#,
+            ),
+            ("index.js", b"module.exports = 'host';\n"),
+        ]);
+        let (_, host_sri, _) = store.extract_object_from_bytes(&host_tgz, None).unwrap();
+        let host_reused = store.reusable_object(&host_sri).unwrap().unwrap();
+        let mut host_target = target("host-pkg", "1.0.0", &host_sri, true);
+        host_target.verified_object_integrity = Some(host_reused.object_integrity);
+
+        let plan = crate::v2::link_v2_prepare_with_authoritative_peer_context(
+            &project,
+            vec![host_target],
+            &store,
+            LinkerMode::Linked,
+        )
+        .unwrap()
+        .with_strict_hoist(strict_hoist)
+        .with_deferred_store_pruning(true);
+
+        let mut materialized = Vec::new();
+        for v2t in &plan.augmented_targets {
+            let (mat, _) = crate::v2::link_v2_one(&plan, v2t, &store).unwrap();
+            materialized.push(mat);
+        }
+        let _ = crate::v2::link_v2_finalize(&project, &plan, &store, None).unwrap();
+
+        let hidden_nm = project.join("node_modules/.lpm/node_modules");
+        std::fs::create_dir_all(&hidden_nm).unwrap();
+        let preserved_target = project.join("sibling-target");
+        std::fs::create_dir_all(&preserved_target).unwrap();
+        let preserved_link = hidden_nm.join("sibling-dep");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&preserved_target, &preserved_link).unwrap();
+        #[cfg(windows)]
+        std::fs::create_dir_all(&preserved_link).unwrap();
+
+        let host_dir = materialized
+            .iter()
+            .find(|m| m.name == "host-pkg")
+            .unwrap()
+            .destination
+            .clone();
+        let pkg_json = host_dir.join("package.json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if std::fs::symlink_metadata(&pkg_json)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o200
+                == 0
+            {
+                let _ = std::fs::remove_file(&pkg_json);
+            }
+        }
+        std::fs::write(
+            &pkg_json,
+            br#"{"name":"host-pkg","version":"1.0.0","scripts":{"postinstall":"node setup.js"},"description":"mutated"}"#,
+        )
+        .unwrap();
+
+        let mutated: std::collections::HashSet<&Path> = [host_dir.as_path()].into_iter().collect();
+        let _ = crate::v2::refresh_links_after_mutated_packages(&project, &plan, &store, &mutated)
+            .unwrap();
+        assert!(
+            preserved_link.symlink_metadata().is_ok(),
+            "deferred store pruning must preserve existing hidden-fallback links (strict_hoist={strict_hoist})"
+        );
+    }
+}
+
+#[test]
+fn refresh_links_after_mutated_packages_updates_hidden_fallback_for_mutated_transitive_package() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let root_tgz = build_test_tarball(&[
+        ("package.json", br#"{"name":"root-pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 'root';\n"),
+    ]);
+    let mid_tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"mid-pkg","version":"1.0.0","scripts":{"postinstall":"node setup.js"}}"#,
+        ),
+        ("index.js", b"module.exports = 'mid';\n"),
+    ]);
+    let peer_tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"late-opt-peer","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'peer';\n"),
+    ]);
+
+    let (_, root_sri, _) = store.extract_object_from_bytes(&root_tgz, None).unwrap();
+    let (_, mid_sri, _) = store.extract_object_from_bytes(&mid_tgz, None).unwrap();
+    let (_, peer_sri, _) = store.extract_object_from_bytes(&peer_tgz, None).unwrap();
+
+    let root_reused = store.reusable_object(&root_sri).unwrap().unwrap();
+    let mid_reused = store.reusable_object(&mid_sri).unwrap().unwrap();
+    let peer_reused = store.reusable_object(&peer_sri).unwrap().unwrap();
+
+    let mut root_target = target("root-pkg", "1.0.0", &root_sri, true);
+    root_target.verified_object_integrity = Some(root_reused.object_integrity);
+    let mut mid_target = target("mid-pkg", "1.0.0", &mid_sri, false);
+    mid_target.verified_object_integrity = Some(mid_reused.object_integrity);
+    let mut peer_target = target("late-opt-peer", "1.0.0", &peer_sri, false);
+    peer_target.verified_object_integrity = Some(peer_reused.object_integrity);
+
+    let plan = crate::v2::link_v2_prepare_with_authoritative_peer_context(
+        &project,
+        vec![root_target, mid_target, peer_target],
+        &store,
+        LinkerMode::Linked,
+    )
+    .unwrap();
+    let mut materialized = Vec::new();
+    for v2t in &plan.augmented_targets {
+        let (mat, _) = crate::v2::link_v2_one(&plan, v2t, &store).unwrap();
+        materialized.push(mat);
+    }
+    let _ = crate::v2::link_v2_finalize(&project, &plan, &store, None).unwrap();
+    assert!(
+        project
+            .join("node_modules/.lpm/node_modules/late-opt-peer")
+            .exists(),
+        "initially late-opt-peer must be exposed in hidden fallback"
+    );
+
+    let mid_dir = materialized
+        .iter()
+        .find(|m| m.name == "mid-pkg")
+        .unwrap()
+        .destination
+        .clone();
+    let pkg_json = mid_dir.join("package.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if std::fs::symlink_metadata(&pkg_json)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o200
+            == 0
+        {
+            let _ = std::fs::remove_file(&pkg_json);
+        }
+    }
+    std::fs::write(
+        &pkg_json,
+        br#"{
+            "name": "mid-pkg",
+            "version": "1.0.0",
+            "scripts": { "postinstall": "node setup.js" },
+            "peerDependencies": { "late-opt-peer": "^1.0.0" },
+            "peerDependenciesMeta": { "late-opt-peer": { "optional": true } }
+        }"#,
+    )
+    .unwrap();
+
+    let mutated: std::collections::HashSet<&Path> = [mid_dir.as_path()].into_iter().collect();
+    let bin_count =
+        crate::v2::refresh_links_after_mutated_packages(&project, &plan, &store, &mutated).unwrap();
+    assert_eq!(
+        bin_count, None,
+        "mutating only a transitive package must skip direct .bin rescan"
+    );
+    assert!(
+        !project
+            .join("node_modules/.lpm/node_modules/late-opt-peer")
+            .exists(),
+        "mutating a transitive package must still refresh hidden-fallback optional-peer links"
+    );
+}

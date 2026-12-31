@@ -396,7 +396,10 @@ test("GNU Linux release builds link stripped binaries without BOLT relocations",
       assert.match(lines[0], /^-D warnings --remap-path-prefix=\/work=\/lpm --remap-path-prefix=\/cargo=\/c -Cprofile-generate=\/pgo\/profraw/);
       assert.equal(lines[1], "<unforwarded>");
       const flags = lines[2];
-      assert.match(flags, /^-D warnings --remap-path-prefix=\/work=\/lpm --remap-path-prefix=\/cargo=\/c -Cprofile-use=\/pgo\/merged\.profdata$/);
+      assert.match(
+        flags,
+        /^-D warnings --remap-path-prefix=\/work=\/lpm --remap-path-prefix=\/cargo=\/c -Cprofile-use=\/pgo\/merged\.profdata -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,--symbol-ordering-file=\/pgo\/lpm-linux\.order -C link-arg=-Wl,--no-warn-symbol-ordering$/,
+      );
       assert.doesNotMatch(flags, /-Cstrip=none|--emit-relocs/);
     }
   } finally {

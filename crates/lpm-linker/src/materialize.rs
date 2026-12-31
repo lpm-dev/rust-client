@@ -524,19 +524,29 @@ fn materialize_project_package_dir_windows(
         return Ok(finish_tally());
     }
 
+    const INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS: usize = 12;
+    let mut stack = depth1;
+    while stack.len() < INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS {
+        let Some((s, d)) = stack.pop() else {
+            return Ok(finish_tally());
+        };
+        let kids = process_single_dir_win(&s, &d, cfg, &[])?;
+        stack.extend(kids);
+    }
+
     struct WinDirQueue {
         items: Vec<(PathBuf, PathBuf)>,
         pending: usize,
         err: Option<LpmError>,
     }
-    let init_len = depth1.len();
+    let init_len = stack.len();
     let queue = std::sync::Mutex::new(WinDirQueue {
-        items: depth1,
+        items: stack,
         pending: init_len,
         err: None,
     });
     let cv = std::sync::Condvar::new();
-    let drain_until = |stop_at: usize| {
+    let drain = || {
         struct WinPendingPanicGuard<'a> {
             queue: &'a std::sync::Mutex<WinDirQueue>,
             cv: &'a std::sync::Condvar,
@@ -567,9 +577,6 @@ fn materialize_project_package_dir_windows(
                 loop {
                     if g.err.is_some() || g.pending == 0 {
                         cv.notify_all();
-                        return;
-                    }
-                    if g.items.len() >= stop_at {
                         return;
                     }
                     if let Some(pair) = g.items.pop() {
@@ -617,30 +624,10 @@ fn materialize_project_package_dir_windows(
         }
     };
 
-    const INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS: usize = 12;
-    drain_until(INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS);
-    {
-        let g = queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if g.err.is_some() || g.pending == 0 {
-            drop(g);
-            if let Some(err) = queue
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .err
-            {
-                return Err(err);
-            }
-            return Ok(finish_tally());
-        }
-    }
-
     let desired_helpers = lpm_common::resources::effective_cpu_count()
         .clamp(1, 4)
         .saturating_sub(1);
     let helper_slots = IntraPkgHelperSlots::acquire(desired_helpers);
-    let drain = || drain_until(usize::MAX);
     if helper_slots.count == 0 {
         drain();
     } else {
@@ -946,10 +933,27 @@ fn materialize_project_package_dir_linux(
     fn process_single_dir(
         src_fd: libc::c_int,
         dst_fd: libc::c_int,
+        dst_prefix: Option<&CStr>,
         cfg: WalkCfg<'_>,
         excluded_root_names: &[&str],
     ) -> Result<Vec<CString>, LpmError> {
         let mut child_dirs: Vec<CString> = Vec::new();
+        let mut lazy_copy_dst_fd: Option<OwnedFd> = None;
+        let mut dst_rel_buf = [0u8; 384];
+        let dst_prefix_base_len = match dst_prefix {
+            Some(prefix) => {
+                let bytes = prefix.to_bytes();
+                if bytes.len() + 1 >= dst_rel_buf.len() {
+                    return Err(LpmError::Store(
+                        "relative destination prefix exceeds buffer capacity".to_owned(),
+                    ));
+                }
+                dst_rel_buf[..bytes.len()].copy_from_slice(bytes);
+                dst_rel_buf[bytes.len()] = b'/';
+                bytes.len() + 1
+            }
+            None => 0,
+        };
         GETDENTS_BUF.with(|cell| -> Result<(), LpmError> {
             let mut buf_words = cell.borrow_mut();
             let buf_bytes_len = buf_words.len() * std::mem::size_of::<u64>();
@@ -1047,13 +1051,58 @@ fn materialize_project_package_dir_linux(
                         cached_stat = Some(st);
                     }
 
+                    let mut dst_rel_overflow: Option<CString> = None;
+                    let dst_entry_ptr = if dst_prefix_base_len > 0 {
+                        let needed = dst_prefix_base_len + name_bytes.len() + 1;
+                        if needed <= dst_rel_buf.len() {
+                            dst_rel_buf[dst_prefix_base_len..dst_prefix_base_len + name_bytes.len()]
+                                .copy_from_slice(name_bytes);
+                            dst_rel_buf[dst_prefix_base_len + name_bytes.len()] = 0;
+                            dst_rel_buf.as_ptr().cast::<libc::c_char>()
+                        } else {
+                            let mut v = Vec::with_capacity(needed);
+                            v.extend_from_slice(&dst_rel_buf[..dst_prefix_base_len]);
+                            v.extend_from_slice(name_bytes);
+                            let cs = CString::new(v).map_err(|_| {
+                                LpmError::Store(
+                                    "invalid NUL byte in destination relative path".to_owned(),
+                                )
+                            })?;
+                            dst_rel_overflow.insert(cs).as_ptr()
+                        }
+                    } else {
+                        c_name.as_ptr()
+                    };
+
                     if d_type == libc::DT_DIR {
-                        // SAFETY: `dst_fd` is a live directory fd and `c_name` is NUL-terminated.
-                        let rc = unsafe { libc::mkdirat(dst_fd, c_name.as_ptr(), 0o755) };
+                        // SAFETY: `dst_fd` is a live directory fd and `dst_entry_ptr` is NUL-terminated.
+                        let rc = unsafe { libc::mkdirat(dst_fd, dst_entry_ptr, 0o755) };
                         if rc != 0 {
                             let err = std::io::Error::last_os_error();
                             if err.kind() != std::io::ErrorKind::AlreadyExists {
                                 return Err(err.into());
+                            }
+                            // SAFETY: `dst_fd` is a live directory fd and `dst_entry_ptr` is NUL-terminated.
+                            let verify_fd = unsafe {
+                                libc::openat(
+                                    dst_fd,
+                                    dst_entry_ptr,
+                                    libc::O_RDONLY
+                                        | libc::O_DIRECTORY
+                                        | libc::O_NOFOLLOW
+                                        | libc::O_CLOEXEC,
+                                )
+                            };
+                            if verify_fd < 0 {
+                                let open_err = std::io::Error::last_os_error();
+                                return Err(LpmError::Store(format!(
+                                    "refusing to follow symlink or non-directory at destination: {} ({open_err})",
+                                    String::from_utf8_lossy(name_bytes)
+                                )));
+                            }
+                            // SAFETY: `verify_fd` is a newly opened descriptor owned exclusively here.
+                            unsafe {
+                                libc::close(verify_fd);
                             }
                         }
                         child_dirs.push(c_name.to_owned());
@@ -1097,15 +1146,9 @@ fn materialize_project_package_dir_linux(
                                 })
                             };
                             if can_link {
-                                // SAFETY: both directory fds are live and `c_name` is NUL-terminated.
+                                // SAFETY: both directory fds are live and both names are NUL-terminated.
                                 let rc = unsafe {
-                                    libc::linkat(
-                                        src_fd,
-                                        c_name.as_ptr(),
-                                        dst_fd,
-                                        c_name.as_ptr(),
-                                        0,
-                                    )
+                                    libc::linkat(src_fd, c_name.as_ptr(), dst_fd, dst_entry_ptr, 0)
                                 };
                                 if rc == 0 {
                                     linked = true;
@@ -1118,10 +1161,21 @@ fn materialize_project_package_dir_linux(
                             }
                         }
                         if !linked {
+                            let copy_dst_fd = if let Some(prefix) = dst_prefix {
+                                if lazy_copy_dst_fd.is_none() {
+                                    lazy_copy_dst_fd = Some(open_dir_at_fd(dst_fd, prefix)?);
+                                }
+                                lazy_copy_dst_fd
+                                    .as_ref()
+                                    .expect("opened lazy dst fd")
+                                    .as_raw_fd()
+                            } else {
+                                dst_fd
+                            };
                             let copied_len =
                                 lpm_store::v2::linux_copy_file_at_writable_io_with_reflink(
                                     src_fd,
-                                    dst_fd,
+                                    copy_dst_fd,
                                     c_name,
                                     cfg.warm_source,
                                     Some(cfg.dst_dev),
@@ -1202,11 +1256,53 @@ fn materialize_project_package_dir_linux(
     let depth1 = process_single_dir(
         root_src_fd.as_raw_fd(),
         root_dst_raw_fd,
+        None,
         cfg,
         excluded_root_names,
     )?;
     if depth1.is_empty() {
         return Ok(finish_tally());
+    }
+
+    let root_src_raw_fd = root_src_fd.as_raw_fd();
+    let process_rel_dir = |rel: &CString| -> Result<Vec<CString>, LpmError> {
+        let sfd = open_dir_at_fd(root_src_raw_fd, rel)?;
+        let rel_bytes = rel.as_bytes();
+        let kids = if cfg.use_hardlinks.load(Ordering::Relaxed) && rel_bytes.len() <= 96 {
+            process_single_dir(
+                sfd.as_raw_fd(),
+                root_dst_raw_fd,
+                Some(rel.as_c_str()),
+                cfg,
+                &[],
+            )?
+        } else {
+            let dfd = open_dir_at_fd(root_dst_raw_fd, rel)?;
+            process_single_dir(sfd.as_raw_fd(), dfd.as_raw_fd(), None, cfg, &[])?
+        };
+        let mut kid_rels = Vec::with_capacity(kids.len());
+        for kid in &kids {
+            let kid_bytes = kid.as_bytes();
+            let mut joined = Vec::with_capacity(rel_bytes.len() + 1 + kid_bytes.len());
+            joined.extend_from_slice(rel_bytes);
+            joined.push(b'/');
+            joined.extend_from_slice(kid_bytes);
+            let c_joined = CString::new(joined).map_err(|_| {
+                LpmError::Store("invalid NUL byte in child relative path".to_owned())
+            })?;
+            kid_rels.push(c_joined);
+        }
+        Ok(kid_rels)
+    };
+
+    const INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS: usize = 32;
+    let mut stack = depth1;
+    while stack.len() < INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS {
+        let Some(rel) = stack.pop() else {
+            return Ok(finish_tally());
+        };
+        let kid_rels = process_rel_dir(&rel)?;
+        stack.extend(kid_rels);
     }
 
     // Shared per-directory work queue using paths relative to `root_src_fd` /
@@ -1217,16 +1313,15 @@ fn materialize_project_package_dir_linux(
         pending: usize,
         err: Option<LpmError>,
     }
-    let init_len = depth1.len();
+    let init_len = stack.len();
     let queue = std::sync::Mutex::new(DirQueue {
-        items: depth1,
+        items: stack,
         pending: init_len,
         err: None,
     });
     let cv = std::sync::Condvar::new();
-    let root_src_raw_fd = root_src_fd.as_raw_fd();
 
-    let drain_until = |stop_at: usize| {
+    let drain = || {
         // Guard against panic while `g.pending` counts a popped item so
         // sibling workers and the submitting thread never deadlock in `cv.wait`.
         struct PendingPanicGuard<'a> {
@@ -1261,9 +1356,6 @@ fn materialize_project_package_dir_linux(
                         cv.notify_all();
                         return;
                     }
-                    if g.items.len() >= stop_at {
-                        return;
-                    }
                     if let Some(item) = g.items.pop() {
                         break item;
                     }
@@ -1277,25 +1369,7 @@ fn materialize_project_package_dir_linux(
                 cv: &cv,
                 armed: true,
             };
-            let res = (|| -> Result<Vec<CString>, LpmError> {
-                let sfd = open_dir_at_fd(root_src_raw_fd, &rel)?;
-                let dfd = open_dir_at_fd(root_dst_raw_fd, &rel)?;
-                let kids = process_single_dir(sfd.as_raw_fd(), dfd.as_raw_fd(), cfg, &[])?;
-                let rel_bytes = rel.as_bytes();
-                let mut kid_rels = Vec::with_capacity(kids.len());
-                for kid in &kids {
-                    let kid_bytes = kid.as_bytes();
-                    let mut joined = Vec::with_capacity(rel_bytes.len() + 1 + kid_bytes.len());
-                    joined.extend_from_slice(rel_bytes);
-                    joined.push(b'/');
-                    joined.extend_from_slice(kid_bytes);
-                    let c_joined = CString::new(joined).map_err(|_| {
-                        LpmError::Store("invalid NUL byte in child relative path".to_owned())
-                    })?;
-                    kid_rels.push(c_joined);
-                }
-                Ok(kid_rels)
-            })();
+            let res = process_rel_dir(&rel);
             // Inner lock block so `g` always drops BEFORE `panic_guard` on unwind,
             // preventing self-deadlock on the non-reentrant `std::sync::Mutex`.
             {
@@ -1328,30 +1402,10 @@ fn materialize_project_package_dir_linux(
         }
     };
 
-    const INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS: usize = 32;
-    drain_until(INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS);
-    {
-        let g = queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if g.err.is_some() || g.pending == 0 {
-            drop(g);
-            if let Some(err) = queue
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .err
-            {
-                return Err(err);
-            }
-            return Ok(finish_tally());
-        }
-    }
-
     let desired_helpers = lpm_common::resources::effective_cpu_count()
         .clamp(1, 4)
         .saturating_sub(1);
     let helper_slots = IntraPkgHelperSlots::acquire(desired_helpers);
-    let drain = || drain_until(usize::MAX);
     let helper_res = if helper_slots.count == 0 {
         drain();
         Ok(())
@@ -1947,6 +2001,46 @@ mod tests {
                 .iter()
                 .any(|n| n.starts_with(".lpm-reflink-probe-")),
             "reflink probe must never write into source object dir: {src_names:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_materialize_fails_closed_when_destination_subdir_is_symlink_to_outside() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let outside = dir.path().join("outside");
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(src.join("lib")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        let src_file = src.join("lib/index.js");
+        std::fs::write(&src_file, b"module.exports = 'secret';\n").unwrap();
+        std::fs::set_permissions(&src_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        std::os::unix::fs::symlink(&outside, dst.join("lib")).unwrap();
+
+        let err = materialize_project_package_dir(
+            &src,
+            &dst,
+            true,
+            false,
+            &[],
+            ProjectMaterializeHints {
+                source_known_readonly: true,
+                ..ProjectMaterializeHints::default()
+            },
+        );
+        assert!(
+            err.is_err(),
+            "materialization must fail closed when dst/lib is a symlink to outside"
+        );
+        assert!(
+            !outside.join("index.js").exists(),
+            "materialization must never write or link files through a planted destination subdir symlink"
         );
     }
 }

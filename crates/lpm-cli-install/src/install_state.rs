@@ -423,21 +423,26 @@ pub fn refresh_install_hash_from_snapshot_after_uninstall(
     if recorded_pf != expected_old_pf.as_deref() {
         return Ok(false);
     }
-    let post_file_link_input = collect_file_link_manifest_input(
-        project_dir,
-        post_pkg_content,
-        store_version,
-        LockRootPeerHint::FromContent(post_lock_content),
-    );
-    let new_hash = compute_install_hash_v10_streamed_with_manifests(
-        post_pkg_content,
-        |hasher| hasher.update(post_lock_content.as_bytes()),
-        |hasher| post_file_link_input.feed_to_hasher(hasher),
-        linker_mode,
-        integrity_policy,
-        &platform,
-        context,
-    );
+    let same_content = pre_pkg_content == post_pkg_content && pre_lock_content == post_lock_content;
+    let new_hash = if same_content {
+        expected_old_hash
+    } else {
+        let post_file_link_input = collect_file_link_manifest_input(
+            project_dir,
+            post_pkg_content,
+            store_version,
+            LockRootPeerHint::FromContent(post_lock_content),
+        );
+        compute_install_hash_v10_streamed_with_manifests(
+            post_pkg_content,
+            |hasher| hasher.update(post_lock_content.as_bytes()),
+            |hasher| post_file_link_input.feed_to_hasher(hasher),
+            linker_mode,
+            integrity_policy,
+            &platform,
+            context,
+        )
+    };
     let pkg_path = project_dir.join("package.json");
     let (post_pkg_ns, _) = mtime_ns_and_len(&pkg_path).unwrap_or((0, 0));
     let post_pkg_compact = SyncNoopFileStamp::from_path(&pkg_path)
@@ -445,14 +450,18 @@ pub fn refresh_install_hash_from_snapshot_after_uninstall(
     let (post_lock_ns, _) = mtime_ns_and_len(lockfile_path).unwrap_or((0, 0));
     let post_lock_compact = SyncNoopFileStamp::from_path(lockfile_path)
         .map_or_else(|| "none".to_string(), SyncNoopFileStamp::format_compact);
-    let next_pf = match effective_patched_dependencies_with_base(project_dir, post_pkg_content) {
-        EffectivePatchedDeps::None => None,
-        EffectivePatchedDeps::InvalidManifest => return Ok(false),
-        EffectivePatchedDeps::Entries(entries) => {
-            let Some(hash) = hash_patched_dependencies_with_base(&entries) else {
-                return Ok(false);
-            };
-            Some(hash)
+    let next_pf = if same_content {
+        expected_old_pf
+    } else {
+        match effective_patched_dependencies_with_base(project_dir, post_pkg_content) {
+            EffectivePatchedDeps::None => None,
+            EffectivePatchedDeps::InvalidManifest => return Ok(false),
+            EffectivePatchedDeps::Entries(entries) => {
+                let Some(hash) = hash_patched_dependencies_with_base(&entries) else {
+                    return Ok(false);
+                };
+                Some(hash)
+            }
         }
     };
 
@@ -3421,39 +3430,72 @@ fn check_recorded_install_state(
     let hash_file = project_dir.join(".lpm").join("install-hash");
     let nm = project_dir.join("node_modules");
 
-    // Read lockfile — empty string if missing (hash will mismatch → needs install)
-    let lock_content = if let Some(provider) = lazy_lock_content {
+    let current_hash = if let Some(provider) = lazy_lock_content {
         let Some(content) = provider() else {
             return InstallState {
                 up_to_date: false,
                 hash: None,
             };
         };
-        std::sync::Arc::new(content)
+        let file_link_input = collect_file_link_manifest_input(
+            project_dir,
+            pkg_content,
+            store_version,
+            LockRootPeerHint::FromContent(&content),
+        );
+        compute_install_hash_v10_streamed_with_manifests(
+            pkg_content,
+            |hasher| hasher.update(content.as_bytes()),
+            |hasher| file_link_input.feed_to_hasher(hasher),
+            linker_mode,
+            object_integrity_policy,
+            &platform,
+            hash_context,
+        )
+    } else if let Some(project) = paths.lockfile {
+        let uses_root_peer_providers = !project.lockfile.ambient_peer_installs.is_empty()
+            || project.lockfile.importers.values().any(|s| {
+                s.workspace_root_peer_providers_fingerprint.is_some()
+                    || !s.ambient_peer_installs.is_empty()
+            });
+        let file_link_input = collect_file_link_manifest_input(
+            project_dir,
+            pkg_content,
+            store_version,
+            LockRootPeerHint::Known(uses_root_peer_providers),
+        );
+        compute_install_hash_v10_streamed_with_manifests(
+            pkg_content,
+            |hasher| {
+                let _ = project.lockfile.stream_to_toml(|chunk| {
+                    hasher.update(chunk);
+                });
+            },
+            |hasher| file_link_input.feed_to_hasher(hasher),
+            linker_mode,
+            object_integrity_policy,
+            &platform,
+            hash_context,
+        )
     } else {
-        paths.lockfile.map_or_else(
-            || crate::commands::install::workspace_lockfile::active_lockfile_content(project_dir),
-            |project| std::sync::Arc::new(project.lockfile.to_toml().unwrap_or_default()),
+        let lock_content =
+            crate::commands::install::workspace_lockfile::active_lockfile_content(project_dir);
+        let file_link_input = collect_file_link_manifest_input(
+            project_dir,
+            pkg_content,
+            store_version,
+            LockRootPeerHint::FromContent(&lock_content),
+        );
+        compute_install_hash_v10_streamed_with_manifests(
+            pkg_content,
+            |hasher| hasher.update(lock_content.as_bytes()),
+            |hasher| file_link_input.feed_to_hasher(hasher),
+            linker_mode,
+            object_integrity_policy,
+            &platform,
+            hash_context,
         )
     };
-    // Local directory source manifests participate in freshness. Empty
-    // bytes for projects without local-source deps preserve the common
-    // no-local-source path.
-    let file_link_input = collect_file_link_manifest_input(
-        project_dir,
-        pkg_content,
-        store_version,
-        LockRootPeerHint::FromContent(&lock_content),
-    );
-    let current_hash = compute_install_hash_v10_streamed_with_manifests(
-        pkg_content,
-        |hasher| hasher.update(lock_content.as_bytes()),
-        |hasher| file_link_input.feed_to_hasher(hasher),
-        linker_mode,
-        object_integrity_policy,
-        &platform,
-        hash_context,
-    );
 
     // Validate that package.json parses into the typed PackageJson struct —
     // the same deserialization the full install path uses via read_package_json().

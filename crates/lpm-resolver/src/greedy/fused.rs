@@ -7,10 +7,11 @@ use super::manifest::{
     exact_metadata_fast_path_eligible, fetch_metadata_for_resolver_with_permit,
     fetch_metadata_for_resolver_with_permit_and_exact,
     fetch_metadata_for_resolver_with_trace_detail, fetch_preferred_metadata_for_resolver,
-    fetch_preferred_prefetch_metadata_for_resolver, hydrate_cached_manifest_for_edge,
-    parse_borrowed_fetched_metadata, parse_cached_metadata_for_resolver, parse_fetched_metadata,
-    parse_partial_fetched_metadata, peer_manifest_with_current_tags, publish_direct_base_fact,
-    read_stale_seed_view, reads_public_npm, registry_fetch_error, stale_seed_dependencies,
+    fetch_preferred_prefetch_metadata_for_resolver, fetched_metadata_from_arc,
+    hydrate_cached_manifest_for_edge, parse_borrowed_fetched_metadata,
+    parse_cached_metadata_for_resolver, parse_fetched_metadata, parse_partial_fetched_metadata,
+    peer_manifest_with_current_tags, publish_direct_base_fact, read_stale_seed_view,
+    reads_public_npm, registry_fetch_error, stale_seed_dependencies,
     try_fetch_exact_metadata_for_resolver,
 };
 use super::peer::{
@@ -1626,6 +1627,12 @@ impl MetadataFetchScheduler {
             .await;
             (request, result)
         });
+    }
+
+    fn has_prefetch_for(&self, canonical: &CanonicalKey) -> bool {
+        self.prefetched_ready.contains_key(canonical)
+            || self.stale_prefetched_ready.contains_key(canonical)
+            || self.prefetch_inflight.contains(canonical)
     }
 
     fn abort_unpromoted_prefetches(&mut self) {
@@ -4258,9 +4265,27 @@ pub(super) async fn resolve_fused_pass(
             }
         }
     }
+    struct LocalWaveProbeCandidate {
+        request: MetadataFetchKey,
+        canonical: CanonicalKey,
+        package_name: String,
+        exact_version: Option<String>,
+        exact_is_preferred_only: bool,
+        include_speculation: bool,
+        preferred_range: Option<NpmRange>,
+        defer_foreign_optional: bool,
+        seed_range: Option<NpmRange>,
+        seed_is_direct: bool,
+        query: crate::provider::ProjectionQuery,
+        try_preferred: bool,
+        required_range: Option<NpmRange>,
+    }
+
     let mut peer_prefetch_cursor = 0usize;
     loop {
         let mut worker_batch_candidates: Vec<(CanonicalKey, String)> = Vec::new();
+        let mut local_wave_probes: Vec<LocalWaveProbeCandidate> = Vec::new();
+        let cache_dir_empty_or_missing = client.cache_dir_is_empty_or_missing();
         let edge_drain_started = trace_metadata_fetches.then(Instant::now);
 
         // ── Drain `task_queue` synchronously ─────────────────────
@@ -4279,7 +4304,7 @@ pub(super) async fn resolve_fused_pass(
                 let overrides_match = !state.overrides.is_empty()
                     && state
                         .overrides
-                        .may_match_package(&edge.canonical.to_string());
+                        .may_match_package(edge.canonical.as_canonical_cow().as_ref());
                 let is_direct_edge = super::edge::is_direct_manifest_edge(&edge, &state);
                 let prefer_lowest_edge = super::edge::edge_prefers_lowest(&edge, &state)
                     && edge.range.dist_tag().is_none();
@@ -4452,10 +4477,26 @@ pub(super) async fn resolve_fused_pass(
                     if new_fetch && partial_miss_preferred_range.is_some() {
                         preferred_range_attempted.insert(canonical.clone());
                     }
+                    let targeted_local_range = (exact_version.is_none()
+                        && info_arc.workspace_versions.is_empty()
+                        && !info_arc.has_refused_exact_versions()
+                        && !overrides_match
+                        && !preferred_locked_edge
+                        && !prefer_lowest_edge
+                        && !policy_needs_history
+                        && edge.range.dist_tag().is_none()
+                        && !edge.range.is_fallback()
+                        && exact_metadata_fast_path_eligible(
+                            &client,
+                            &route_table,
+                            &canonical,
+                            &policy,
+                        ))
+                    .then(|| edge.range.clone());
                     let defer_foreign_optional = super::edge::edge_is_optional_in_context(
                         &edge, &state,
                     ) && matches!(&canonical, CanonicalKey::Npm { name } if is_likely_foreign_platform_package(name));
-                    let slot = parked.entry(request).or_default();
+                    let slot = parked.entry(request.clone()).or_default();
                     slot.push(edge);
                     parked_max_depth = parked_max_depth.max(slot.len() as u32);
                     let worker_name = match &canonical {
@@ -4485,16 +4526,79 @@ pub(super) async fn resolve_fused_pass(
                             worker_batch_candidates.push((canonical, worker_name));
                         }
                     } else if new_fetch {
-                        metadata_jobs.enqueue_with_options(
-                            &metadata_dispatch,
-                            canonical,
-                            exact_version,
-                            false,
-                            spec_tx.is_some(),
-                            partial_miss_preferred_range,
-                            defer_foreign_optional,
-                        );
-                        dispatcher_rpc_count += 1;
+                        let local_probe_query = if let CanonicalKey::Npm { name } = &canonical
+                            && !cache_dir_empty_or_missing
+                            && !metadata_dispatch.replayed_failures.contains_key(&request)
+                            && !metadata_jobs.has_prefetch_for(&canonical)
+                            && !policy.release_times_needed_for_package(&canonical)
+                            && !policy.trust_policy_applies_to_package(&canonical)
+                            && client
+                                .public_npm_access(&route_table.route_for_package(name))
+                                .is_some()
+                        {
+                            if let Some(ref version) = exact_version {
+                                NpmVersion::parse(version).ok().map(|parsed| {
+                                    (
+                                        name.clone(),
+                                        crate::provider::ProjectionQuery::Exact { version: parsed },
+                                        false,
+                                        None,
+                                    )
+                                })
+                            } else if let Some(range) = targeted_local_range {
+                                // Try a targeted sparse range read against the fresh
+                                // local `.projection` and merge its matched version(s)
+                                // into the partial entry before escalating to full history.
+                                Some((
+                                    name.clone(),
+                                    crate::provider::ProjectionQuery::Range {
+                                        range: range.clone(),
+                                        prefer_lowest: false,
+                                    },
+                                    false,
+                                    Some(range),
+                                ))
+                            } else {
+                                Some((
+                                    name.clone(),
+                                    crate::provider::ProjectionQuery::Full,
+                                    false,
+                                    None,
+                                ))
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((package_name, query, try_preferred, required_range)) =
+                            local_probe_query
+                        {
+                            local_wave_probes.push(LocalWaveProbeCandidate {
+                                request,
+                                canonical,
+                                package_name,
+                                exact_version,
+                                exact_is_preferred_only: false,
+                                include_speculation: spec_tx.is_some(),
+                                preferred_range: partial_miss_preferred_range,
+                                defer_foreign_optional,
+                                seed_range: None,
+                                seed_is_direct: false,
+                                query,
+                                try_preferred,
+                                required_range,
+                            });
+                        } else {
+                            metadata_jobs.enqueue_with_options(
+                                &metadata_dispatch,
+                                canonical,
+                                exact_version,
+                                false,
+                                spec_tx.is_some(),
+                                partial_miss_preferred_range,
+                                defer_foreign_optional,
+                            );
+                            dispatcher_rpc_count += 1;
+                        }
                     }
                     continue;
                 }
@@ -4661,7 +4765,9 @@ pub(super) async fn resolve_fused_pass(
             // routes keep the existing per-package fetch path.
             let canonical = edge.canonical.clone();
             let overrides_match = !state.overrides.is_empty()
-                && state.overrides.may_match_package(&canonical.to_string());
+                && state
+                    .overrides
+                    .may_match_package(canonical.as_canonical_cow().as_ref());
             let is_direct_edge = super::edge::is_direct_manifest_edge(&edge, &state);
             let prefer_lowest_edge =
                 super::edge::edge_prefers_lowest(&edge, &state) && edge.range.dist_tag().is_none();
@@ -4764,7 +4870,7 @@ pub(super) async fn resolve_fused_pass(
             let seed_is_direct = prefer_lowest_edge;
             let defer_foreign_optional = super::edge::edge_is_optional_in_context(&edge, &state)
                 && matches!(&canonical, CanonicalKey::Npm { name } if is_likely_foreign_platform_package(name));
-            let slot = parked.entry(request).or_default();
+            let slot = parked.entry(request.clone()).or_default();
             slot.push(edge);
             parked_max_depth = parked_max_depth.max(slot.len() as u32);
             if new_fetch {
@@ -4792,32 +4898,294 @@ pub(super) async fn resolve_fused_pass(
                         worker_batch_candidates.push((canonical, name));
                     }
                 } else {
-                    if let Some(seed_range) = &seed_range {
-                        metadata_jobs.seed_stale_closure(
-                            &metadata_dispatch,
-                            &canonical,
+                    let local_probe_query = if let CanonicalKey::Npm { name } = &canonical
+                        && !cache_dir_empty_or_missing
+                        && !metadata_dispatch.replayed_failures.contains_key(&request)
+                        && !metadata_jobs.has_prefetch_for(&canonical)
+                        && !policy.release_times_needed_for_package(&canonical)
+                        && !policy.trust_policy_applies_to_package(&canonical)
+                        && client
+                            .public_npm_access(&route_table.route_for_package(name))
+                            .is_some()
+                    {
+                        if let Some(ref version) = exact_version {
+                            NpmVersion::parse(version).ok().map(|parsed| {
+                                (
+                                    name.clone(),
+                                    crate::provider::ProjectionQuery::Exact { version: parsed },
+                                    false,
+                                    None,
+                                )
+                            })
+                        } else if let Some(ref range) = preferred_range
+                            && range.dist_tag().is_none()
+                            && !range.is_fallback()
+                            && !policy.has_preferred_versions()
+                        {
+                            Some((
+                                name.clone(),
+                                crate::provider::ProjectionQuery::Range {
+                                    range: range.clone(),
+                                    prefer_lowest: false,
+                                },
+                                true,
+                                Some(range.clone()),
+                            ))
+                        } else {
+                            Some((
+                                name.clone(),
+                                crate::provider::ProjectionQuery::Full,
+                                false,
+                                None,
+                            ))
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((package_name, query, try_preferred, required_range)) =
+                        local_probe_query
+                    {
+                        local_wave_probes.push(LocalWaveProbeCandidate {
+                            request,
+                            canonical,
+                            package_name,
+                            exact_version,
+                            exact_is_preferred_only,
+                            include_speculation,
+                            preferred_range,
+                            defer_foreign_optional,
                             seed_range,
                             seed_is_direct,
+                            query,
+                            try_preferred,
+                            required_range,
+                        });
+                    } else {
+                        if let Some(seed_range) = &seed_range {
+                            metadata_jobs.seed_stale_closure(
+                                &metadata_dispatch,
+                                &canonical,
+                                seed_range,
+                                seed_is_direct,
+                                include_speculation,
+                                &state.overrides,
+                            );
+                        }
+                        metadata_jobs.enqueue_with_options(
+                            &metadata_dispatch,
+                            canonical,
+                            exact_version,
+                            exact_is_preferred_only,
                             include_speculation,
-                            &state.overrides,
+                            preferred_range,
+                            defer_foreign_optional,
                         );
+                        dispatcher_rpc_count += 1;
                     }
-                    metadata_jobs.enqueue_with_options(
-                        &metadata_dispatch,
-                        canonical,
-                        exact_version,
-                        exact_is_preferred_only,
-                        include_speculation,
-                        preferred_range,
-                        defer_foreign_optional,
-                    );
-                    dispatcher_rpc_count += 1;
                 }
             }
         }
 
         if let Some(started) = edge_drain_started {
             edge_drain_ns = edge_drain_ns.saturating_add(duration_ns(started.elapsed()));
+        }
+
+        // Wave-batched warm local `.projection` probe: checks fresh local disk
+        // projections in coarse blocking chunks without acquiring HTTP permits
+        // or spawning per-package tasks. Genuine misses fall through cleanly to
+        // `metadata_jobs` with stale-cache seeding intact.
+        if !local_wave_probes.is_empty() {
+            let probe_started = trace_metadata_fetches.then(Instant::now);
+            let probe_routes: Vec<_> = local_wave_probes
+                .iter()
+                .map(|candidate| route_table.route_for_package(&candidate.package_name))
+                .collect();
+            let probe_requests = local_wave_probes
+                .iter()
+                .zip(probe_routes.iter())
+                .map(|(candidate, route)| {
+                    let access = client
+                        .public_npm_access(route)
+                        .expect("local wave probe candidate verified public npm access");
+                    let (preferred_range_raw, preferred_accepts_latest) = if candidate.try_preferred
+                    {
+                        if let Some(ref range) = candidate.required_range {
+                            let candidate_range = range.clone();
+                            let range_allows_prerelease = candidate_range.raw().contains('-')
+                                || candidate_range.is_fallback()
+                                || candidate_range
+                                    .exact_version_ref()
+                                    .is_some_and(NpmVersion::is_prerelease);
+                            (
+                                range.dist_tag().is_none().then(|| range.raw().to_owned()),
+                                Some(Box::new(move |version: &str| {
+                                    if !range_allows_prerelease
+                                        && version
+                                            .split_once('+')
+                                            .map_or(version, |(core, _)| core)
+                                            .contains('-')
+                                    {
+                                        return false;
+                                    }
+                                    NpmVersion::parse(version)
+                                        .is_ok_and(|parsed| candidate_range.satisfies(&parsed))
+                                })
+                                    as Box<dyn Fn(&str) -> bool + Send>),
+                            )
+                        } else {
+                            (None, None)
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    lpm_registry::LocalProjectionProbeRequest {
+                        name: candidate.package_name.clone(),
+                        access,
+                        exact_version: candidate.exact_version.clone(),
+                        try_preferred: candidate.try_preferred,
+                        preferred_range_raw,
+                        preferred_accepts_latest,
+                        query: candidate.query.clone(),
+                    }
+                })
+                .collect();
+            let probe_results = client
+                .probe_local_projections_batch::<crate::provider::ManifestProjection>(
+                    probe_requests,
+                )
+                .await;
+            let probe_elapsed_ms = probe_started.map_or(0, |s| s.elapsed().as_millis());
+            let mut any_local_hit = false;
+            for (candidate, hit) in local_wave_probes.into_iter().zip(probe_results) {
+                let accepted = hit.and_then(|(projection, is_partial, from_exact_doc)| {
+                    let crate::provider::ManifestProjection {
+                        mut info,
+                        dist_tags,
+                        version_count,
+                    } = projection;
+                    if let Some(ref version) = candidate.exact_version {
+                        if info.version_view(version).is_none()
+                            || info.needs_platform_metadata_for_version(version)
+                        {
+                            return None;
+                        }
+                        if !(info.versions_complete
+                            || is_partial
+                            || (info.tarball_url(version).is_some()
+                                && info.integrity(version).is_some()))
+                        {
+                            return None;
+                        }
+                    } else {
+                        if info.needs_platform_metadata() {
+                            return None;
+                        }
+                        if let Some(ref range) = candidate.required_range {
+                            if !info.versions_complete {
+                                let range_allows_prerelease = range.raw().contains('-')
+                                    || range.is_fallback()
+                                    || range
+                                        .exact_version_ref()
+                                        .is_some_and(NpmVersion::is_prerelease);
+                                let latest_satisfies =
+                                    info.latest_version.as_ref().is_some_and(|latest| {
+                                        info.contains_version(latest)
+                                            && !info.is_version_deprecated(latest)
+                                            && !info.is_version_refused(latest)
+                                            && (range_allows_prerelease || !latest.is_prerelease())
+                                            && range.satisfies(latest)
+                                    });
+                                let matches_range = is_partial
+                                    || info.covered_ranges.contains(range.raw())
+                                    || latest_satisfies;
+                                if !matches_range {
+                                    return None;
+                                }
+                                if info.latest_version.as_ref().is_some_and(|latest| {
+                                    info.contains_version(latest)
+                                        && !info.is_version_deprecated(latest)
+                                }) {
+                                    info.preferred_latest = info.latest_version.clone();
+                                }
+                            }
+                        } else if !info.versions_complete {
+                            return None;
+                        }
+                    }
+                    Some((info, dist_tags, version_count, from_exact_doc))
+                });
+                if let Some((info, dist_tags, version_count, from_exact_doc)) = accepted {
+                    let latest_version = info.latest_version.clone();
+                    let info = Arc::new(info);
+                    let mut fetched = fetched_metadata_from_arc(
+                        latest_version,
+                        dist_tags,
+                        info,
+                        candidate.include_speculation,
+                    );
+                    fetched.shared_fact = Some(Arc::clone(&fetched.info));
+                    if trace_metadata_fetches {
+                        lpm_registry::timing::record_metadata_fetch_detail(
+                            lpm_registry::timing::MetadataFetchDetailRecord {
+                                package: candidate.package_name,
+                                route: if from_exact_doc || candidate.exact_version.is_some() {
+                                    "npm_direct_version_doc"
+                                } else {
+                                    "npm_direct"
+                                },
+                                total_ms: probe_elapsed_ms,
+                                cache_read_ms: probe_elapsed_ms,
+                                version_count,
+                                cache_hit: true,
+                                projection_hit: true,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    ordered_metadata.queue_tracked(candidate.request, Ok(fetched))?;
+                    any_local_hit = true;
+                } else {
+                    if let Some(seed_range) = &candidate.seed_range {
+                        metadata_jobs.seed_stale_closure(
+                            &metadata_dispatch,
+                            &candidate.canonical,
+                            seed_range,
+                            candidate.seed_is_direct,
+                            candidate.include_speculation,
+                            &state.overrides,
+                        );
+                    }
+                    metadata_jobs.enqueue_with_options(
+                        &metadata_dispatch,
+                        candidate.canonical,
+                        candidate.exact_version,
+                        candidate.exact_is_preferred_only,
+                        candidate.include_speculation,
+                        candidate.preferred_range,
+                        candidate.defer_foreign_optional,
+                    );
+                    dispatcher_rpc_count += 1;
+                }
+            }
+            if any_local_hit {
+                let mut completion = MetadataFetchCompletion {
+                    shared_cache: &shared_cache,
+                    shared_fact_cache: shared_fact_cache.as_ref(),
+                    route_table: &route_table,
+                    client: &client,
+                    counted_metadata_edge_misses: counted_metadata_edge_misses.as_mut(),
+                    trace_metadata_fetches,
+                    spec_tx: spec_tx.as_ref(),
+                    tarball_dispatched_count: &mut tarball_dispatched_count,
+                    parked: &mut parked,
+                    state: &mut state,
+                    pending_root_constraints: &mut pending_root_constraints,
+                };
+                ordered_metadata.commit_ready(&mut completion)?;
+                if worker_batch_candidates.is_empty() && !state.task_queue.is_empty() {
+                    continue;
+                }
+            }
         }
 
         if !worker_batch_candidates.is_empty() {
@@ -7666,5 +8034,431 @@ mod metadata_timeline_bound_tests {
             "expected /multi/3.0.0 to run after /multi/2.1.0 403s, got order: {observed_order:?}"
         );
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn second_range_miss_merges_targeted_local_projection_without_full_history_decode() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let mut multi_versions = serde_json::Map::new();
+        for minor in 0..120u64 {
+            let ver = format!("1.{minor}.0");
+            multi_versions.insert(
+                ver.clone(),
+                serde_json::json!({
+                    "name": "mega-multi",
+                    "version": ver,
+                    "dependencies": {},
+                    "dist": {
+                        "tarball": format!("{}/mega-multi/-/mega-multi-1.{minor}.0.tgz", server.uri()),
+                        "integrity": format!("sha512-mega1-{minor}-padding-bytes-for-sparse-projection")
+                    }
+                }),
+            );
+        }
+        for minor in 0..20u64 {
+            let ver = format!("2.{minor}.0");
+            multi_versions.insert(
+                ver.clone(),
+                serde_json::json!({
+                    "name": "mega-multi",
+                    "version": ver,
+                    "dependencies": {},
+                    "dist": {
+                        "tarball": format!("{}/mega-multi/-/mega-multi-2.{minor}.0.tgz", server.uri()),
+                        "integrity": format!("sha512-mega2-{minor}-padding-bytes-for-sparse-projection")
+                    }
+                }),
+            );
+        }
+
+        // First install warms the disk cache + `.projection` for `mega-multi` and `consumer-old`.
+        Mock::given(method("GET"))
+            .and(path("/mega-multi"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "mega-multi",
+                "dist-tags": { "latest": "2.19.0" },
+                "versions": multi_versions
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/mega-multi/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "mega-multi",
+                "version": "2.19.0",
+                "dependencies": {},
+                "dist": {
+                    "tarball": format!("{}/mega-multi/-/mega-multi-2.19.0.tgz", server.uri()),
+                    "integrity": "sha512-mega2-19-padding-bytes-for-sparse-projection"
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/consumer-old"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "consumer-old",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": {
+                        "name": "consumer-old",
+                        "version": "1.0.0",
+                        "dependencies": {
+                            "mega-multi": "^1.50.0"
+                        },
+                        "dist": {
+                            "tarball": format!("{}/consumer-old/-/consumer-old-1.0.0.tgz", server.uri()),
+                            "integrity": "sha512-consumer-old-100"
+                        }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/consumer-old/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "consumer-old",
+                "version": "1.0.0",
+                "dependencies": {
+                    "mega-multi": "^1.50.0"
+                },
+                "dist": {
+                    "tarball": format!("{}/consumer-old/-/consumer-old-1.0.0.tgz", server.uri()),
+                    "integrity": "sha512-consumer-old-100"
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let route_table = RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+        let warm_client = Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(Some(cache_dir.path().to_path_buf())),
+        );
+        // Prime the complete `.projection` for `mega-multi` and `consumer-old`.
+        let _ = resolve_greedy_fused_with_cache_options_and_policy(
+            Arc::clone(&warm_client),
+            HashMap::from([
+                ("mega-multi".to_string(), "^1.50.0".to_string()),
+                ("consumer-old".to_string(), "^1.0.0".to_string()),
+            ]),
+            OverrideSet::empty(),
+            route_table.clone(),
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            false,
+            true,
+            ResolverPolicy::default(),
+        )
+        .await
+        .expect("cold priming resolution should succeed");
+        warm_client.flush_pending_cache_writes().await;
+
+        // Second resolve uses a brand-new client pointing at the same warm cache
+        // directory after resetting the mock server so any network fallback fails.
+        let client = Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(Some(cache_dir.path().to_path_buf())),
+        );
+        server.reset().await;
+
+        let resolved = resolve_greedy_fused_with_cache_options_and_policy(
+            client,
+            HashMap::from([
+                ("mega-multi".to_string(), "^2.0.0".to_string()),
+                ("consumer-old".to_string(), "^1.0.0".to_string()),
+            ]),
+            OverrideSet::empty(),
+            route_table,
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            false,
+            true,
+            ResolverPolicy::default(),
+        )
+        .await
+        .expect("warm resolution with 2nd-range miss must succeed purely from local projections");
+
+        let mut mega_versions: Vec<String> = resolved
+            .packages
+            .iter()
+            .filter(|p| p.package.canonical_name() == "mega-multi")
+            .map(|p| p.version.to_string())
+            .collect();
+        mega_versions.sort();
+        assert_eq!(mega_versions, vec!["1.119.0", "2.19.0"]);
+
+        let mega_info = resolved
+            .cache
+            .get(&CanonicalKey::npm("mega-multi"))
+            .expect("mega-multi must be in resolver cache");
+        assert!(
+            !mega_info.versions_complete,
+            "2nd-range sparse merge must keep partial cache entry instead of decoding all 140 versions"
+        );
+        assert!(
+            mega_info.versions.len() <= 3,
+            "expected <= 3 merged versions in partial cache, got {}",
+            mega_info.versions.len()
+        );
+        assert!(mega_info.covered_ranges.contains("^2.0.0"));
+        assert!(mega_info.covered_ranges.contains("^1.50.0"));
+    }
+
+    #[tokio::test]
+    async fn incomplete_preferred_projection_resolves_newest_matching_version_for_broader_range() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let padding = "x".repeat(4096);
+        let mut versions = serde_json::Map::new();
+        for patch in 0..80u32 {
+            let v = format!("0.1.{patch}");
+            versions.insert(
+                v.clone(),
+                serde_json::json!({
+                    "name": "mega-range",
+                    "version": v,
+                    "description": padding,
+                    "dist": {
+                        "tarball": format!("{}/mega-range/-/mega-range-{v}.tgz", server.uri()),
+                        "integrity": format!("sha512-pad-{patch}")
+                    }
+                }),
+            );
+        }
+        for v in ["1.2.0", "1.2.5", "1.9.0", "2.0.0"] {
+            versions.insert(
+                v.to_string(),
+                serde_json::json!({
+                    "name": "mega-range",
+                    "version": v,
+                    "dist": {
+                        "tarball": format!("{}/mega-range/-/mega-range-{v}.tgz", server.uri()),
+                        "integrity": format!("sha512-mega-{v}")
+                    }
+                }),
+            );
+        }
+        let packument = serde_json::json!({
+            "name": "mega-range",
+            "dist-tags": { "latest": "2.0.0" },
+            "versions": versions
+        });
+        assert!(
+            packument.to_string().len() > 256 * 1024,
+            "packument must exceed the 256 KiB preferred-cache threshold"
+        );
+        Mock::given(method("GET"))
+            .and(path("/mega-range"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(packument))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/mega-range/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "mega-range",
+                "version": "2.0.0",
+                "dist": {
+                    "tarball": format!("{}/mega-range/-/mega-range-2.0.0.tgz", server.uri()),
+                    "integrity": "sha512-mega-2.0.0"
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let route_table = RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+        let warm_client = Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(Some(cache_dir.path().to_path_buf())),
+        );
+        let primed = resolve_greedy_fused_with_cache_options_and_policy(
+            Arc::clone(&warm_client),
+            HashMap::from([("mega-range".to_string(), "~1.2.0".to_string())]),
+            OverrideSet::empty(),
+            route_table.clone(),
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            false,
+            true,
+            ResolverPolicy::default(),
+        )
+        .await
+        .expect("priming resolution with ~1.2.0 should succeed");
+        warm_client.flush_pending_cache_writes().await;
+        assert_eq!(primed.packages[0].version.to_string(), "1.2.5");
+
+        let next_client = Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(Some(cache_dir.path().to_path_buf())),
+        );
+        let resolved = resolve_greedy_fused_with_cache_options_and_policy(
+            next_client,
+            HashMap::from([("mega-range".to_string(), "^1.0.0".to_string())]),
+            OverrideSet::empty(),
+            route_table,
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            false,
+            true,
+            ResolverPolicy::default(),
+        )
+        .await
+        .expect("broader ^1.0.0 resolution must succeed");
+        assert_eq!(
+            resolved.packages[0].version.to_string(),
+            "1.9.0",
+            "must resolve 1.9.0 rather than stale 1.2.5 from incomplete preferred projection"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_cached_exact_version_resolution_never_binds_stale_integrity_to_revalidated_projection()
+     {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let mount_exact = |integrity: &'static str| {
+            Mock::given(method("GET"))
+                .and(path("/exact-reval/1.0.0"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "name": "exact-reval",
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": format!("{}/exact-reval/-/exact-reval-1.0.0.tgz", server.uri()),
+                        "integrity": integrity
+                    }
+                })))
+        };
+        mount_exact("sha512-old-integrity").mount(&server).await;
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let route_table = RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+
+        let client_a = Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(Some(cache_dir.path().to_path_buf()))
+                .clone_with_metadata_memory_cache(),
+        );
+        let first = resolve_greedy_fused_with_cache_options_and_policy(
+            Arc::clone(&client_a),
+            HashMap::from([("exact-reval".to_string(), "1.0.0".to_string())]),
+            OverrideSet::empty(),
+            route_table.clone(),
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            false,
+            true,
+            ResolverPolicy::default(),
+        )
+        .await
+        .expect("client A initial resolve should succeed");
+        client_a.flush_pending_cache_writes().await;
+        assert_eq!(
+            first.packages[0].integrity.as_deref(),
+            Some("sha512-old-integrity")
+        );
+
+        // Server now serves updated integrity; client B force-revalidates on disk.
+        server.reset().await;
+        mount_exact("sha512-new-integrity").mount(&server).await;
+
+        let client_b = Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(Some(cache_dir.path().to_path_buf()))
+                .with_force_revalidate_metadata(true),
+        );
+        let revalidated = resolve_greedy_fused_with_cache_options_and_policy(
+            Arc::clone(&client_b),
+            HashMap::from([("exact-reval".to_string(), "1.0.0".to_string())]),
+            OverrideSet::empty(),
+            route_table.clone(),
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            false,
+            true,
+            ResolverPolicy::default(),
+        )
+        .await
+        .expect("client B revalidation should succeed");
+        client_b.flush_pending_cache_writes().await;
+        assert_eq!(
+            revalidated.packages[0].integrity.as_deref(),
+            Some("sha512-new-integrity")
+        );
+
+        // Remove the `.projection` written by client B so if client A publishes
+        // from its in-memory hit, it would bind its stale integrity to client B's
+        // on-disk content_id!
+        for entry in std::fs::read_dir(cache_dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.to_string_lossy().contains(".projection") {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+
+        // Client A resolves again from its in-memory cache (still holds old integrity).
+        let _ = resolve_greedy_fused_with_cache_options_and_policy(
+            Arc::clone(&client_a),
+            HashMap::from([("exact-reval".to_string(), "1.0.0".to_string())]),
+            OverrideSet::empty(),
+            route_table.clone(),
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            false,
+            true,
+            ResolverPolicy::default(),
+        )
+        .await
+        .expect("client A memory-cached resolve should succeed");
+        client_a.flush_pending_cache_writes().await;
+
+        // Client C reads from the shared cache dir (offline) and MUST observe new integrity.
+        server.reset().await;
+        let client_c = Arc::new(
+            RegistryClient::new()
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(Some(cache_dir.path().to_path_buf())),
+        );
+        let observed = resolve_greedy_fused_with_cache_options_and_policy(
+            client_c,
+            HashMap::from([("exact-reval".to_string(), "1.0.0".to_string())]),
+            OverrideSet::empty(),
+            route_table,
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            false,
+            true,
+            ResolverPolicy::default(),
+        )
+        .await
+        .expect("client C resolve from warm cache should succeed");
+        assert_eq!(
+            observed.packages[0].integrity.as_deref(),
+            Some("sha512-new-integrity"),
+            "client C must never observe stale integrity bound by client A's in-memory hit"
+        );
     }
 }

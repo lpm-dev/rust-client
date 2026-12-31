@@ -449,7 +449,7 @@ console.log("PRELOAD_OK");
 }
 
 #[tokio::test]
-async fn react_native_project_defaults_to_hoisted_layout_and_announces_it() {
+async fn react_native_project_with_jest_defaults_to_hoisted_layout_and_announces_it() {
     let mock = MockRegistry::start().await;
     mount_npm_pkg(
         &mock,
@@ -470,12 +470,23 @@ async fn react_native_project_defaults_to_hoisted_layout_and_announces_it() {
     )
     .await;
 
-    // 1. Unconfigured React Native project defaults to hoisted and announces it in human mode.
+    mount_npm_pkg(
+        &mock,
+        "jest",
+        "29.7.0",
+        serde_json::json!({}),
+        None,
+        &[("index.js", b"module.exports = {};\n")],
+    )
+    .await;
+
+    // 1. Unconfigured React Native project WITH Jest defaults to hoisted and announces it in human mode.
     let human_project = TempProject::empty(
         r#"{
   "name": "rn-app",
   "version": "1.0.0",
-  "dependencies": { "react-native": "0.79.0" }
+  "dependencies": { "react-native": "0.79.0" },
+  "devDependencies": { "jest": "29.7.0" }
 }"#,
     );
     let human_out = lpm_with_registry(&human_project, &mock.url())
@@ -501,12 +512,13 @@ async fn react_native_project_defaults_to_hoisted_layout_and_announces_it() {
         "hoisted layout must not create a virtual-store node_modules/.lpm directory"
     );
 
-    // 2. `--json` emits structured warning for the hoisted auto-default.
+    // 2. `--json` emits structured warning for the hoisted auto-default when Jest is present.
     let json_project = TempProject::empty(
         r#"{
   "name": "rn-app-json",
   "version": "1.0.0",
-  "dependencies": { "react-native": "0.79.0" }
+  "dependencies": { "react-native": "0.79.0" },
+  "devDependencies": { "jest": "29.7.0" }
 }"#,
     );
     let json_out = lpm_with_registry(&json_project, &mock.url())
@@ -537,12 +549,13 @@ async fn react_native_project_defaults_to_hoisted_layout_and_announces_it() {
     }
     "#);
 
-    // 3. Explicit `--linker=linked` prints the exact `transformIgnorePatterns` guidance line.
+    // 3. Explicit `--linker=linked` on a Jest-using RN project prints the exact `transformIgnorePatterns` guidance line.
     let explicit_project = TempProject::empty(
         r#"{
   "name": "rn-app-linked",
   "version": "1.0.0",
-  "dependencies": { "react-native": "0.79.0" }
+  "dependencies": { "react-native": "0.79.0" },
+  "devDependencies": { "jest": "29.7.0" }
 }"#,
     );
     let explicit_out = lpm_with_registry(&explicit_project, &mock.url())
@@ -574,7 +587,8 @@ async fn react_native_project_defaults_to_hoisted_layout_and_announces_it() {
         r#"{
   "name": "rn-app-linked-json",
   "version": "1.0.0",
-  "dependencies": { "react-native": "0.79.0" }
+  "dependencies": { "react-native": "0.79.0" },
+  "devDependencies": { "jest": "29.7.0" }
 }"#,
     );
     let explicit_json_out = lpm_with_registry(&explicit_json_project, &mock.url())
@@ -609,6 +623,922 @@ async fn react_native_project_defaults_to_hoisted_layout_and_announces_it() {
       "message": "This react-native project uses `linked` linker mode. React Native and Expo Jest presets do not recognize `.lpm/` paths by default; add to jest.config.js:\n  transformIgnorePatterns: [\"node_modules/(?!(\\\\.lpm/([^/]+/)?node_modules/)?((jest-)?react-native|@react-native(-community)?)/)\"]"
     }
     "#);
+
+    // 4. Non-Jest React Native project stays in linked mode (virtual store), does not auto-hoist,
+    // and does NOT emit the Jest transformIgnorePatterns hint.
+    let non_jest_project = TempProject::empty(
+        r#"{
+  "name": "rn-app-no-jest",
+  "version": "1.0.0",
+  "dependencies": { "react-native": "0.79.0" }
+}"#,
+    );
+    let non_jest_out = lpm_with_registry(&non_jest_project, &mock.url())
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run non-jest react-native install");
+    assert!(
+        non_jest_out.status.success(),
+        "non-jest react-native install failed:\nstderr: {}",
+        String::from_utf8_lossy(&non_jest_out.stderr)
+    );
+    assert!(
+        non_jest_project.path().join("node_modules/.lpm").is_dir(),
+        "non-Jest React Native project must stay in linked virtual-store layout"
+    );
+    assert!(
+        !non_jest_project
+            .path()
+            .join("node_modules/rn-leaf")
+            .exists(),
+        "non-Jest React Native project must not hoist transitive dependencies to top-level node_modules"
+    );
+    let non_jest_report = parse_json_output(&non_jest_out.stdout);
+    let non_jest_warnings = non_jest_report
+        .get("warning_details")
+        .and_then(serde_json::Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    assert!(
+        !non_jest_warnings
+            .iter()
+            .any(|w| w["code"] == "react_native_hoisted_default"),
+        "non-Jest React Native project must not emit react_native_hoisted_default warning"
+    );
+    assert!(
+        !non_jest_warnings
+            .iter()
+            .any(|w| w["code"] == "react_native_jest_transform_ignore_patterns"),
+        "non-Jest React Native project must not emit the Jest transformIgnorePatterns hint"
+    );
+}
+
+#[tokio::test]
+async fn mixed_linker_expo_workspace_hits_sync_noop_for_jest_and_non_jest_members() {
+    let mock = MockRegistry::start().await;
+    mount_npm_pkg(
+        &mock,
+        "expo-leaf",
+        "1.0.0",
+        serde_json::json!({}),
+        None,
+        &[("index.js", b"module.exports = 'leaf';\n")],
+    )
+    .await;
+    mount_npm_pkg(
+        &mock,
+        "expo",
+        "53.0.0",
+        serde_json::json!({ "expo-leaf": "^1.0.0" }),
+        None,
+        &[("index.js", b"module.exports = 'expo';\n")],
+    )
+    .await;
+    mount_npm_pkg(
+        &mock,
+        "jest-expo",
+        "53.0.0",
+        serde_json::json!({}),
+        None,
+        &[("index.js", b"module.exports = {};\n")],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "mixed-expo-ws",
+  "private": true,
+  "workspaces": ["apps/*"]
+}"#,
+    );
+    project.write_file(
+        "apps/expo-jest/package.json",
+        r#"{
+  "name": "expo-jest",
+  "version": "1.0.0",
+  "dependencies": { "expo": "53.0.0" },
+  "devDependencies": { "jest-expo": "53.0.0" }
+}"#,
+    );
+    project.write_file(
+        "apps/expo-no-jest/package.json",
+        r#"{
+  "name": "expo-no-jest",
+  "version": "1.0.0",
+  "dependencies": { "expo": "53.0.0" }
+}"#,
+    );
+    project.write_file(
+        "apps/expo-no-jest-strict/package.json",
+        r#"{
+  "name": "expo-no-jest-strict",
+  "version": "1.0.0",
+  "dependencies": { "expo": "53.0.0" },
+  "lpm": { "strictHoist": true }
+}"#,
+    );
+    project.write_file(
+        "apps/plain/package.json",
+        r#"{
+  "name": "plain",
+  "version": "1.0.0",
+  "dependencies": { "expo-leaf": "1.0.0" }
+}"#,
+    );
+
+    let first = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run first mixed-linker workspace install");
+    assert!(
+        first.status.success(),
+        "first mixed-linker workspace install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    assert!(
+        project
+            .path()
+            .join("apps/expo-jest/node_modules/expo-leaf")
+            .is_dir(),
+        "Expo+Jest member must auto-hoist transitive deps"
+    );
+    assert!(
+        !project
+            .path()
+            .join("apps/expo-jest/node_modules/.lpm")
+            .exists(),
+        "Expo+Jest member must not use virtual-store layout"
+    );
+    assert!(
+        !project
+            .path()
+            .join("apps/expo-no-jest/node_modules/expo-leaf")
+            .exists(),
+        "Expo-without-Jest member must stay in linked layout"
+    );
+    assert!(
+        !project
+            .path()
+            .join("apps/expo-no-jest-strict/node_modules/expo-leaf")
+            .exists(),
+        "Expo-without-Jest + strictHoist member must stay in linked layout"
+    );
+
+    let sync_noop_raw = project.read_file(".lpm/workspace-sync-noop.json");
+    let sync_noop: serde_json::Value =
+        serde_json::from_str(&sync_noop_raw).expect("parse workspace-sync-noop.json");
+    let targets = sync_noop["targets"].as_array().expect("sync-noop targets");
+    let target_flag = |rel: &str| {
+        targets
+            .iter()
+            .find(|t| t["rel_path"] == rel)
+            .and_then(|t| t.get("react_native_auto_hoisted"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
+    assert!(target_flag("apps/expo-jest"));
+    assert!(!target_flag("apps/expo-no-jest"));
+    assert!(!target_flag("apps/expo-no-jest-strict"));
+    assert!(!target_flag("apps/plain"));
+
+    let second = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run second mixed-linker workspace install");
+    assert!(
+        second.status.success(),
+        "second mixed-linker workspace install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_report = parse_json_output(&second.stdout);
+    assert_eq!(
+        second_report["up_to_date"],
+        serde_json::json!(true),
+        "second install of mixed Expo/Jest workspace must hit sync-noop fast path: {second_report}"
+    );
+}
+
+#[tokio::test]
+async fn consolidated_workspace_warm_replay_emits_engines_node_warnings_in_human_and_json_mode() {
+    let mock = MockRegistry::start().await;
+    let engine_manifest = serde_json::json!({
+        "name": "engine-warn-dep",
+        "version": "1.0.0",
+        "main": "index.js",
+        "engines": { "node": ">=99.0.0" },
+    });
+    let engine_tarball = make_tarball_from_pkg_json(
+        engine_manifest,
+        &[("index.js", b"module.exports = 'future';\n")],
+    );
+    let mut engine_packument = mock.package_metadata("engine-warn-dep", "1.0.0", &engine_tarball);
+    engine_packument["versions"]["1.0.0"]["engines"] = serde_json::json!({ "node": ">=99.0.0" });
+    mock.with_npm_documents(&engine_packument).await;
+    Mock::given(method("GET"))
+        .and(path(MockRegistry::tarball_path("engine-warn-dep", "1.0.0")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(engine_tarball)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(mock.server())
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "engine-warn-ws",
+  "private": true,
+  "workspaces": ["apps/*"],
+  "lpm": { "engineStrict": false }
+}"#,
+    );
+    project.write_file(
+        "apps/a/package.json",
+        r#"{
+  "name": "app-a",
+  "version": "1.0.0",
+  "dependencies": { "engine-warn-dep": "1.0.0" }
+}"#,
+    );
+    project.write_file(
+        "apps/b/package.json",
+        r#"{
+  "name": "app-b",
+  "version": "1.0.0",
+  "dependencies": { "engine-warn-dep": "1.0.0" }
+}"#,
+    );
+
+    // 1. Seed store and lpm.lock via initial install.
+    let seed = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run initial workspace install");
+    assert!(
+        seed.status.success(),
+        "initial install failed:\nstderr: {}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    let seed_report = parse_json_output(&seed.stdout);
+
+    let clear_for_warm_replay = || {
+        for rel in [
+            "node_modules",
+            "apps/a/node_modules",
+            "apps/b/node_modules",
+            ".lpm/install-hash",
+            "apps/a/.lpm/install-hash",
+            "apps/b/.lpm/install-hash",
+            ".lpm/workspace-sync-noop.json",
+        ] {
+            let p = project.path().join(rel);
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else if p.exists() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    };
+
+    // 2. Warm replay in human mode emits engines.node warning on stderr.
+    clear_for_warm_replay();
+    let human_replay = lpm_with_registry(&project, &mock.url())
+        .env("RUST_LOG", "lpm_workspace_replay=debug")
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run human warm replay");
+    let human_stderr = String::from_utf8_lossy(&human_replay.stderr);
+    assert!(
+        human_replay.status.success(),
+        "human warm replay failed:\nstderr: {human_stderr}"
+    );
+    assert!(
+        human_stderr.contains("consolidated_workspace_warm_replay_used"),
+        "human warm replay must use consolidated workspace replay, got:\n{human_stderr}"
+    );
+    assert!(
+        human_stderr.contains("engine-warn-dep@1.0.0") && human_stderr.contains(">=99.0.0"),
+        "consolidated human warm replay must emit engines.node warning, got:\n{human_stderr}"
+    );
+
+    // 3. Warm replay in --json mode emits identical structured engine_mismatch warnings per target.
+    clear_for_warm_replay();
+    let json_replay = lpm_with_registry(&project, &mock.url())
+        .env("RUST_LOG", "lpm_workspace_replay=debug")
+        .args(["--json", "install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run json warm replay");
+    let json_stderr = String::from_utf8_lossy(&json_replay.stderr);
+    assert!(
+        json_replay.status.success(),
+        "json warm replay failed:\nstderr: {json_stderr}"
+    );
+    assert!(
+        json_stderr.contains("consolidated_workspace_warm_replay_used"),
+        "json warm replay must use consolidated workspace replay, got:\n{json_stderr}"
+    );
+    let replay_report = parse_json_output(&json_replay.stdout);
+
+    let extract_target_engine_warnings =
+        |report: &serde_json::Value| -> Vec<(String, Vec<String>)> {
+            let mut out: Vec<(String, Vec<String>)> = report["targets"]
+                .as_array()
+                .expect("workspace report must contain targets")
+                .iter()
+                .map(|t| {
+                    let name = t["name"].as_str().unwrap_or("").to_string();
+                    let details: Vec<String> = t
+                        .get("warning_details")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|w| w["code"] == "engine_mismatch")
+                                .filter_map(|w| w["message"].as_str().map(ToString::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (name, details)
+                })
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+
+    let seed_warnings = extract_target_engine_warnings(&seed_report);
+    let replay_warnings = extract_target_engine_warnings(&replay_report);
+    assert_eq!(
+        replay_warnings, seed_warnings,
+        "consolidated warm replay must emit identical engine_mismatch warnings to serial install"
+    );
+    for member in ["app-a", "app-b"] {
+        let member_warnings = replay_warnings
+            .iter()
+            .find(|(name, _)| name == member)
+            .map_or(&[][..], |(_, w)| w.as_slice());
+        assert!(
+            member_warnings
+                .iter()
+                .any(|m| m.contains("engine-warn-dep@1.0.0") && m.contains(">=99.0.0")),
+            "target {member} must include structured engine_mismatch warning, got: {member_warnings:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn consolidated_workspace_warm_replay_matches_serial_root_engines_warnings_across_filters_and_strict_hoist()
+ {
+    let mock = MockRegistry::start().await;
+    mount_npm_pkg(
+        &mock,
+        "plain-leaf",
+        "1.0.0",
+        serde_json::json!({}),
+        None,
+        &[("index.js", b"module.exports = 'leaf';\n")],
+    )
+    .await;
+
+    let extract_target_engine_warnings =
+        |report: &serde_json::Value| -> Vec<(String, Vec<String>)> {
+            let mut out: Vec<(String, Vec<String>)> = report["targets"]
+                .as_array()
+                .expect("workspace report must contain targets")
+                .iter()
+                .map(|t| {
+                    let name = t["name"].as_str().unwrap_or("").to_string();
+                    let details: Vec<String> = t
+                        .get("warning_details")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|w| w["code"] == "engine_mismatch")
+                                .filter_map(|w| w["message"].as_str().map(ToString::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (name, details)
+                })
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+
+    for strict_hoist in [false, true] {
+        let project = TempProject::empty(&format!(
+            r#"{{
+  "name": "root-engine-ws",
+  "private": true,
+  "workspaces": ["apps/*"],
+  "engines": {{ "node": ">=99.0.0" }},
+  "lpm": {{ "engineStrict": false, "strictHoist": {strict_hoist} }}
+}}"#
+        ));
+        project.write_file(
+            "apps/a/package.json",
+            r#"{
+  "name": "app-a",
+  "version": "1.0.0",
+  "dependencies": { "plain-leaf": "1.0.0" }
+}"#,
+        );
+        project.write_file(
+            "apps/b/package.json",
+            r#"{
+  "name": "app-b",
+  "version": "1.0.0",
+  "dependencies": { "plain-leaf": "1.0.0" }
+}"#,
+        );
+
+        let clear_for_warm_replay = || {
+            for rel in [
+                "node_modules",
+                "apps/a/node_modules",
+                "apps/b/node_modules",
+                ".lpm/install-hash",
+                "apps/a/.lpm/install-hash",
+                "apps/b/.lpm/install-hash",
+                ".lpm/workspace-sync-noop.json",
+            ] {
+                let p = project.path().join(rel);
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else if p.exists() {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        };
+
+        // Seed lockfile and store via serial baseline.
+        let seed_json = lpm_with_registry(&project, &mock.url())
+            .env("LPM_SERIAL_LINK", "1")
+            .args(["--json", "install", "--no-security-summary", "--no-skills"])
+            .output()
+            .expect("seed workspace install");
+        assert!(
+            seed_json.status.success(),
+            "seed install failed (strictHoist={strict_hoist}):\nstderr: {}",
+            String::from_utf8_lossy(&seed_json.stderr)
+        );
+        let serial_all_warnings =
+            extract_target_engine_warnings(&parse_json_output(&seed_json.stdout));
+        assert_eq!(serial_all_warnings.len(), 3);
+        for (name, warnings) in &serial_all_warnings {
+            assert!(
+                warnings
+                    .iter()
+                    .any(|m| m.contains(">=99.0.0") && m.contains("engine-strict disabled")),
+                "serial target {name} must carry root engines warning"
+            );
+        }
+
+        // 1. Consolidated JSON warm replay (all targets) matches serial on EVERY target.
+        clear_for_warm_replay();
+        let replay_all_json = lpm_with_registry(&project, &mock.url())
+            .env("RUST_LOG", "lpm_workspace_replay=debug")
+            .args(["--json", "install", "--no-security-summary", "--no-skills"])
+            .output()
+            .expect("consolidated all-target json replay");
+        assert!(replay_all_json.status.success());
+        let replay_all_json_stderr = String::from_utf8_lossy(&replay_all_json.stderr);
+        assert!(
+            replay_all_json_stderr.contains("consolidated_workspace_warm_replay_used"),
+            "all-target JSON replay must use consolidated workspace replay (strictHoist={strict_hoist}), got:\n{replay_all_json_stderr}"
+        );
+        let replay_all_warnings =
+            extract_target_engine_warnings(&parse_json_output(&replay_all_json.stdout));
+        assert_eq!(
+            replay_all_warnings, serial_all_warnings,
+            "consolidated JSON warm replay must attach root engines warning to every target (strictHoist={strict_hoist})"
+        );
+
+        // 2. Consolidated human warm replay (all targets) prints root engines warning ONCE.
+        clear_for_warm_replay();
+        let replay_all_human = lpm_with_registry(&project, &mock.url())
+            .env("RUST_LOG", "lpm_workspace_replay=debug")
+            .args(["install", "--no-security-summary", "--no-skills"])
+            .output()
+            .expect("consolidated all-target human replay");
+        assert!(replay_all_human.status.success());
+        let human_stderr = String::from_utf8_lossy(&replay_all_human.stderr);
+        assert!(
+            human_stderr.contains("consolidated_workspace_warm_replay_used"),
+            "all-target human replay must use consolidated workspace replay (strictHoist={strict_hoist}), got:\n{human_stderr}"
+        );
+        let all_count = human_stderr.matches("package.json > engines.node").count();
+        assert_eq!(
+            all_count, 1,
+            "consolidated human warm replay must emit root engines warning exactly once (strictHoist={strict_hoist}), got:\n{human_stderr}"
+        );
+
+        // 3. Filtered serial vs consolidated (excluding root) in JSON and human mode.
+        clear_for_warm_replay();
+        let serial_filtered_json = lpm_with_registry(&project, &mock.url())
+            .env("LPM_SERIAL_LINK", "1")
+            .args([
+                "--json",
+                "install",
+                "--filter",
+                "app-*",
+                "--no-security-summary",
+                "--no-skills",
+            ])
+            .output()
+            .expect("serial filtered json replay");
+        assert!(serial_filtered_json.status.success());
+        let serial_filtered_warnings =
+            extract_target_engine_warnings(&parse_json_output(&serial_filtered_json.stdout));
+
+        clear_for_warm_replay();
+        let replay_filtered_json = lpm_with_registry(&project, &mock.url())
+            .env("RUST_LOG", "lpm_workspace_replay=debug")
+            .args([
+                "--json",
+                "install",
+                "--filter",
+                "app-*",
+                "--no-security-summary",
+                "--no-skills",
+            ])
+            .output()
+            .expect("consolidated filtered json replay");
+        assert!(replay_filtered_json.status.success());
+        let replay_filtered_json_stderr = String::from_utf8_lossy(&replay_filtered_json.stderr);
+        assert!(
+            replay_filtered_json_stderr.contains("consolidated_workspace_warm_replay_used"),
+            "filtered JSON replay must use consolidated workspace replay (strictHoist={strict_hoist}), got:\n{replay_filtered_json_stderr}"
+        );
+        let replay_filtered_warnings =
+            extract_target_engine_warnings(&parse_json_output(&replay_filtered_json.stdout));
+        assert_eq!(
+            replay_filtered_warnings, serial_filtered_warnings,
+            "filtered consolidated JSON replay excluding root must attach root engines warning to every selected target (strictHoist={strict_hoist})"
+        );
+        assert_eq!(replay_filtered_warnings.len(), 2);
+
+        clear_for_warm_replay();
+        let replay_filtered_human = lpm_with_registry(&project, &mock.url())
+            .env("RUST_LOG", "lpm_workspace_replay=debug")
+            .args([
+                "install",
+                "--filter",
+                "app-*",
+                "--no-security-summary",
+                "--no-skills",
+            ])
+            .output()
+            .expect("consolidated filtered human replay");
+        assert!(replay_filtered_human.status.success());
+        let filtered_stderr = String::from_utf8_lossy(&replay_filtered_human.stderr);
+        assert!(
+            filtered_stderr.contains("consolidated_workspace_warm_replay_used"),
+            "filtered human replay must use consolidated workspace replay (strictHoist={strict_hoist}), got:\n{filtered_stderr}"
+        );
+        let filtered_count = filtered_stderr
+            .matches("package.json > engines.node")
+            .count();
+        assert_eq!(
+            filtered_count, 1,
+            "filtered consolidated human warm replay excluding root must emit root engines warning once (strictHoist={strict_hoist}), got:\n{filtered_stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn consolidated_workspace_warm_replay_enforces_optional_workspace_peers_and_publish_config_directory_engines()
+ {
+    let mock = MockRegistry::start().await;
+    mount_npm_pkg(
+        &mock,
+        "plain-leaf",
+        "1.0.0",
+        serde_json::json!({}),
+        None,
+        &[("index.js", b"module.exports = 'leaf';\n")],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "member-engine-ws",
+  "private": true,
+  "workspaces": ["packages/*", "apps/*"]
+}"#,
+    );
+    // Optional workspace peer with incompatible engines.node.
+    project.write_file(
+        "packages/peer-future/package.json",
+        r#"{
+  "name": "peer-future",
+  "version": "1.0.0",
+  "engines": { "node": ">=99.0.0" }
+}"#,
+    );
+    // Workspace member whose publishConfig.directory manifest declares incompatible engines.node
+    // while its outer package.json has no engines field.
+    project.write_file(
+        "packages/pub-future/package.json",
+        r#"{
+  "name": "pub-future",
+  "version": "1.0.0",
+  "publishConfig": { "directory": "dist" }
+}"#,
+    );
+    project.write_file(
+        "packages/pub-future/dist/package.json",
+        r#"{
+  "name": "pub-future",
+  "version": "1.0.0",
+  "engines": { "node": ">=99.0.0" }
+}"#,
+    );
+    project.write_file(
+        "apps/a/package.json",
+        r#"{
+  "name": "app-a",
+  "version": "1.0.0",
+  "dependencies": { "plain-leaf": "1.0.0" },
+  "peerDependencies": { "peer-future": "workspace:*" },
+  "peerDependenciesMeta": { "peer-future": { "optional": true } },
+  "optionalDependencies": { "pub-future": "workspace:*" }
+}"#,
+    );
+    project.write_file(
+        "apps/b/package.json",
+        r#"{
+  "name": "app-b",
+  "version": "1.0.0",
+  "dependencies": { "plain-leaf": "1.0.0" },
+  "peerDependencies": { "peer-future": "workspace:*" },
+  "peerDependenciesMeta": { "peer-future": { "optional": true } },
+  "optionalDependencies": { "pub-future": "workspace:*" }
+}"#,
+    );
+
+    let clear_for_warm_replay = || {
+        for rel in [
+            "node_modules",
+            "packages/peer-future/node_modules",
+            "packages/pub-future/node_modules",
+            "apps/a/node_modules",
+            "apps/b/node_modules",
+            ".lpm/install-hash",
+            "packages/peer-future/.lpm/install-hash",
+            "packages/pub-future/.lpm/install-hash",
+            "apps/a/.lpm/install-hash",
+            "apps/b/.lpm/install-hash",
+            ".lpm/workspace-sync-noop.json",
+        ] {
+            let p = project.path().join(rel);
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else if p.exists() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    };
+
+    // Seed store & lockfile via serial install, filtering to app-* so peer-future's
+    // own target check doesn't abort the workspace install.
+    let serial_json = lpm_with_registry(&project, &mock.url())
+        .env("LPM_SERIAL_LINK", "1")
+        .args([
+            "--json",
+            "install",
+            "--filter",
+            "app-*",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("serial filtered workspace install");
+    assert!(
+        serial_json.status.success(),
+        "serial install failed:\nstderr: {}",
+        String::from_utf8_lossy(&serial_json.stderr)
+    );
+    let serial_report = parse_json_output(&serial_json.stdout);
+
+    let extract_target_engine_warnings =
+        |report: &serde_json::Value| -> Vec<(String, Vec<String>)> {
+            let mut out: Vec<(String, Vec<String>)> = report["targets"]
+                .as_array()
+                .expect("workspace report must contain targets")
+                .iter()
+                .map(|t| {
+                    let name = t["name"].as_str().unwrap_or("").to_string();
+                    let details: Vec<String> = t
+                        .get("warning_details")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|w| w["code"] == "engine_mismatch")
+                                .filter_map(|w| w["message"].as_str().map(ToString::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (name, details)
+                })
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+    let serial_warnings = extract_target_engine_warnings(&serial_report);
+
+    // Consolidated warm replay in --json mode must skip BOTH peer-future and pub-future
+    // and emit identical engine_mismatch skip warnings to serial.
+    clear_for_warm_replay();
+    let replay_json = lpm_with_registry(&project, &mock.url())
+        .args([
+            "--json",
+            "install",
+            "--filter",
+            "app-*",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("consolidated warm replay json");
+    assert!(
+        replay_json.status.success(),
+        "consolidated warm replay failed:\nstderr: {}",
+        String::from_utf8_lossy(&replay_json.stderr)
+    );
+    let replay_report = parse_json_output(&replay_json.stdout);
+    let replay_warnings = extract_target_engine_warnings(&replay_report);
+    assert_eq!(
+        replay_warnings, serial_warnings,
+        "consolidated warm replay must match serial warnings for incompatible optional workspace peers and publishConfig.directory members"
+    );
+    for app in ["apps/a", "apps/b"] {
+        assert!(
+            !project
+                .path()
+                .join(app)
+                .join("node_modules/peer-future")
+                .exists(),
+            "{app} must skip incompatible optional workspace peer `peer-future`"
+        );
+        assert!(
+            !project
+                .path()
+                .join(app)
+                .join("node_modules/pub-future")
+                .exists(),
+            "{app} must skip incompatible publishConfig.directory optional member `pub-future`"
+        );
+    }
+    for member in ["app-a", "app-b"] {
+        let warnings = replay_warnings
+            .iter()
+            .find(|(name, _)| name == member)
+            .map_or(&[][..], |(_, w)| w.as_slice());
+        assert!(
+            warnings
+                .iter()
+                .any(|m| m.contains("peer-future@1.0.0") && m.contains("skipping")),
+            "{member} must report skipping incompatible optional workspace peer `peer-future`, got: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|m| m.contains("pub-future@1.0.0") && m.contains("skipping")),
+            "{member} must report skipping incompatible publishConfig.directory member `pub-future`, got: {warnings:?}"
+        );
+    }
+
+    // Verify consolidated workspace warm replay genuinely runs (emitting
+    // `consolidated_workspace_warm_replay_used`) when checking incompatible
+    // optional workspace peers: deferring `peer-future` out of `selected_indices`
+    // via `lpm.linker: "hoisted"` keeps `app-a` and `app-b` in consolidated replay
+    // while `--filter app-*` still pulls linked dependencies into `targets`.
+    let peer_project = TempProject::empty(
+        r#"{
+  "name": "deferred-peer-engine-ws",
+  "private": true,
+  "workspaces": ["packages/*", "apps/*"]
+}"#,
+    );
+    peer_project.write_file(
+        "packages/peer-future/package.json",
+        r#"{
+  "name": "peer-future",
+  "version": "1.0.0",
+  "engines": { "node": ">=99.0.0" },
+  "lpm": { "linker": "hoisted", "engineStrict": false }
+}"#,
+    );
+    peer_project.write_file(
+        "apps/a/package.json",
+        r#"{
+  "name": "app-a",
+  "version": "1.0.0",
+  "dependencies": { "plain-leaf": "1.0.0" },
+  "peerDependencies": { "peer-future": "workspace:*" },
+  "peerDependenciesMeta": { "peer-future": { "optional": true } }
+}"#,
+    );
+    peer_project.write_file(
+        "apps/b/package.json",
+        r#"{
+  "name": "app-b",
+  "version": "1.0.0",
+  "dependencies": { "plain-leaf": "1.0.0" },
+  "peerDependencies": { "peer-future": "workspace:*" },
+  "peerDependenciesMeta": { "peer-future": { "optional": true } }
+}"#,
+    );
+
+    let peer_serial = lpm_with_registry(&peer_project, &mock.url())
+        .env("LPM_SERIAL_LINK", "1")
+        .args([
+            "--json",
+            "install",
+            "--filter",
+            "app-*",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("serial deferred peer install");
+    assert!(
+        peer_serial.status.success(),
+        "serial deferred peer install failed:\nstderr: {}",
+        String::from_utf8_lossy(&peer_serial.stderr)
+    );
+    let peer_serial_warnings =
+        extract_target_engine_warnings(&parse_json_output(&peer_serial.stdout));
+
+    for rel in [
+        "node_modules",
+        "packages/peer-future/node_modules",
+        "apps/a/node_modules",
+        "apps/b/node_modules",
+        ".lpm/install-hash",
+        "packages/peer-future/.lpm/install-hash",
+        "apps/a/.lpm/install-hash",
+        "apps/b/.lpm/install-hash",
+        ".lpm/workspace-sync-noop.json",
+    ] {
+        let p = peer_project.path().join(rel);
+        if p.is_dir() {
+            let _ = std::fs::remove_dir_all(&p);
+        } else if p.exists() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
+    let peer_replay = lpm_with_registry(&peer_project, &mock.url())
+        .env("RUST_LOG", "lpm_workspace_replay=debug")
+        .args([
+            "--json",
+            "install",
+            "--filter",
+            "app-*",
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("consolidated deferred peer warm replay");
+    let peer_replay_stderr = String::from_utf8_lossy(&peer_replay.stderr);
+    assert!(
+        peer_replay.status.success(),
+        "consolidated deferred peer warm replay failed:\nstderr: {peer_replay_stderr}"
+    );
+    assert!(
+        peer_replay_stderr.contains("consolidated_workspace_warm_replay_used"),
+        "deferred-peer warm replay must execute consolidated workspace replay, got:\n{peer_replay_stderr}"
+    );
+    let peer_replay_warnings =
+        extract_target_engine_warnings(&parse_json_output(&peer_replay.stdout));
+    assert_eq!(
+        peer_replay_warnings, peer_serial_warnings,
+        "consolidated warm replay must match serial warnings for deferred optional workspace peer"
+    );
+    for app in ["apps/a", "apps/b"] {
+        assert!(
+            !peer_project
+                .path()
+                .join(app)
+                .join("node_modules/peer-future")
+                .exists(),
+            "{app} must skip incompatible optional workspace peer `peer-future` in consolidated replay"
+        );
+    }
+    for member in ["app-a", "app-b"] {
+        let warnings = peer_replay_warnings
+            .iter()
+            .find(|(name, _)| name == member)
+            .map_or(&[][..], |(_, w)| w.as_slice());
+        assert!(
+            warnings
+                .iter()
+                .any(|m| m.contains("peer-future@1.0.0") && m.contains("skipping")),
+            "{member} must report skipping incompatible optional workspace peer `peer-future` in consolidated replay, got: {warnings:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1357,6 +2287,9 @@ async fn expo_project_explicit_linked_mode_emits_expo_transform_ignore_patterns(
   "dependencies": {
     "react-native": "0.79.0",
     "expo": "53.0.0"
+  },
+  "jest": {
+    "preset": "jest-expo"
   }
 }"#,
     );

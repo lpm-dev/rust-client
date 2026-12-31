@@ -60,6 +60,39 @@ pub fn resolver_policy_for_project_with_excludes_and_before(
     .with_before_cutoff_nanos(effective_before))
 }
 
+/// Read-only, non-prompting, silent release-age policy lookup for sync fast
+/// paths. Returns `Ok(None)` whenever project, workspace, global, or package
+/// manager settings require full policy authorization, unlock auditing, or
+/// user-facing warnings so callers fall back without duplicate side effects.
+pub fn peek_resolver_policy_without_approval(
+    project_dir: &Path,
+) -> Result<Option<ResolverPolicy>, LpmError> {
+    let effective_before = crate::before_config::resolve_effective_before_cutoff_nanos(None)?;
+    let global = lpm_cli_config::GlobalConfig::load_checked()?;
+    let effective_authorized =
+        crate::security_approval::load_effective_authorized_posture_readonly()?;
+    let Some(config) = crate::release_age_config::ReleaseAgeResolver::peek_config_without_approval(
+        &effective_authorized,
+        &global,
+        project_dir,
+    )?
+    else {
+        return Ok(None);
+    };
+    let excludes = crate::release_age_config::parse_release_age_exclusions(
+        "resolved minimum-release-age exclusions",
+        &config.minimum_release_age_exclude,
+    )?;
+    Ok(Some(
+        ResolverPolicy::new_with_release_age_excludes(
+            config.minimum_release_age_secs,
+            TrustPolicyMode::Off,
+            excludes,
+        )
+        .with_before_cutoff_nanos(effective_before),
+    ))
+}
+
 #[cfg(test)]
 pub fn latest_allowed_version(
     metadata: &PackageMetadata,

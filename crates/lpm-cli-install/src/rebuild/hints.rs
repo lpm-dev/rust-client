@@ -67,8 +67,6 @@ pub fn scriptable_package_rows_with_index(
     user_bound: &crate::capability::UserBound,
     baseline_index: Option<&V2BaselineIndex>,
 ) -> Vec<ScriptableHintRow> {
-    use rayon::prelude::*;
-
     let trusted_scopes = parse_trusted_scopes(project_dir);
 
     let owned_index;
@@ -168,7 +166,39 @@ pub fn scriptable_package_rows_with_index(
         })
     };
 
-    let rows: Vec<ScriptableHintRow> = packages.par_iter().filter_map(per_pkg).collect();
+    const SERIAL_HINT_SCAN_THRESHOLD: usize = 128;
+    let rows: Vec<ScriptableHintRow> = if packages.len() <= SERIAL_HINT_SCAN_THRESHOLD {
+        packages.iter().filter_map(per_pkg).collect()
+    } else {
+        let workers = lpm_common::resources::effective_cpu_count()
+            .clamp(2, 4)
+            .min(packages.len());
+        let chunk_size = packages.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut chunks = packages.chunks(chunk_size);
+            let local_chunk = chunks.next().unwrap_or(&[]);
+            let handles: Vec<_> = chunks
+                .map(|chunk| {
+                    let per_pkg = &per_pkg;
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .filter_map(per_pkg)
+                            .collect::<Vec<ScriptableHintRow>>()
+                    })
+                })
+                .collect();
+            let mut combined: Vec<ScriptableHintRow> =
+                local_chunk.iter().filter_map(&per_pkg).collect();
+            for handle in handles {
+                match handle.join() {
+                    Ok(mut part) => combined.append(&mut part),
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
+            }
+            combined
+        })
+    };
 
     tracing::debug!(
         "perf.scriptable_package_rows pkgs={} ms={}",

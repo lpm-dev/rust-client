@@ -188,6 +188,19 @@ pub struct V2Target {
     pub warm_object_hints: Option<WarmObjectHints>,
 }
 
+impl V2Target {
+    #[inline]
+    pub(super) fn known_no_lifecycle_scripts(&self) -> bool {
+        self.warm_object_hints
+            .as_ref()
+            .is_some_and(|h| h.no_lifecycle_scripts)
+            || self
+                .fresh_object
+                .as_ref()
+                .is_some_and(|obj| obj.no_lifecycle_scripts())
+    }
+}
+
 /// Pre-computed plan handed across the three-phase v2 link API
 /// ([`link_v2_prepare`] → [`link_v2_one`] → [`link_v2_finalize`]).
 ///
@@ -236,6 +249,7 @@ pub struct LinkPlanV2 {
     /// race while creating `.lpm/` or `.store-id` and avoid repeating per-package
     /// `stat`/`geteuid`/`getenv`/reflink probes.
     virtual_store_ready: std::sync::Mutex<Option<project_store::VirtualStoreReadyState>>,
+    virtual_store_ready_fast: std::sync::OnceLock<project_store::VirtualStoreReadyState>,
     /// Graph key directory names appearing more than once across
     /// `augmented_targets`. Direct-into-final-dir staging is disabled for any
     /// key in this set so duplicate instances never race on `final_dir`.
@@ -288,6 +302,8 @@ pub struct LinkPlanV2 {
     /// `link_v2_finalize` can skip re-opening `package.json` even though
     /// `fetch.rs` attaches `warm_object_hints` to per-task `V2Target` clones.
     observed_no_optional_peers: std::sync::Mutex<HashSet<String>>,
+    observed_optional_peer_names: std::sync::Mutex<HashMap<String, Vec<String>>>,
+    observed_no_bin: std::sync::Mutex<HashSet<String>>,
 }
 
 impl LinkPlanV2 {
@@ -309,6 +325,7 @@ impl LinkPlanV2 {
                 .virtual_store_ready
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            self.virtual_store_ready_fast = std::sync::OnceLock::new();
         }
         Ok(self)
     }
@@ -337,6 +354,9 @@ impl LinkPlanV2 {
         &self,
         store: &Store,
     ) -> Result<project_store::VirtualStoreReadyState, LpmError> {
+        if let Some(state) = self.virtual_store_ready_fast.get() {
+            return Ok(state.clone());
+        }
         let mut ready = self
             .virtual_store_ready
             .lock()
@@ -353,6 +373,14 @@ impl LinkPlanV2 {
                     ));
                 }
             }
+            #[cfg(windows)]
+            let cache_fast = !self.package_import_method.allows_reflink()
+                || state.windows_refs_support.is_some();
+            #[cfg(not(windows))]
+            let cache_fast = true;
+            if cache_fast {
+                let _ = self.virtual_store_ready_fast.set(state.clone());
+            }
             return Ok(state.clone());
         }
         let created_fresh = project_store::ensure_virtual_store_ready(
@@ -367,6 +395,14 @@ impl LinkPlanV2 {
             self.package_import_method,
             self.import_method_tightened,
         );
+        #[cfg(windows)]
+        let cache_fast =
+            !self.package_import_method.allows_reflink() || state.windows_refs_support.is_some();
+        #[cfg(not(windows))]
+        let cache_fast = true;
+        if cache_fast {
+            let _ = self.virtual_store_ready_fast.set(state.clone());
+        }
         *ready = Some(state.clone());
         Ok(state)
     }
@@ -791,6 +827,8 @@ pub fn reconcile_standalone_hidden_fallback_for_kept_targets(
         plan.strict_hoist,
         true,
         None,
+        None,
+        false,
     )
 }
 
@@ -961,15 +999,7 @@ fn filter_runtime_abi_to_scriptable_targets(targets: &mut [V2Target], store: &St
         if target.runtime_abi.is_none() {
             continue;
         }
-        let known_scriptless = target
-            .warm_object_hints
-            .as_ref()
-            .is_some_and(|h| h.no_lifecycle_scripts)
-            || target
-                .fresh_object
-                .as_ref()
-                .is_some_and(|obj| obj.no_lifecycle_scripts());
-        if known_scriptless {
+        if target.known_no_lifecycle_scripts() {
             target.runtime_abi = None;
             continue;
         }
@@ -1091,6 +1121,7 @@ fn link_v2_prepare_inner(
         linker_mode,
         strict_hoist: false,
         virtual_store_ready: std::sync::Mutex::new(None),
+        virtual_store_ready_fast: std::sync::OnceLock::new(),
         duplicate_graph_keys,
         reserved_root_slots: HashSet::new(),
         trust_existing_local_store: true,
@@ -1104,6 +1135,8 @@ fn link_v2_prepare_inner(
         pending_store_index: Arc::new(lpm_store::v2::PendingStoreIndex::new()),
         has_external_store_index: false,
         observed_no_optional_peers: std::sync::Mutex::new(HashSet::new()),
+        observed_optional_peer_names: std::sync::Mutex::new(HashMap::new()),
+        observed_no_bin: std::sync::Mutex::new(HashSet::new()),
     })
 }
 
@@ -1233,6 +1266,7 @@ fn link_v2_one_inner(
         && !post_stage_used
         && target.target.patch_fingerprint.is_none()
         && target.target.materialization == Materialization::CasBacked
+        && target.known_no_lifecycle_scripts()
     {
         if target
             .warm_object_hints
@@ -1247,18 +1281,36 @@ fn link_v2_one_inner(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(entry.key.dir_name().to_owned());
-        }
-        if target
-            .warm_object_hints
+        } else if let Some(names) = target
+            .verified_object_integrity
             .as_ref()
-            .is_some_and(|h| h.no_lifecycle_scripts)
-            || target
-                .fresh_object
-                .as_ref()
-                .is_some_and(|obj| obj.no_lifecycle_scripts())
+            .and_then(|v| v.optional_peer_names())
+            .or_else(|| {
+                target
+                    .fresh_object
+                    .as_ref()
+                    .and_then(|obj| obj.optional_peer_names())
+            })
         {
-            store.mark_verified_scriptless_pkg_dir(destination.clone());
+            plan.observed_optional_peer_names
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(entry.key.dir_name().to_owned(), names.to_vec());
         }
+        if reconcile::is_direct(&target.target)
+            && (target
+                .verified_object_integrity
+                .as_ref()
+                .and_then(|v| v.has_bin())
+                == Some(false)
+                || target.fresh_object.as_ref().and_then(|obj| obj.has_bin()) == Some(false))
+        {
+            plan.observed_no_bin
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(entry.key.dir_name().to_owned());
+        }
+        store.mark_verified_scriptless_pkg_dir(destination.clone());
     }
     let mat = MaterializedPackage {
         instance_id: Some(target.instance_id),
@@ -1278,11 +1330,12 @@ pub fn link_v2_try_warm_hit(
     store: &Store,
 ) -> Result<Option<(MaterializedPackage, lpm_store::v2::LinkEntryTimings)>, LpmError> {
     let start = std::time::Instant::now();
-    let ready_state = plan
-        .virtual_store_ready
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let ready_state = plan.virtual_store_ready_fast.get().cloned().or_else(|| {
+        plan.virtual_store_ready
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    });
     if plan.import_method_tightened && !plan.package_import_method.allows_reflink() {
         return Ok(None);
     }
@@ -1413,6 +1466,8 @@ pub fn refresh_links_after_package_mutation(
             plan.strict_hoist,
             true,
             None,
+            None,
+            false,
         )?;
     }
     let emitted_bins = create_bin_links_v2(
@@ -1423,6 +1478,8 @@ pub fn refresh_links_after_package_mutation(
         &plan.key_map,
         &empty_compat,
         plan.linker_mode == LinkerMode::Linked && !plan.strict_hoist,
+        None,
+        false,
     )?;
     if let Some(mut manifest) = ProjectOwnershipManifest::read_from(project_dir)
         && manifest.bin_shims.as_deref() != Some(emitted_bins.as_slice())
@@ -1433,9 +1490,10 @@ pub fn refresh_links_after_package_mutation(
     Ok(emitted_bins.len())
 }
 
-/// Refresh only the root symlinks and `.bin` shims affected by mutated link
-/// package directories. Returns `Ok(None)` when no direct package was affected
-/// so callers keep the prior `.bin` count without re-scanning all direct manifests.
+/// Refresh hidden-fallback optional-peer links and `.bin` shims affected by
+/// mutated link package directories. Returns `Ok(None)` when no direct package
+/// was affected so callers keep the prior `.bin` count without re-scanning all
+/// direct manifests.
 pub fn refresh_links_after_mutated_packages(
     project_dir: &Path,
     plan: &LinkPlanV2,
@@ -1461,6 +1519,7 @@ pub fn refresh_links_after_mutated_packages(
         }
     }
 
+    let mut any_target_mutated = false;
     let mut any_direct_mutated = false;
     let mut canonical_scratch = PathBuf::with_capacity(
         canonical_links_root
@@ -1469,9 +1528,6 @@ pub fn refresh_links_after_mutated_packages(
     );
 
     for v2t in &plan.augmented_targets {
-        if !reconcile::is_direct(&v2t.target) {
-            continue;
-        }
         let Some(key) = plan.key_map.get_for(v2t) else {
             continue;
         };
@@ -1488,9 +1544,29 @@ pub fn refresh_links_after_mutated_packages(
                     mutated_canonical.contains(canonical_scratch.as_path())
                 }));
         if matched {
-            any_direct_mutated = true;
-            break;
+            any_target_mutated = true;
+            if reconcile::is_direct(&v2t.target) {
+                any_direct_mutated = true;
+                break;
+            }
         }
+    }
+
+    if any_target_mutated
+        && !plan.is_shared_workspace_store
+        && !(plan.strict_hoist && plan.defer_store_pruning)
+    {
+        project_store::reconcile_hidden_fallback_node_modules(
+            links_root,
+            &plan.augmented_targets,
+            &plan.key_map,
+            plan.linker_mode,
+            plan.strict_hoist,
+            !plan.defer_store_pruning,
+            None,
+            None,
+            false,
+        )?;
     }
 
     if any_direct_mutated {
@@ -1503,6 +1579,8 @@ pub fn refresh_links_after_mutated_packages(
             &plan.key_map,
             &empty_compat,
             plan.linker_mode == LinkerMode::Linked && !plan.strict_hoist,
+            None,
+            false,
         )?;
         if let Some(mut manifest) = ProjectOwnershipManifest::read_from(project_dir)
             && manifest.bin_shims.as_deref() != Some(emitted_bins.as_slice())
@@ -1521,7 +1599,7 @@ fn link_v2_finalize_inner(
     plan: &LinkPlanV2,
     store: &Store,
     self_package_name: Option<&str>,
-    _refresh_compatibility_copies: bool,
+    package_contents_may_have_changed: bool,
     flush_warm_index: bool,
 ) -> Result<LinkV2FinalizeResult, LpmError> {
     let _span = tracing::info_span!(
@@ -1586,6 +1664,13 @@ fn link_v2_finalize_inner(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let observed_ref =
         (!observed_no_optional_peers.is_empty()).then_some(&*observed_no_optional_peers);
+    let observed_optional_peer_names = plan
+        .observed_optional_peer_names
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let observed_opt_names_ref =
+        (!observed_optional_peer_names.is_empty()).then_some(&*observed_optional_peer_names);
+    let use_cached_manifest_hints = !package_contents_may_have_changed;
     let _hidden_fallback_count = if !plan.is_shared_workspace_store {
         if plan.strict_hoist && plan.defer_store_pruning {
             0
@@ -1599,6 +1684,8 @@ fn link_v2_finalize_inner(
                 plan.strict_hoist,
                 !plan.defer_store_pruning,
                 observed_ref,
+                observed_opt_names_ref,
+                use_cached_manifest_hints,
             )?
         }
     } else if !plan.strict_hoist {
@@ -1619,6 +1706,8 @@ fn link_v2_finalize_inner(
                 augmented_slice,
                 &plan.key_map,
                 observed_ref,
+                observed_opt_names_ref,
+                use_cached_manifest_hints,
             );
             static SHARED_FALLBACK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let _guard = SHARED_FALLBACK_LOCK
@@ -1634,6 +1723,7 @@ fn link_v2_finalize_inner(
     } else {
         0
     };
+    drop(observed_optional_peer_names);
     drop(observed_no_optional_peers);
     let compatibility_ms = stage_timer.elapsed().as_millis();
 
@@ -1656,6 +1746,11 @@ fn link_v2_finalize_inner(
     let stage_timer = std::time::Instant::now();
     let emitted_bins = {
         let _s = tracing::info_span!("linker.finalize.bin_shims").entered();
+        let observed_no_bin = plan
+            .observed_no_bin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let observed_no_bin_ref = (!observed_no_bin.is_empty()).then_some(&*observed_no_bin);
         create_bin_links_v2(
             project_dir,
             &plan.virtual_store_root,
@@ -1664,6 +1759,8 @@ fn link_v2_finalize_inner(
             &plan.key_map,
             &empty_compat,
             plan.linker_mode == LinkerMode::Linked && !plan.strict_hoist,
+            observed_no_bin_ref,
+            use_cached_manifest_hints,
         )?
     };
     let bin_count = emitted_bins.len();

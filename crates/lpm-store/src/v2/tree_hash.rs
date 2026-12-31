@@ -1044,6 +1044,8 @@ pub(crate) fn extracted_tree_blake3_content_digest(
     ))
 }
 
+pub(crate) const ROOT_OS_JUNK_NAMES: [&str; 3] = [".DS_Store", "Thumbs.db", "desktop.ini"];
+
 /// Walk an extracted object directory on disk and compute its content-only
 /// `lpm-tree-content-blake3-v1` digest plus `(file_count, total_bytes)`.
 /// Rejects symlinks, special files, world-writable directories/files, and
@@ -1053,6 +1055,23 @@ pub(crate) fn extracted_tree_blake3_content_digest(
 pub(crate) fn compute_object_tree_blake3_content_digest(
     dir: &Path,
     ignore_os_junk: bool,
+    require_readonly_files: bool,
+) -> Result<(String, u64, u64), LpmError> {
+    let excluded: &[&str] = if ignore_os_junk {
+        &ROOT_OS_JUNK_NAMES
+    } else {
+        &[]
+    };
+    compute_object_tree_blake3_content_digest_excluding_root_junk(
+        dir,
+        excluded,
+        require_readonly_files,
+    )
+}
+
+pub(crate) fn compute_object_tree_blake3_content_digest_excluding_root_junk(
+    dir: &Path,
+    excluded_root_junk: &[&str],
     require_readonly_files: bool,
 ) -> Result<(String, u64, u64), LpmError> {
     let mut hasher = blake3::Hasher::new();
@@ -1121,7 +1140,7 @@ pub(crate) fn compute_object_tree_blake3_content_digest(
         hasher: &mut blake3::Hasher,
         file_count: &mut u64,
         total_bytes: &mut u64,
-        ignore_os_junk: bool,
+        excluded_root_junk: &[&str],
         require_readonly_files: bool,
         bulk_buffer: &mut Vec<u8>,
         io_buffer: &mut [u8],
@@ -1142,8 +1161,13 @@ pub(crate) fn compute_object_tree_blake3_content_digest(
                 && entry
                     .name
                     .to_str()
-                    .is_some_and(|name| matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini"));
-            if ignore_os_junk && is_root_os_junk {
+                    .is_some_and(|name| ROOT_OS_JUNK_NAMES.contains(&name));
+            if is_root_os_junk
+                && entry
+                    .name
+                    .to_str()
+                    .is_some_and(|name| excluded_root_junk.contains(&name))
+            {
                 continue;
             }
             let relative_len = relative.len();
@@ -1179,7 +1203,7 @@ pub(crate) fn compute_object_tree_blake3_content_digest(
                         hasher,
                         file_count,
                         total_bytes,
-                        false,
+                        &[],
                         require_readonly_files,
                         bulk_buffer,
                         io_buffer,
@@ -1298,7 +1322,7 @@ pub(crate) fn compute_object_tree_blake3_content_digest(
         &mut hasher,
         &mut file_count,
         &mut total_bytes,
-        ignore_os_junk,
+        excluded_root_junk,
         require_readonly_files,
         &mut bulk_buffer,
         &mut io_buffer,
@@ -1433,6 +1457,25 @@ fn verify_object_structural_completeness_with_hook(
                     .to_str()
                     .is_some_and(|name| matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini"))
             {
+                if counts.check_readonly && counts.all_files_readonly {
+                    #[cfg(target_os = "linux")]
+                    {
+                        if (entry.mode & 0o222) != 0 {
+                            counts.all_files_readonly = false;
+                        }
+                    }
+                    #[cfg(windows)]
+                    {
+                        path.push(&entry.name);
+                        let immutable = std::fs::symlink_metadata(&path)
+                            .is_ok_and(|m| m.file_type().is_file() && !m.permissions().readonly())
+                            && !lpm_common::windows_file_is_writable_nofollow(&path);
+                        path.pop();
+                        if !immutable {
+                            counts.all_files_readonly = false;
+                        }
+                    }
+                }
                 continue;
             }
             match entry.kind {
@@ -4107,5 +4150,47 @@ mod tests {
                 "mid-walk root removal causing ENOENT must return ConcurrentlySwapped, not Err",
             );
         assert_eq!(vanished_status, StructuralCompleteness::ConcurrentlySwapped);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verify_object_structural_completeness_clears_all_files_readonly_for_writable_root_ds_store()
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let obj = dir.path().join("obj");
+        std::fs::create_dir_all(&obj).unwrap();
+        let pkg_json = obj.join("package.json");
+        let index_js = obj.join("index.js");
+        let ds_store = obj.join(".DS_Store");
+        std::fs::write(&pkg_json, b"{}").unwrap();
+        std::fs::write(&index_js, b"module.exports = 1;\n").unwrap();
+        std::fs::write(&ds_store, b"finder-metadata").unwrap();
+
+        std::fs::set_permissions(&pkg_json, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&index_js, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&ds_store, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let (status, all_readonly) =
+            verify_object_structural_completeness_checking_readonly(&obj, 2, 22).unwrap();
+        assert_eq!(
+            status,
+            StructuralCompleteness::Complete,
+            ".DS_Store must remain excluded from completeness file/byte totals"
+        );
+        assert!(
+            !all_readonly,
+            "writable root .DS_Store must clear all_files_readonly"
+        );
+
+        std::fs::set_permissions(&ds_store, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let (status_ro, all_readonly_ro) =
+            verify_object_structural_completeness_checking_readonly(&obj, 2, 22).unwrap();
+        assert_eq!(status_ro, StructuralCompleteness::Complete);
+        assert!(
+            all_readonly_ro,
+            "readonly root .DS_Store must allow all_files_readonly to stay true"
+        );
     }
 }

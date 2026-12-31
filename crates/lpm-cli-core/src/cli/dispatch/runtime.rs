@@ -85,12 +85,14 @@ pub(super) fn run_async_main() -> Result<()> {
         keep_state_ignored_at_exit_from(cwd);
     }
 
-    let (cli, pending_update_check) = match try_run_sync_command(cli) {
+    let (cli, pending_update_check, sync_preflight) = match try_run_sync_command(cli) {
         SyncDispatch::Handled(result) => {
             keep_state_ignored_at_exit();
             return result;
         }
-        SyncDispatch::ContinueAsync(cli, pending_update_check) => (*cli, pending_update_check),
+        SyncDispatch::ContinueAsync(cli, pending_update_check, sync_preflight) => {
+            (*cli, pending_update_check, sync_preflight)
+        }
     };
 
     const ASYNC_STACK_BYTES: usize = lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES;
@@ -128,7 +130,11 @@ pub(super) fn run_async_main() -> Result<()> {
                 .build()
                 .expect("failed to create tokio runtime");
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                runtime.block_on(async_main(cli, pending_update_check))
+                runtime.block_on(Box::pin(async_main(
+                    cli,
+                    pending_update_check,
+                    sync_preflight,
+                )))
             }));
             match outcome {
                 Ok(result) => {
@@ -314,13 +320,19 @@ fn classify_worker_pool(command: Option<&Commands>) -> WorkerPoolClass {
         ) => WorkerPoolClass::SingleProjectOrBounded {
             workspace_max_workers: None,
         },
+        Some(Commands::Dev(args)) => {
+            if args.no_install && !args.tunnel {
+                WorkerPoolClass::TwoWorkers
+            } else {
+                WorkerPoolClass::FullPool
+            }
+        }
         Some(
             Commands::Add(_)
             | Commands::Fetch(_)
             | Commands::Resolve(_)
             | Commands::Deploy(_)
             | Commands::Rebuild(_)
-            | Commands::Dev(_)
             | Commands::Tunnel(_)
             | Commands::Release(_)
             | Commands::Dlx(_)

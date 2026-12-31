@@ -32,6 +32,9 @@ pub(crate) const MAX_RECORDED_MANIFEST_VERSION_BYTES: usize = 256;
 pub(crate) const MAX_VERIFIED_FOR_ENTRIES: usize = 8;
 pub(crate) const MAX_VERIFIED_FOR_ENTRY_BYTES: usize =
     MAX_RECORDED_MANIFEST_NAME_BYTES + 1 + MAX_RECORDED_MANIFEST_VERSION_BYTES;
+pub(crate) const MAX_RECORDED_OPTIONAL_PEER_ENTRIES: usize = 64;
+pub(crate) const MAX_RECORDED_OPTIONAL_PEER_NAME_BYTES: usize = 256;
+pub(crate) const MAX_RECORDED_OPTIONAL_PEER_TOTAL_BYTES: usize = 2048;
 
 pub(crate) fn clamp_manifest_field(mut value: String, max_bytes: usize) -> String {
     if value.len() <= max_bytes {
@@ -141,11 +144,24 @@ pub(crate) struct ObjectRecord {
     /// `chmod` or marker `lstat`s.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) clean_package_root: bool,
+    /// True on all platforms when the object directory has no in-tree
+    /// `.lpm-*`/`.integrity` markers (independent of macOS `0o755` root mode).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) no_in_tree_markers: bool,
     /// True when the package's root `package.json` contains neither
     /// `peerDependenciesMeta` nor `\u` escapes, so hidden-fallback
     /// reconciliation can skip opening `package.json` on disk.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) no_optional_peers: bool,
+    /// Unshadowed optional `peerDependencies` names parsed from `package.json`
+    /// during cold extraction so hidden-fallback reconciliation can skip
+    /// re-reading `package.json` even when `peerDependenciesMeta` is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) optional_peer_names: Option<Vec<String>>,
+    /// Whether `package.json` declares any `bin` or `directories.bin` entry,
+    /// letting bin-shim finalization skip reading `package.json` when `Some(false)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) has_bin: Option<bool>,
     /// True when the package's root `package.json` passes
     /// `manifest_text_is_scriptless` with zero executed install phases and no
     /// root `binding.gyp`, so `compute_blocked_packages` can skip reading
@@ -376,7 +392,10 @@ impl ObjectRecord {
             adopted_link_graph_key_digest: None,
             readonly_files: false,
             clean_package_root: false,
+            no_in_tree_markers: false,
             no_optional_peers: false,
+            optional_peer_names: None,
+            has_bin: None,
             no_lifecycle_scripts: false,
             manifest_name: None,
             manifest_version: None,
@@ -428,6 +447,33 @@ impl ObjectRecord {
         self.readonly_files = readonly_files;
         self.clean_package_root = clean_package_root;
         self.no_optional_peers = no_optional_peers;
+        self
+    }
+
+    pub(crate) fn with_no_in_tree_markers(mut self, no_in_tree_markers: bool) -> Self {
+        self.no_in_tree_markers = no_in_tree_markers;
+        self
+    }
+
+    pub(crate) fn with_optional_peer_names(
+        mut self,
+        optional_peer_names: Option<Vec<String>>,
+    ) -> Self {
+        self.optional_peer_names = optional_peer_names.filter(|names| {
+            names.len() <= MAX_RECORDED_OPTIONAL_PEER_ENTRIES
+                && names.iter().map(String::len).sum::<usize>()
+                    <= MAX_RECORDED_OPTIONAL_PEER_TOTAL_BYTES
+                && names.iter().all(|name| {
+                    !name.is_empty()
+                        && name.len() <= MAX_RECORDED_OPTIONAL_PEER_NAME_BYTES
+                        && !name.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+                })
+        });
+        self
+    }
+
+    pub(crate) fn with_has_bin(mut self, has_bin: Option<bool>) -> Self {
+        self.has_bin = has_bin;
         self
     }
 
@@ -517,6 +563,16 @@ impl ObjectRecord {
                 .tree_content_digest
                 .as_deref()
                 .is_none_or(super::tree_hash::valid_blake3_tree_digest)
+            && self.optional_peer_names.as_ref().is_none_or(|names| {
+                names.len() <= MAX_RECORDED_OPTIONAL_PEER_ENTRIES
+                    && names.iter().map(String::len).sum::<usize>()
+                        <= MAX_RECORDED_OPTIONAL_PEER_TOTAL_BYTES
+                    && names.iter().all(|name| {
+                        !name.is_empty()
+                            && name.len() <= MAX_RECORDED_OPTIONAL_PEER_NAME_BYTES
+                            && !name.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+                    })
+            })
     }
 
     /// Whether both records name the same source, policy identity and tree
@@ -528,16 +584,35 @@ impl ObjectRecord {
             && self.tree_snapshot.content_integrity == other.tree_snapshot.content_integrity
             && self.readonly_files == other.readonly_files
             && (!self.clean_package_root || other.clean_package_root)
+            && (!self.no_in_tree_markers || other.no_in_tree_markers)
             && (!self.no_lifecycle_scripts || other.no_lifecycle_scripts)
             && (!self.no_optional_peers || other.no_optional_peers)
     }
 
     fn to_bytes(&self) -> Result<Vec<u8>, LpmError> {
-        serde_json::to_vec(self).map_err(|error| {
+        let bytes = serde_json::to_vec(self).map_err(|error| {
             LpmError::Store(format!(
                 "failed to serialize virtual-store object record: {error}"
             ))
-        })
+        })?;
+        if (bytes.len() as u64) <= OBJECT_RECORD_MAX_BYTES {
+            return Ok(bytes);
+        }
+        let mut trimmed = self.clone();
+        trimmed.optional_peer_names = None;
+        trimmed.has_bin = None;
+        let trimmed_bytes = serde_json::to_vec(&trimmed).map_err(|error| {
+            LpmError::Store(format!(
+                "failed to serialize trimmed virtual-store object record: {error}"
+            ))
+        })?;
+        if (trimmed_bytes.len() as u64) > OBJECT_RECORD_MAX_BYTES {
+            return Err(LpmError::Store(format!(
+                "virtual-store object record exceeds {OBJECT_RECORD_MAX_BYTES}-byte cap even after dropping optional hints ({} bytes)",
+                trimmed_bytes.len()
+            )));
+        }
+        Ok(trimmed_bytes)
     }
 }
 
@@ -651,18 +726,27 @@ pub(crate) fn read_object_record_from_meta_dir_fd(
         return None;
     }
     // SAFETY: `fd` is exclusively owned by `file`.
-    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
     let meta = file.metadata().ok()?;
-    if !meta.file_type().is_file() || meta.len() > OBJECT_RECORD_MAX_BYTES {
+    let expected_len = meta.len();
+    if !meta.file_type().is_file() || expected_len == 0 || expected_len > OBJECT_RECORD_MAX_BYTES {
         return None;
     }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    let mut limited = file.take(OBJECT_RECORD_MAX_BYTES + 1);
-    limited.read_to_end(&mut buf).ok()?;
-    if (buf.len() as u64) > OBJECT_RECORD_MAX_BYTES {
-        return None;
+    let mut buf = [0u8; OBJECT_RECORD_MAX_BYTES as usize + 1];
+    let mut total = 0usize;
+    loop {
+        let n = match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        total += n;
+        if (total as u64) > OBJECT_RECORD_MAX_BYTES {
+            return None;
+        }
     }
-    let text = std::str::from_utf8(&buf).ok()?;
+    let text = std::str::from_utf8(&buf[..total]).ok()?;
     parse_valid_object_record(text)
 }
 
@@ -1174,12 +1258,6 @@ pub(crate) fn backfill_manifest_identity_if_unchanged(
     if updated == *expected_record || !updated.is_valid() {
         return false;
     }
-    if updated
-        .to_bytes()
-        .is_ok_and(|bytes| (bytes.len() as u64) > OBJECT_RECORD_MAX_BYTES)
-    {
-        return false;
-    }
     replace_object_record(object_dir, &updated).is_ok()
 }
 
@@ -1208,12 +1286,6 @@ pub(crate) fn append_verified_for_if_needed(
         return Some(None);
     }
     if !current.add_verified_for(name, version) || !current.is_valid() {
-        return None;
-    }
-    if current
-        .to_bytes()
-        .is_ok_and(|bytes| (bytes.len() as u64) > OBJECT_RECORD_MAX_BYTES)
-    {
         return None;
     }
     replace_object_record_with_identity(object_dir, &current).ok()
@@ -2064,5 +2136,30 @@ mod tests {
 
         settle_object_record_after_publish_prepared(&object, &expected, &prepared).unwrap();
         assert_eq!(read_object_record(&object), Some(expected));
+    }
+
+    #[test]
+    fn to_bytes_drops_optional_manifest_hints_if_serialized_record_exceeds_max_bytes() {
+        let mut oversized = record("sha512-AAAA");
+        oversized.optional_peer_names = Some(
+            (0..64)
+                .map(|i| format!("@scope-{i:02}/{}", "x".repeat(130)))
+                .collect(),
+        );
+        oversized.has_bin = Some(true);
+
+        let bytes = oversized
+            .to_bytes()
+            .expect("to_bytes must drop optional hints rather than emitting an unreadable record");
+        assert!(
+            (bytes.len() as u64) <= OBJECT_RECORD_MAX_BYTES,
+            "trimmed ObjectRecord must fit within {OBJECT_RECORD_MAX_BYTES} bytes (got {})",
+            bytes.len()
+        );
+        let parsed: ObjectRecord = serde_json::from_slice(&bytes).unwrap();
+        assert!(parsed.is_valid());
+        assert_eq!(parsed.optional_peer_names, None);
+        assert_eq!(parsed.has_bin, None);
+        assert_eq!(parsed.source_sri, "sha512-AAAA");
     }
 }

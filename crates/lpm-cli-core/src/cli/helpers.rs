@@ -209,6 +209,278 @@ where
     saw_version.then_some(TopLevelVersionRequest { json: saw_json })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TopLevelHelpKind {
+    Bare,
+    Short,
+    Long,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct TopLevelHelpRequest {
+    pub(super) kind: TopLevelHelpKind,
+    pub(super) bin_name: String,
+}
+
+const TOP_LEVEL_SHORT_HEADER: &str = "LPM — the package manager for modern software\n\nUsage: ";
+const TOP_LEVEL_LONG_HEADER: &str =
+    "Rust-based LPM client. Fast, correct, registry-aware.\n\nUsage: ";
+const TOP_LEVEL_COMMANDS_SECTION: &str = concat!(
+    " [OPTIONS] [COMMAND]\n\n",
+    "Commands:\n",
+    "  info             Show package information\n",
+    "  search           Search for packages\n",
+    "  quality          Show quality report for a package\n",
+    "  whoami           Show who you're logged in as\n",
+    "  health           Check registry health\n",
+    "  download         Download and extract a package tarball\n",
+    "  fetch            Download packages from lpm.lock into the store without installing\n",
+    "  tidy             Report unused dependencies and undeclared imports\n",
+    "  resolve          Resolve dependency tree for packages\n",
+    "  install          Install dependencies from package.json, or add specific packages. [alias: i]\n",
+    "  uninstall        Remove packages from dependencies and node_modules [aliases: un, unlink]\n",
+    "  add              Add source files from a package into your project (shadcn-style)\n",
+    "  publish          Publish a package to the LPM registry [alias: p]\n",
+    "  unpublish        Unpublish a version from the LPM registry\n",
+    "  deprecate        Deprecate a package, or one of its versions, on the LPM registry\n",
+    "  undeprecate      Remove the deprecation of a package, or of one of its versions\n",
+    "  version          Bump package.json version, optionally committing and tagging it\n",
+    "  release          Plan, apply, or publish a workspace release\n",
+    "  stage            Stage packages for npm publishing\n",
+    "  verify-npm       Prove you own your npm account, to use your npm username on LPM.dev and show the npm account on your profile\n",
+    "  login            Log in to a package registry [alias: l]\n",
+    "  logout           Log out from a package registry [alias: lo]\n",
+    "  setup            Configure project `.npmrc` for CI or local development\n",
+    "  token-rotate     Rotate your auth token\n",
+    "  outdated         Check for newer versions of direct dependencies\n",
+    "  upgrade          Upgrade outdated LPM dependencies to latest versions\n",
+    "  init             Initialize a new package\n",
+    "  config           Manage CLI configuration\n",
+    "  policy           Inspect and test install-time policy extensions\n",
+    "  security         Manage temporary approvals for guarded security weakeners\n",
+    "  firewall         Manage LPM Firewall exceptions for specific package versions\n",
+    "  cache            Manage ephemeral caches under ~/.lpm/cache/ (metadata, tasks, dlx, mcp) and prune the global package store under ~/.lpm/store/\n",
+    "  store            Manage the global content-addressable package store\n",
+    "  catalog          Inspect workspace catalog usage and resolved catalog provenance\n",
+    "  dedupe           Collapse compatible duplicate package versions in `lpm.lock`\n",
+    "  global           Manage globally-installed CLI packages under ~/.lpm/global/\n",
+    "  trust            Inspect and manage project package trust and release-age exclusions\n",
+    "  pool             Show pool revenue stats\n",
+    "  skills           Manage Agent Skills\n",
+    "  remove           Remove a source-delivered package (reverse of `add`) [alias: rm]\n",
+    "  audit            Audit installed packages for security/quality issues\n",
+    "  query            Query installed packages using CSS-like selectors\n",
+    "  licenses         Inventory installed dependency licenses and enforce policy gates\n",
+    "  rebuild          Execute dependency lifecycle scripts for installed packages (phase 2 of install)\n",
+    "  doctor           Health check: verify project state, runtime, store, and (with `--all`) auth, registry, tunnel, tooling, plugins, globals, sandbox, and full manifest-compat\n",
+    "  swift-registry   Configure Swift Package Manager to use LPM as a package registry (SE-0292)\n",
+    "  mcp              Manage MCP servers (setup, remove, status)\n",
+    "  use              Install, pin, and manage Node.js versions (e.g., lpm use node@22)\n",
+    "  env              Manage project environment variables and secrets\n",
+    "  run              Run script(s) from package.json\n",
+    "  exec             Run a project-local binary from node_modules/.bin\n",
+    "  dlx              Run a package binary without installing it into the project\n",
+    "  create           Run a package initializer, like `npm create`: `lpm create vite` runs `create-vite` through `lpm dlx`\n",
+    "  deploy           Materialize a workspace member into a self-contained deploy directory\n",
+    "  approve-scripts  Review and approve packages whose lifecycle scripts were blocked by LPM's default-deny security posture\n",
+    "  patch            Generate a local patch for an installed package, `patch-package` style\n",
+    "  patch-commit     Finalize a patch staging directory created by `lpm patch`\n",
+    "  patch-remove     Remove one or more registered local patches\n",
+    "  sbom             Generate a Software Bill of Materials from lpm.lock\n",
+    "  filter           Preview the workspace package set that a `--filter` expression would select. Read-only — never executes scripts or modifies state\n",
+    "  plugin           Manage tool plugins (list, outdated, update, remove)\n",
+    "  lint             Lint source files (powered by Oxlint, lazy-downloaded on first use)\n",
+    "  fmt              Format source files (powered by Oxfmt, lazy-downloaded on first use)\n",
+    "  check            Type-check the project (runs tsc --noEmit by default)\n",
+    "  bundle           Bundle the project with Rolldown through an LPM-owned command surface\n",
+    "  pack             Build package-oriented library output through a stable LPM command surface\n",
+    "  test             Run tests (auto-detects vitest/jest/mocha)\n",
+    "  bench            Run benchmarks (auto-detects vitest bench)\n",
+    "  ci               Frozen install for CI\n",
+    "  dev              Start the dev server with optional HTTPS, tunnel, and network features\n",
+    "  cert             Manage local HTTPS certificates (status, trust, uninstall, generate, rotate, reconcile)\n",
+    "  why              Explain why a package is in your dependency tree\n",
+    "  graph            Visualize the dependency graph (tree, DOT, Mermaid, JSON, stats, HTML) [alias: ls]\n",
+    "  ports            Manage dev service ports and inspect listening processes\n",
+    "  sessions         Show running `lpm dev` sessions in the macOS menu bar or the terminal\n",
+    "  cron             Manage persistent, project-aware scheduled cron jobs\n",
+    "  hosts            Manage LPM hosts-file entries\n",
+    "  proxy            Manage the local-domain proxy daemon\n",
+    "  tunnel           Expose a local port to the internet via LPM tunnel\n",
+    "  migrate          Migrate from npm/yarn/pnpm/bun to LPM\n",
+    "  self-update      Update LPM to the latest version\n",
+    "  completions      Generate a shell completion script\n",
+    "  schema           Emit the JSON Schema for an LPM config file\n",
+    "  verify           Run install freshness, typecheck, lint, and test verification in one command\n",
+    "  workspace        Workspace inspection and coordination commands (e.g. `lpm workspace context`)\n",
+    "  help             Print this message or the help of the given subcommand(s)\n",
+);
+const TOP_LEVEL_SHORT_OPTIONS: &str = concat!(
+    "\nOptions:\n",
+    "  -V                         Print version and exit (also supports `--version`) [alias: -v]\n",
+    "      --token <TOKEN>        Use a specific auth token instead of the stored one\n",
+    "      --registry <REGISTRY>  Override the LPM.dev registry URL (use NPM_CONFIG_REGISTRY or .npmrc for npm packages) [env: LPM_REGISTRY_URL]\n",
+    "      --json                 Output as JSON (for CI/scripting)\n",
+    "      --verbose              Show verbose output (debug logging)\n",
+    "      --insecure             Allow insecure HTTP connections to non-localhost registries\n",
+    "      --color <COLOR>        Color output mode. `auto` (default) honors `FORCE_COLOR`, `NO_COLOR`, then falls back to stdout TTY detection [default: auto] [possible values: always, auto, never]\n",
+    "  -h, --help                 Print help (see more with '--help')\n",
+);
+const TOP_LEVEL_LONG_OPTIONS: &str = concat!(
+    "\nOptions:\n",
+    "  -V\n",
+    "          Print version and exit (also supports `--version`)\n",
+    "          \n",
+    "          [alias: -v]\n\n",
+    "      --token <TOKEN>\n",
+    "          Use a specific auth token instead of the stored one\n\n",
+    "      --registry <REGISTRY>\n",
+    "          Override the LPM.dev registry URL (use NPM_CONFIG_REGISTRY or .npmrc for npm packages)\n",
+    "          \n",
+    "          [env: LPM_REGISTRY_URL]\n\n",
+    "      --json\n",
+    "          Output as JSON (for CI/scripting)\n\n",
+    "      --verbose\n",
+    "          Show verbose output (debug logging)\n\n",
+    "      --insecure\n",
+    "          Allow insecure HTTP connections to non-localhost registries\n\n",
+    "      --color <COLOR>\n",
+    "          Color output mode. `auto` (default) honors `FORCE_COLOR`, `NO_COLOR`, then falls back to stdout TTY detection\n\n",
+    "          Possible values:\n",
+    "          - always: Always emit ANSI, even when stdout isn't a TTY\n",
+    "          - auto:   Respect `FORCE_COLOR` / `NO_COLOR`, then fall back to stdout TTY detection. Default\n",
+    "          - never:  Never emit ANSI\n",
+    "          \n",
+    "          [default: auto]\n\n",
+    "  -h, --help\n",
+    "          Print help (see a summary with '-h')\n",
+);
+
+pub(super) fn argv_requests_top_level_help<I, S>(args: I) -> Option<TopLevelHelpRequest>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut args = args.into_iter();
+    let program = args.next();
+    if is_lpx_program(program.as_ref().map(AsRef::as_ref)) {
+        return None;
+    }
+    let Some(first) = args.next() else {
+        return Some(TopLevelHelpRequest {
+            kind: TopLevelHelpKind::Bare,
+            bin_name: "lpm".to_owned(),
+        });
+    };
+    if args.next().is_some() {
+        return None;
+    }
+    let kind = match first.as_ref().to_str()? {
+        "-h" => TopLevelHelpKind::Short,
+        "--help" => TopLevelHelpKind::Long,
+        _ => return None,
+    };
+    let program = program?;
+    let bin_name = std::path::Path::new(program.as_ref())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| {
+            !name.is_empty() && !name.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        })?;
+    Some(TopLevelHelpRequest {
+        kind,
+        bin_name: bin_name.to_owned(),
+    })
+}
+
+pub(super) fn render_top_level_help(kind: TopLevelHelpKind, bin_name: &str) -> String {
+    let (header, options) = match kind {
+        TopLevelHelpKind::Bare | TopLevelHelpKind::Short => {
+            (TOP_LEVEL_SHORT_HEADER, TOP_LEVEL_SHORT_OPTIONS)
+        }
+        TopLevelHelpKind::Long => (TOP_LEVEL_LONG_HEADER, TOP_LEVEL_LONG_OPTIONS),
+    };
+    let mut rendered = String::with_capacity(
+        header.len() + bin_name.len() + TOP_LEVEL_COMMANDS_SECTION.len() + options.len(),
+    );
+    rendered.push_str(header);
+    rendered.push_str(bin_name);
+    rendered.push_str(TOP_LEVEL_COMMANDS_SECTION);
+    rendered.push_str(options);
+    rendered
+}
+
+// Mirrors `anstream::AutoStream::choice` + `anstyle_query` precedence so
+// `lpm --help` matches Clap's `lpm help` output in every terminal/env combo.
+fn top_level_help_uses_ansi_for(
+    no_color: Option<&std::ffi::OsStr>,
+    clicolor_force: Option<&std::ffi::OsStr>,
+    clicolor: Option<&std::ffi::OsStr>,
+    term: Option<&std::ffi::OsStr>,
+    ci: Option<&std::ffi::OsStr>,
+    stdout_is_tty: bool,
+) -> bool {
+    if no_color.is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    if clicolor_force.is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    let clicolor = clicolor.map(|v| v != "0");
+    if clicolor == Some(false) {
+        return false;
+    }
+    let clicolor_enabled = clicolor.unwrap_or(false);
+    #[cfg(not(windows))]
+    let term_supports_color = term.is_some_and(|v| v != "dumb");
+    #[cfg(windows)]
+    let term_supports_color = !term.is_some_and(|v| v == "dumb");
+    let is_ci = ci.is_some();
+    stdout_is_tty && (term_supports_color || clicolor_enabled || is_ci)
+}
+
+/// Whether Clap would emit ANSI escape codes for top-level `--help` / `-h`
+/// output on stdout. The plain-text pre-clap fast path only runs when styling
+/// is disabled so interactive terminals keep Clap's styled help output.
+pub(super) fn top_level_help_uses_ansi() -> bool {
+    use std::io::IsTerminal as _;
+
+    let no_color = std::env::var_os("NO_COLOR");
+    let clicolor_force = std::env::var_os("CLICOLOR_FORCE");
+    let clicolor = std::env::var_os("CLICOLOR");
+    let term = std::env::var_os("TERM");
+    let ci = std::env::var_os("CI");
+    top_level_help_uses_ansi_for(
+        no_color.as_deref(),
+        clicolor_force.as_deref(),
+        clicolor.as_deref(),
+        term.as_deref(),
+        ci.as_deref(),
+        std::io::stdout().is_terminal(),
+    )
+}
+
+pub(super) fn write_top_level_help(request: &TopLevelHelpRequest) {
+    use std::io::Write as _;
+
+    let rendered = render_top_level_help(request.kind, &request.bin_name);
+    let mut stdout = std::io::stdout().lock();
+    if let Err(error) = stdout
+        .write_all(rendered.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        if error.kind() == std::io::ErrorKind::BrokenPipe || request.kind == TopLevelHelpKind::Bare
+        {
+            return;
+        }
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "failed printing to stdout: {error}"
+        );
+        std::process::exit(1);
+    }
+}
+
 /// Match bare `lpm internal-ts-transform [--persistent]` before clap or Tokio
 /// initializes. Returns `Some(persistent)` on a match.
 pub(super) fn argv_fast_internal_ts_transform<I, S>(args: I) -> Option<bool>
@@ -1443,7 +1715,12 @@ pub(super) fn command_allows_background_update(command: &Commands) -> bool {
         Commands::Install(args) => !args.offline,
         Commands::Ci(args) => !args.offline,
         Commands::Outdated(args) => !args.offline,
-        Commands::Doctor(_)
+        Commands::Run(_)
+        | Commands::RunFile(_)
+        | Commands::Exec(_)
+        | Commands::Why(_)
+        | Commands::Graph(_)
+        | Commands::Doctor(_)
         | Commands::Sessions(_)
         | Commands::InternalSessionTunnel(_)
         | Commands::InternalProfileSnapshot(_)
@@ -3424,5 +3701,234 @@ mod tests {
             clap_help_hint_from_argv(&bypass_args).as_deref(),
             Some("Run `lpm firewall bypass add --help` for command usage.")
         );
+    }
+
+    #[test]
+    fn fast_top_level_help_matches_clap_rendered_help_byte_for_byte() {
+        use clap::CommandFactory as _;
+
+        let clap_short = super::super::args::Cli::command().render_help().to_string();
+        let clap_long = super::super::args::Cli::command()
+            .render_long_help()
+            .to_string();
+
+        assert_eq!(
+            render_top_level_help(TopLevelHelpKind::Bare, "lpm"),
+            clap_short
+        );
+        assert_eq!(
+            render_top_level_help(TopLevelHelpKind::Short, "lpm"),
+            clap_short
+        );
+        assert_eq!(
+            render_top_level_help(TopLevelHelpKind::Long, "lpm"),
+            clap_long
+        );
+
+        let custom_short = super::super::args::Cli::command()
+            .try_get_matches_from(["/usr/local/bin/lpm-rs", "-h"])
+            .unwrap_err()
+            .to_string();
+        let custom_long = super::super::args::Cli::command()
+            .try_get_matches_from(["/usr/local/bin/lpm-rs", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            render_top_level_help(TopLevelHelpKind::Short, "lpm-rs"),
+            custom_short
+        );
+        assert_eq!(
+            render_top_level_help(TopLevelHelpKind::Long, "lpm-rs"),
+            custom_long
+        );
+    }
+
+    #[test]
+    fn argv_requests_top_level_help_matches_only_bare_and_top_level_help_flags() {
+        assert_eq!(
+            argv_requests_top_level_help(["lpm"]),
+            Some(TopLevelHelpRequest {
+                kind: TopLevelHelpKind::Bare,
+                bin_name: "lpm".to_owned(),
+            })
+        );
+        assert_eq!(
+            argv_requests_top_level_help(["/tmp/lpm-rs", "-h"]),
+            Some(TopLevelHelpRequest {
+                kind: TopLevelHelpKind::Short,
+                bin_name: "lpm-rs".to_owned(),
+            })
+        );
+        assert_eq!(
+            argv_requests_top_level_help(["/tmp/lpm-rs", "--help"]),
+            Some(TopLevelHelpRequest {
+                kind: TopLevelHelpKind::Long,
+                bin_name: "lpm-rs".to_owned(),
+            })
+        );
+        assert_eq!(argv_requests_top_level_help(["lpx"]), None);
+        assert_eq!(argv_requests_top_level_help(["lpx", "--help"]), None);
+        assert_eq!(
+            argv_requests_top_level_help(["lpm", "install", "--help"]),
+            None
+        );
+        assert_eq!(
+            argv_requests_top_level_help(["lpm", "--json", "--help"]),
+            None
+        );
+        assert_eq!(argv_requests_top_level_help(["lpm", "--json"]), None);
+    }
+
+    #[test]
+    fn top_level_help_fast_path_matches_anstyle_query_ansi_precedence() {
+        use std::ffi::OsStr;
+
+        // Interactive terminal with capable TERM enables ANSI; piped stdout disables it.
+        assert!(top_level_help_uses_ansi_for(
+            None,
+            None,
+            None,
+            Some(OsStr::new("xterm-256color")),
+            None,
+            true
+        ));
+        assert!(!top_level_help_uses_ansi_for(
+            None,
+            None,
+            None,
+            Some(OsStr::new("xterm-256color")),
+            None,
+            false
+        ));
+
+        // NO_COLOR overrides CLICOLOR_FORCE (even non-empty).
+        assert!(!top_level_help_uses_ansi_for(
+            Some(OsStr::new("1")),
+            Some(OsStr::new("1")),
+            None,
+            Some(OsStr::new("xterm-256color")),
+            None,
+            true
+        ));
+        assert!(!top_level_help_uses_ansi_for(
+            Some(OsStr::new("1")),
+            Some(OsStr::new("0")),
+            None,
+            None,
+            None,
+            false
+        ));
+
+        // anstyle-query treats any non-empty CLICOLOR_FORCE (including "0") as true,
+        // overriding CLICOLOR=0, TERM=dumb, and piped stdout; empty string is false.
+        assert!(top_level_help_uses_ansi_for(
+            None,
+            Some(OsStr::new("1")),
+            Some(OsStr::new("0")),
+            Some(OsStr::new("dumb")),
+            None,
+            false
+        ));
+        assert!(top_level_help_uses_ansi_for(
+            None,
+            Some(OsStr::new("0")),
+            None,
+            None,
+            None,
+            false
+        ));
+        assert!(top_level_help_uses_ansi_for(
+            None,
+            Some(OsStr::new("0")),
+            Some(OsStr::new("0")),
+            Some(OsStr::new("dumb")),
+            None,
+            false
+        ));
+        assert!(!top_level_help_uses_ansi_for(
+            None,
+            Some(OsStr::new("")),
+            None,
+            None,
+            None,
+            false
+        ));
+
+        // CLICOLOR=0 disables ANSI even on a TTY with CI=1 and xterm.
+        assert!(!top_level_help_uses_ansi_for(
+            None,
+            None,
+            Some(OsStr::new("0")),
+            Some(OsStr::new("xterm-256color")),
+            Some(OsStr::new("1")),
+            true
+        ));
+
+        // TERM=dumb disables ANSI alone, but anstream enables ANSI on a TTY when
+        // CI is set or CLICOLOR is non-zero (still disabled when piped).
+        assert!(!top_level_help_uses_ansi_for(
+            None,
+            None,
+            None,
+            Some(OsStr::new("dumb")),
+            None,
+            true
+        ));
+        assert!(top_level_help_uses_ansi_for(
+            None,
+            None,
+            None,
+            Some(OsStr::new("dumb")),
+            Some(OsStr::new("1")),
+            true
+        ));
+        assert!(!top_level_help_uses_ansi_for(
+            None,
+            None,
+            None,
+            Some(OsStr::new("dumb")),
+            Some(OsStr::new("1")),
+            false
+        ));
+        assert!(top_level_help_uses_ansi_for(
+            None,
+            None,
+            Some(OsStr::new("1")),
+            Some(OsStr::new("dumb")),
+            None,
+            true
+        ));
+        assert!(!top_level_help_uses_ansi_for(
+            None,
+            None,
+            Some(OsStr::new("1")),
+            Some(OsStr::new("dumb")),
+            None,
+            false
+        ));
+
+        // On Unix, unset TERM does not support color unless CI or CLICOLOR=1 is set.
+        #[cfg(not(windows))]
+        {
+            assert!(!top_level_help_uses_ansi_for(
+                None, None, None, None, None, true
+            ));
+            assert!(top_level_help_uses_ansi_for(
+                None,
+                None,
+                None,
+                None,
+                Some(OsStr::new("1")),
+                true
+            ));
+            assert!(top_level_help_uses_ansi_for(
+                None,
+                None,
+                Some(OsStr::new("1")),
+                None,
+                None,
+                true
+            ));
+        }
     }
 }

@@ -1179,9 +1179,11 @@ async fn run_selected_workspace_install(
                 shared_root_route_table.as_ref(),
             )
             && let Ok(dependency_engine_policy) =
-                crate::engine_check::prepare_dependency_policy_in_context(
+                crate::engine_check::dependency_policy_for_freshness_with_routes(
                     &workspace_root,
-                    &workspace_root,
+                    &workspace.root_package,
+                    &lpm_cli_config::GlobalConfig::load(),
+                    route_table,
                     options.no_engine_strict,
                     options.json_output,
                     crate::engine_check::NodeVersionReuse::recorded(
@@ -1195,7 +1197,7 @@ async fn run_selected_workspace_install(
                 .collect();
             let gate_stats = super::GateStats::default();
             if let Some(index) = super::optional_peer_unification::WorkspaceOptionalPeerIndex::from_workspace_lockfile(
-                existing_lockfile,
+                &existing_lockfile,
                 &active_importers,
                 route_table,
                 client,
@@ -1328,10 +1330,11 @@ async fn run_selected_workspace_install(
             }
         };
         let scheduler = async {
+            let mut precompleted_outcomes: HashMap<usize, WorkspaceInstallOutcome> = HashMap::new();
             if lockfile_replay_ready
                 && targets_need_materialization
                 && !dedupe_skip_workspace_mutation
-                && let Some(consolidated_outcomes) = try_run_consolidated_workspace_warm_replay(
+                && let Some(consolidated) = try_run_consolidated_workspace_warm_replay(
                     &workspace,
                     &targets,
                     &options,
@@ -1348,12 +1351,21 @@ async fn run_selected_workspace_install(
                 )
                 .await?
             {
-                return Ok((
-                    Arc::clone(&workspace),
-                    consolidated_outcomes,
-                    None,
-                    InstallCompletion::confirmed(),
-                ));
+                if consolidated.deferred_indices.is_empty() {
+                    return Ok((
+                        Arc::clone(&workspace),
+                        consolidated
+                            .outcomes
+                            .into_iter()
+                            .map(|(_, outcome)| outcome)
+                            .collect(),
+                        None,
+                        InstallCompletion::confirmed(),
+                    ));
+                }
+                for (idx, outcome) in consolidated.outcomes {
+                    precompleted_outcomes.insert(idx, outcome);
+                }
             }
             if has_workspace_replay_prefetch {
                 // Let the deduplicated LPT prefetch task enqueue the largest tarballs
@@ -1417,6 +1429,12 @@ async fn run_selected_workspace_install(
             let mut started_at = vec![None::<Instant>; target_count];
             let mut outcomes: Vec<Option<WorkspaceInstallOutcome>> =
                 (0..target_count).map(|_| None).collect();
+            for (idx, outcome) in precompleted_outcomes {
+                plans[idx] = None;
+                done[idx] = true;
+                finished[idx] = true;
+                outcomes[idx] = Some(outcome);
+            }
             let mut in_flight =
                 workspace_resolution::ImporterTasks::<TargetTaskResult>::new();
             let mut deferred_root_after_install: Option<(
@@ -2658,6 +2676,7 @@ struct SharedWorkspaceSetup {
     recorded_security_verification_key: String,
     route_table: RouteTable,
     dependency_engine_policy: Arc<crate::engine_check::DependencyEnginePolicy>,
+    root_engine_warnings: Vec<String>,
     store: lpm_store::PackageStore,
     store_v2: Arc<lpm_store::v2::Store>,
     target_security_json: serde_json::Value,
@@ -2669,10 +2688,8 @@ fn target_has_custom_policy_for_consolidated_replay(
     package: &lpm_workspace::PackageJson,
     is_root: bool,
 ) -> bool {
-    if !package.engines.is_empty()
-        || !package.overrides.is_empty()
-        || !package.resolutions.is_empty()
-        || !package.pnpm_overrides_map().is_empty()
+    if !package.unsupported_override_values.is_empty()
+        || !package.manifest_compat_issues().is_empty()
         || package.pnpm_package_extensions_value().is_some()
         || package.dependencies_meta.values().any(|meta| meta.injected)
         || package.publish_config.directory.is_some()
@@ -2695,7 +2712,6 @@ fn target_has_custom_policy_for_consolidated_replay(
         return false;
     };
     if !lpm.patched_dependencies.is_empty()
-        || !lpm.overrides.is_empty()
         || !lpm.unshared_packages.is_empty()
         || !lpm.trusted_dependencies.is_empty()
         || lpm.package_extensions.is_some()
@@ -2804,6 +2820,12 @@ fn consolidated_warm_replay_basic_gate(
     })
 }
 
+struct PreparedSharedWorkspaceSetup {
+    setup: SharedWorkspaceSetup,
+    selected_indices: Vec<usize>,
+    deferred_indices: Vec<usize>,
+}
+
 fn try_prepare_shared_workspace_setup(
     workspace: &lpm_workspace::Workspace,
     targets: &[WorkspaceInstallTarget],
@@ -2812,7 +2834,7 @@ fn try_prepare_shared_workspace_setup(
     lpm_root: &lpm_common::LpmRoot,
     materialization_coordinator: &workspace_materialization::WorkspaceMaterializationCoordinator,
     shared_root_route_table: Option<&RouteTable>,
-) -> Result<Option<SharedWorkspaceSetup>, LpmError> {
+) -> Result<Option<PreparedSharedWorkspaceSetup>, LpmError> {
     // First, evaluate side-effect-free bailouts before any unlock or approval
     // checks so non-eligible installs fall back without triggering prompts or
     // audit records.
@@ -2897,7 +2919,9 @@ fn try_prepare_shared_workspace_setup(
     for member in &workspace.members {
         packages_by_path.insert(member.path.as_path(), &member.package);
     }
-    for target in targets {
+    let mut selected_indices: Vec<usize> = Vec::with_capacity(targets.len());
+    let mut deferred_hoisted_indices: Vec<usize> = Vec::new();
+    for (idx, target) in targets.iter().enumerate() {
         // If a dependency-bearing target already has a current `node_modules`
         // directory, defer to the per-target freshness path so up-to-date
         // targets fast-exit cleanly with `"up_to_date": true`.
@@ -2927,6 +2951,10 @@ fn try_prepare_shared_workspace_setup(
             &target.path,
         )
         .map_err(LpmError::Config)?;
+        if target_linker == lpm_linker::LinkerMode::Hoisted {
+            deferred_hoisted_indices.push(idx);
+            continue;
+        }
         if target_linker != linker_mode {
             return Ok(None);
         }
@@ -2945,6 +2973,10 @@ fn try_prepare_shared_workspace_setup(
         {
             return Ok(None);
         }
+        selected_indices.push(idx);
+    }
+    if selected_indices.len() < 2 {
+        return Ok(None);
     }
 
     let resolution_mode = crate::resolution_mode_config::resolve_resolution_mode(
@@ -2958,17 +2990,47 @@ fn try_prepare_shared_workspace_setup(
         Some(table) => table.clone(),
         None => super::source_resolution::load_install_route_table(&workspace.root, client)?,
     };
-    let Ok(dependency_engine_policy) = crate::engine_check::prepare_dependency_policy_in_context(
+    if crate::engine_check::has_unhonored_workspace_yaml_patches(
         &workspace.root,
-        &workspace.root,
-        options.no_engine_strict,
-        options.json_output,
-        crate::engine_check::NodeVersionReuse::recorded(
-            super::state::observed_node_from_install_state(&workspace.root),
-        ),
-    ) else {
+        &workspace.root_package,
+    ) {
+        return Ok(None);
+    }
+    let Ok(dependency_engine_policy) =
+        crate::engine_check::dependency_policy_for_freshness_with_routes(
+            &workspace.root,
+            &workspace.root_package,
+            &global_config,
+            &route_table,
+            options.no_engine_strict,
+            options.json_output,
+            crate::engine_check::NodeVersionReuse::recorded(
+                super::state::observed_node_from_install_state(&workspace.root),
+            ),
+        )
+    else {
         return Ok(None);
     };
+    let Ok(root_engine_warnings) =
+        dependency_engine_policy.check_package_engines(&workspace.root_package)
+    else {
+        return Ok(None);
+    };
+    for &idx in &selected_indices {
+        let target = &targets[idx];
+        if target.path == workspace.root {
+            continue;
+        }
+        let Some(pkg) = packages_by_path.get(target.path.as_path()).copied() else {
+            return Ok(None);
+        };
+        if !pkg.engines.is_empty() {
+            match dependency_engine_policy.check_package_engines(pkg) {
+                Ok(warnings) if warnings.is_empty() => {}
+                Ok(_) | Err(_) => return Ok(None),
+            }
+        }
+    }
 
     // Next, authorize ONLY the selected `targets` reusing a single loaded
     // posture and global config, propagating security/approval errors directly
@@ -2993,7 +3055,8 @@ fn try_prepare_shared_workspace_setup(
         None;
     let mut shared_release_age: Option<crate::release_age_config::ReleaseAgeConfig> = None;
 
-    for target in targets {
+    for &idx in &selected_indices {
+        let target = &targets[idx];
         let Some(pkg) = packages_by_path.get(target.path.as_path()).copied() else {
             return Ok(None);
         };
@@ -3190,24 +3253,42 @@ fn try_prepare_shared_workspace_setup(
     let no_deps_security_json = serde_json::json!({
         "policy_extensions": policy_extension_stats.to_json(),
     });
-    Ok(Some(SharedWorkspaceSetup {
-        object_integrity_policy,
-        security_analysis_policy,
-        store_version,
-        linker_mode,
-        package_import_method,
-        strict_hoist,
-        auto_install_peers,
-        force_security_floor,
-        release_age_policy_key,
-        recorded_security_verification_key,
-        route_table,
-        dependency_engine_policy: Arc::new(dependency_engine_policy),
-        store,
-        store_v2,
-        target_security_json,
-        no_deps_security_json,
+    Ok(Some(PreparedSharedWorkspaceSetup {
+        setup: SharedWorkspaceSetup {
+            object_integrity_policy,
+            security_analysis_policy,
+            store_version,
+            linker_mode,
+            package_import_method,
+            strict_hoist,
+            auto_install_peers,
+            force_security_floor,
+            release_age_policy_key,
+            recorded_security_verification_key,
+            route_table,
+            dependency_engine_policy: Arc::new(dependency_engine_policy),
+            root_engine_warnings,
+            store,
+            store_v2,
+            target_security_json,
+            no_deps_security_json,
+        },
+        selected_indices,
+        deferred_indices: deferred_hoisted_indices,
     }))
+}
+
+struct ConsolidatedWarmReplayResult {
+    outcomes: Vec<(usize, WorkspaceInstallOutcome)>,
+    deferred_indices: Vec<usize>,
+}
+
+struct PrecomputedConsolidatedInstallHash {
+    hash: String,
+    dependency_engine_key: String,
+    node_runtime_fingerprint: Option<String>,
+    lockfile_path: PathBuf,
+    libc_answers_key: Option<String>,
 }
 
 struct PreparedConsolidatedTarget {
@@ -3218,11 +3299,13 @@ struct PreparedConsolidatedTarget {
     kind: &'static str,
     package_name: Option<String>,
     no_dependencies: bool,
+    override_set: OverrideSet,
     packages: Vec<InstallPackage>,
     unified_optional_peer_ids: HashSet<lpm_common::PackageInstanceId>,
     workspace_member_deps: Vec<WorkspaceMemberLink>,
     own_workspace_peers: workspace::OwnWorkspacePeers,
     authoritative_peer_context: bool,
+    dep_engine_warnings: Vec<String>,
 }
 
 struct PlannedConsolidatedTarget {
@@ -3233,6 +3316,7 @@ struct PlannedConsolidatedTarget {
         PathBuf,
         Arc<lpm_store::v2::GraphKey>,
     )>,
+    precomputed_install_hash: Option<PrecomputedConsolidatedInstallHash>,
 }
 
 /// Consolidated workspace warm replay: computes workspace setup once, validates
@@ -3263,7 +3347,7 @@ async fn try_run_consolidated_workspace_warm_replay(
     workspace_freshness_cache: &Arc<crate::workspace_discovery_cache::WorkspaceFreshnessCache>,
     root_provider_fingerprint: Option<Arc<workspace_resolution::RootProviderFingerprintSource>>,
     shared_root_route_table: Option<&RouteTable>,
-) -> Result<Option<Vec<WorkspaceInstallOutcome>>, LpmError> {
+) -> Result<Option<ConsolidatedWarmReplayResult>, LpmError> {
     if !consolidated_warm_replay_basic_gate(workspace, targets, options, locked_integrities, true) {
         return Ok(None);
     }
@@ -3283,8 +3367,18 @@ async fn try_run_consolidated_workspace_warm_replay(
     {
         return Ok(None);
     }
+    let existing_lockfile_version = existing_lockfile.metadata.lockfile_version;
+    let existing_libc_answers_key = (existing_lockfile_version
+        < lpm_lockfile::LOCKFILE_VERSION_WITH_VERIFIED_LIBC)
+        .then(|| existing_lockfile.libc_answers_key())
+        .flatten();
+    drop(existing_lockfile);
 
-    let Some(setup) = crate::workspace_discovery_cache::with_discovery(
+    let Some(PreparedSharedWorkspaceSetup {
+        setup,
+        selected_indices,
+        deferred_indices,
+    }) = crate::workspace_discovery_cache::with_discovery(
         Arc::clone(workspace),
         Arc::clone(workspace_freshness_cache),
         || {
@@ -3304,8 +3398,8 @@ async fn try_run_consolidated_workspace_warm_replay(
     };
     let setup = Arc::new(setup);
 
-    // Step 1 (read-only): extract replay packages for every target from the
-    // already-loaded workspace manifests and lockfile projections, then
+    // Step 1 (read-only): extract replay packages for every selected target from
+    // the already-loaded workspace manifests and lockfile projections, then
     // validate the union of all object SRIs against `store_v2` once.
     let mut packages_by_path = HashMap::with_capacity(workspace.members.len() + 1);
     packages_by_path.insert(workspace.root.as_path(), &workspace.root_package);
@@ -3314,7 +3408,6 @@ async fn try_run_consolidated_workspace_warm_replay(
     }
 
     let gate_stats = GateStats::default();
-    let empty_overrides = OverrideSet::empty();
     let workspace_member_names: HashSet<String> = workspace
         .members
         .iter()
@@ -3324,20 +3417,35 @@ async fn try_run_consolidated_workspace_warm_replay(
         .then(|| materialization_coordinator.optional_peer_index())
         .flatten();
 
-    let mut prepared_targets = Vec::with_capacity(targets.len());
+    let mut prepared_targets = Vec::with_capacity(selected_indices.len());
     let mut union_sris: HashSet<String> = HashSet::new();
 
-    for (index, target) in targets.iter().enumerate() {
+    for &index in &selected_indices {
+        let target = &targets[index];
         let Some(pkg) = packages_by_path.get(target.path.as_path()).copied() else {
             return Ok(None);
         };
+        let mut override_catalog_resolutions = Vec::new();
+        let Ok(override_state) = super::prepare_override_resolution_state_with_warnings(
+            super::OverrideResolutionInput {
+                package: pkg,
+                workspace_root: Some(&workspace.root_package),
+                workspace: Some(workspace.as_ref()),
+                project_dir: Some(&target.path),
+                catalog_resolutions: &mut override_catalog_resolutions,
+            },
+            false,
+        ) else {
+            return Ok(None);
+        };
+        let override_set = override_state.override_set;
         let mut deps = manifest_install_deps(pkg);
         if normalize_jsr_manifest_deps(&mut deps).is_err()
             || validate_workspace_self_dependencies(pkg, &mut deps).is_err()
         {
             return Ok(None);
         }
-        let ws_ctx = crate::workspace_discovery_cache::with_discovery(
+        let mut ws_ctx = crate::workspace_discovery_cache::with_discovery(
             Arc::clone(workspace),
             Arc::clone(workspace_freshness_cache),
             || {
@@ -3375,6 +3483,59 @@ async fn try_run_consolidated_workspace_warm_replay(
             return Ok(None);
         }
 
+        let mut target_dep_engine_warnings: Vec<crate::engine_check::DependencyEngineWarning> =
+            Vec::new();
+        for member_links in [
+            &mut ws_ctx.own_workspace_peers.links,
+            &mut ws_ctx.workspace_member_deps,
+        ] {
+            if member_links.is_empty() {
+                continue;
+            }
+            let mut kept_members = Vec::with_capacity(member_links.len());
+            for member in member_links.drain(..) {
+                let member_node_engine =
+                    if let Some(member_pkg) = packages_by_path.get(member.resolution_dir()) {
+                        member_pkg.engines.get("node").cloned()
+                    } else {
+                        match super::source_resolution::read_pkg_json_node_engine(
+                            member.resolution_dir(),
+                            &format!("workspace member at {}", member.resolution_dir().display()),
+                        ) {
+                            Ok(required) => required,
+                            Err(_) => return Ok(None),
+                        }
+                    };
+                let Some(required) = member_node_engine else {
+                    kept_members.push(member);
+                    continue;
+                };
+                match setup.dependency_engine_policy.decide_dependency(
+                    &member.name,
+                    &member.version,
+                    &required,
+                    member.optional,
+                ) {
+                    Ok(crate::engine_check::DependencyEngineDecision::Keep) => {
+                        kept_members.push(member);
+                    }
+                    Ok(crate::engine_check::DependencyEngineDecision::KeepWithWarning(warning)) => {
+                        target_dep_engine_warnings.push(
+                            crate::engine_check::DependencyEngineWarning::Mismatch(warning),
+                        );
+                        kept_members.push(member);
+                    }
+                    Ok(crate::engine_check::DependencyEngineDecision::Skip(warning)) => {
+                        target_dep_engine_warnings.push(
+                            crate::engine_check::DependencyEngineWarning::Skipped(warning),
+                        );
+                    }
+                    Err(_) => return Ok(None),
+                }
+            }
+            *member_links = kept_members;
+        }
+
         let no_dependencies = deps.is_empty()
             && ws_ctx.workspace_member_deps.is_empty()
             && ws_ctx.own_workspace_peers.links.is_empty();
@@ -3404,7 +3565,7 @@ async fn try_run_consolidated_workspace_warm_replay(
                         gate_stats: &gate_stats,
                         accept_unsafe_sources: false,
                         allow_cold_unverified_empty_tarball: true,
-                        overrides: Some(&empty_overrides),
+                        overrides: Some(&override_set),
                         auto_install_peers: setup.auto_install_peers,
                         store_context: Some((lpm_root, setup.store_version)),
                         linked_member_dirs: &|| Arc::new(HashSet::new()),
@@ -3437,12 +3598,37 @@ async fn try_run_consolidated_workspace_warm_replay(
             {
                 return Ok(None);
             }
-            // Bail to the full path if any package declares `engines.node`,
-            // is non-registry, is an LPM package (needs quality/attribution),
-            // or lacks a canonical sha512 store integrity.
+            if pkgs.iter().any(|p| p.node_engine.is_some()) {
+                let policy = Arc::clone(&setup.dependency_engine_policy);
+                let ambient = fast.lockfile.ambient_peer_installs.clone();
+                let engine_res = if !policy.node_resolution_is_ready()
+                    && tokio::runtime::Handle::try_current().is_ok_and(|h| {
+                        h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                    }) {
+                    tokio::task::block_in_place(|| {
+                        super::lockfile::filter_dependency_engine_packages_collecting(
+                            &mut pkgs,
+                            policy.as_ref(),
+                            &ambient,
+                        )
+                    })
+                } else {
+                    super::lockfile::filter_dependency_engine_packages_collecting(
+                        &mut pkgs,
+                        policy.as_ref(),
+                        &ambient,
+                    )
+                };
+                match engine_res {
+                    Ok((_, dep_warnings)) => target_dep_engine_warnings.extend(dep_warnings),
+                    Err(_) => return Ok(None),
+                }
+            }
+            // Bail to the full path if any package is non-registry, is an LPM
+            // package (needs quality/attribution), or lacks a canonical sha512
+            // store integrity.
             if pkgs.iter().any(|p| {
-                p.node_engine.is_some()
-                    || p.is_lpm
+                p.is_lpm
                     || !matches!(p.source_kind(), Ok(lpm_lockfile::Source::Registry { .. }))
                     || p.instance_id.is_none()
                     || !p
@@ -3460,11 +3646,9 @@ async fn try_run_consolidated_workspace_warm_replay(
             && let Some(index) = optional_peer_index.as_deref()
             && lpm_linker::v2::resolve_virtual_store_root(&target.path).1
         {
-            let mut unused_lockfile_pkgs = None;
-            let applied = index.apply_to_importer(
+            let applied = index.apply_to_importer_without_lockfile_snapshot(
                 &target.path,
                 &mut packages,
-                &mut unused_lockfile_pkgs,
                 &workspace_member_names,
             );
             unified_optional_peer_ids = applied.injected_provider_ids;
@@ -3476,6 +3660,14 @@ async fn try_run_consolidated_workspace_warm_replay(
             }
         }
 
+        let dep_engine_warnings = if target_dep_engine_warnings.is_empty() {
+            Vec::new()
+        } else {
+            setup
+                .dependency_engine_policy
+                .format_collected_dependency_warnings(&target_dep_engine_warnings)
+        };
+
         prepared_targets.push(PreparedConsolidatedTarget {
             index,
             name: target.name.clone(),
@@ -3484,11 +3676,13 @@ async fn try_run_consolidated_workspace_warm_replay(
             kind: target.kind,
             package_name: pkg.name.clone(),
             no_dependencies,
+            override_set,
             packages,
             unified_optional_peer_ids,
             workspace_member_deps: ws_ctx.workspace_member_deps,
             own_workspace_peers: ws_ctx.own_workspace_peers,
             authoritative_peer_context,
+            dep_engine_warnings,
         });
     }
 
@@ -3544,6 +3738,11 @@ async fn try_run_consolidated_workspace_warm_replay(
 
         // Step 2: enter rollback transactions for every selected target and
         // build all LinkPlanV2s + deduplicated union GraphKey worklist.
+        if !options_for_run.json_output {
+            setup
+                .dependency_engine_policy
+                .emit_root_warnings_once(&setup.root_engine_warnings);
+        }
         for prepared in &prepared_targets {
             state_coord
                 .enter_target(prepared.index, &prepared.path)
@@ -3701,7 +3900,109 @@ async fn try_run_consolidated_workspace_warm_replay(
                 prepared,
                 plan,
                 target_keys,
+                precomputed_install_hash: None,
             });
+        }
+
+        // When consolidated replay covers every workspace target, precompute
+        // per-target install hashes now and drop the parsed `existing` lockfile
+        // before `link_await` to release its heap footprint during linking.
+        if deferred_indices.is_empty() {
+            let ws_has_member_node_engines = workspace_for_run
+                .members
+                .iter()
+                .any(|member| member.package.engines.contains_key("node"));
+            let platform = lpm_store::v2::PlatformTuple::current();
+            let mut all_precomputed = true;
+            for planned in &mut planned_targets {
+                let importer_arc = Arc::<str>::from(planned.prepared.importer.as_str());
+                let path_for_hash = planned.prepared.path.clone();
+                let root_provider_fp = root_provider_fingerprint.clone();
+                let precomputed = crate::workspace_discovery_cache::scope(
+                    Arc::clone(&workspace_for_run),
+                    root_provider_fp,
+                    Arc::clone(&freshness_for_run),
+                    workspace_lockfile::scope(Arc::clone(&lock_coord), importer_arc, async {
+                        let projection =
+                            workspace_lockfile::active_workspace_projection_for_hash()?;
+                        let base_engine_key =
+                            setup.dependency_engine_policy.freshness_key_from_flags(
+                                projection.version_ok,
+                                projection.version_ok
+                                    && (projection.has_dep_node_engines
+                                        || ws_has_member_node_engines),
+                            );
+                        let node_runtime_fingerprint = match base_engine_key.as_str() {
+                            "none" | "legacy" | "0:disabled" => None,
+                            _ => setup
+                                .dependency_engine_policy
+                                .resolved_node_runtime_fingerprint()
+                                .map(str::to_owned),
+                        };
+                        let dependency_engine_key =
+                            super::state::fold_member_runtime_abi_into_engine_key(
+                                &path_for_hash,
+                                base_engine_key,
+                            );
+                        let pkg = crate::install_state::read_text_regular_file_capped_with_stamp(
+                            &path_for_hash.join("package.json"),
+                            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                        )
+                        .map(|(pkg, _)| pkg)
+                        .unwrap_or_default();
+                        let file_link_input =
+                            crate::install_state::collect_installed_file_link_manifest_input(
+                                &path_for_hash,
+                                &pkg,
+                                lpm_store::StoreVersion::from_env(),
+                                crate::install_state::LockRootPeerHint::Known(
+                                    projection.uses_root_peer_providers,
+                                ),
+                            );
+                        let mut stream_err = false;
+                        let hash =
+                            crate::install_state::compute_install_hash_v10_streamed_with_manifests(
+                                &pkg,
+                                |hasher| {
+                                    if (projection.stream_projection)(hasher).is_err() {
+                                        stream_err = true;
+                                    }
+                                },
+                                |hasher| file_link_input.feed_to_hasher(hasher),
+                                setup.linker_mode,
+                                setup.object_integrity_policy,
+                                &platform,
+                                crate::install_state::InstallHashContext {
+                                    dependency_engine_key: &dependency_engine_key,
+                                    security_analysis_policy: setup.security_analysis_policy,
+                                },
+                            );
+                        if stream_err {
+                            return None;
+                        }
+                        Some(PrecomputedConsolidatedInstallHash {
+                            hash,
+                            dependency_engine_key,
+                            node_runtime_fingerprint,
+                            lockfile_path: projection.path,
+                            libc_answers_key: existing_libc_answers_key.clone(),
+                        })
+                    }),
+                )
+                .await;
+                if precomputed.is_some() {
+                    planned.precomputed_install_hash = precomputed;
+                } else {
+                    all_precomputed = false;
+                }
+            }
+            let capture_lockfile = options_for_run.dedupe_options.as_ref().is_some_and(|opts| {
+                opts.output_mode == InstallOutputMode::CaptureOnly
+                    || opts.captured_lockfile.is_some()
+            });
+            if all_precomputed && lock_coord.drop_existing_for_warm_replay(capture_lockfile) {
+                workspace_resolution::trim_allocator_now();
+            }
         }
 
         // Single union virtual-store materialization pass over deduplicated GraphKeys.
@@ -3745,15 +4046,17 @@ async fn try_run_consolidated_workspace_warm_replay(
         let target_count = planned_targets.len();
         let wire_concurrency = concurrency.max(1);
         let mut pending_targets = planned_targets.into_iter();
-        let mut wire_tasks: tokio::task::JoinSet<Result<(usize, WorkspaceInstallOutcome), LpmError>> =
-            tokio::task::JoinSet::new();
-        let mut outcomes: Vec<Option<WorkspaceInstallOutcome>> =
+        let mut wire_tasks: tokio::task::JoinSet<
+            Result<(usize, usize, WorkspaceInstallOutcome), LpmError>,
+        > = tokio::task::JoinSet::new();
+        let mut outcomes: Vec<Option<(usize, WorkspaceInstallOutcome)>> =
             (0..target_count).map(|_| None).collect();
         let mut first_error: Option<LpmError> = None;
 
         let spawn_wire = |wire_tasks: &mut tokio::task::JoinSet<
-            Result<(usize, WorkspaceInstallOutcome), LpmError>,
+            Result<(usize, usize, WorkspaceInstallOutcome), LpmError>,
         >,
+                          slot: usize,
                           planned: PlannedConsolidatedTarget| {
             let setup = Arc::clone(&setup);
             let union_materialized = Arc::clone(&union_materialized);
@@ -3782,14 +4085,17 @@ async fn try_run_consolidated_workspace_warm_replay(
                                 kind,
                                 package_name,
                                 no_dependencies,
+                                override_set,
                                 packages,
                                 unified_optional_peer_ids,
                                 workspace_member_deps,
                                 own_workspace_peers,
+                                dep_engine_warnings,
                                 ..
                             } = planned.prepared;
                             let plan = planned.plan;
                             let target_keys = planned.target_keys;
+                            let precomputed_install_hash = planned.precomputed_install_hash;
 
                             let _permit = finalize_sem.acquire_owned().await.map_err(|_| {
                                 LpmError::Internal("workspace finalize semaphore closed".into())
@@ -3870,6 +4176,36 @@ async fn try_run_consolidated_workspace_warm_replay(
                                             &path_for_wire,
                                             json_output,
                                         );
+
+                                        // 2b. Persist or clear `.lpm/overrides-state.json`.
+                                        let prior_overrides =
+                                            crate::overrides_state::read_state(&path_for_wire);
+                                        if !override_set.is_empty() {
+                                            let prior_applied = prior_overrides
+                                                .as_ref()
+                                                .map(|s| s.applied.clone())
+                                                .unwrap_or_default();
+                                            let state = crate::overrides_state::OverridesState::capture_preserving_applied(
+                                                &override_set,
+                                                prior_applied,
+                                            );
+                                            if let Err(error) = crate::overrides_state::write_state(
+                                                &path_for_wire,
+                                                &state,
+                                            ) {
+                                                tracing::warn!(
+                                                    "failed to write overrides-state.json: {error}"
+                                                );
+                                            }
+                                        } else if prior_overrides.is_some()
+                                            && let Err(error) = crate::overrides_state::delete_state(
+                                                &path_for_wire,
+                                            )
+                                        {
+                                            tracing::warn!(
+                                                "failed to delete stale overrides-state.json: {error}"
+                                            );
+                                        }
 
                                         // 3. Persist per-target build-state.json using verified
                                         //    scriptless store fast path (unsynced atomic write).
@@ -3964,20 +4300,58 @@ async fn try_run_consolidated_workspace_warm_replay(
                                     Arc::clone(&lock_coord),
                                     importer_arc,
                                     async move {
-                                        super::state::write_post_install_hash_with_proof(
-                                            &path_for_hash,
-                                            setup_for_hash.linker_mode,
-                                            setup_for_hash.object_integrity_policy,
-                                            setup_for_hash.security_analysis_policy,
-                                            setup_for_hash.dependency_engine_policy.as_ref(),
-                                            setup_for_hash.release_age_policy_key.as_deref(),
-                                            Some(
-                                                setup_for_hash
-                                                    .recorded_security_verification_key
-                                                    .as_str(),
-                                            ),
-                                            None,
-                                        );
+                                        if let Some(precomputed) = precomputed_install_hash {
+                                            let platform = lpm_store::v2::PlatformTuple::current();
+                                            if let Err(error) = crate::install_state::write_install_hash_with_known_runtime_state_and_mtime_policy(
+                                                &path_for_hash,
+                                                &precomputed.hash,
+                                                setup_for_hash.linker_mode,
+                                                setup_for_hash.object_integrity_policy,
+                                                &platform,
+                                                &precomputed.dependency_engine_key,
+                                                crate::install_state::KnownInstallHashRuntimeState {
+                                                    lockfile_path: &precomputed.lockfile_path,
+                                                    node_runtime_fingerprint: precomputed
+                                                        .node_runtime_fingerprint
+                                                        .as_deref(),
+                                                    security_analysis_policy: setup_for_hash
+                                                        .security_analysis_policy,
+                                                    sync_noop_proof: None,
+                                                    release_age_policy_key: setup_for_hash
+                                                        .release_age_policy_key
+                                                        .as_deref(),
+                                                    security_verification_key: Some(
+                                                        setup_for_hash
+                                                            .recorded_security_verification_key
+                                                            .as_str(),
+                                                    ),
+                                                    libc_answers_key: precomputed
+                                                        .libc_answers_key
+                                                        .as_deref(),
+                                                },
+                                                crate::install_state::InstallHashMtimePolicy::Disable,
+                                            ) {
+                                                tracing::warn!(
+                                                    "failed to write `.lpm/install-hash` after install ({error}) — \
+                                                     the next freshness check will fall through to the slow path"
+                                                );
+                                            }
+                                        } else {
+                                            super::state::write_post_install_hash_with_proof(
+                                                &path_for_hash,
+                                                setup_for_hash.linker_mode,
+                                                setup_for_hash.object_integrity_policy,
+                                                setup_for_hash.security_analysis_policy,
+                                                setup_for_hash.dependency_engine_policy.as_ref(),
+                                                setup_for_hash.release_age_policy_key.as_deref(),
+                                                Some(
+                                                    setup_for_hash
+                                                        .recorded_security_verification_key
+                                                        .as_str(),
+                                                ),
+                                                None,
+                                            );
+                                        }
                                         crate::install_state::remove_omit_install_state(
                                             &path_for_hash,
                                         );
@@ -3987,6 +4361,12 @@ async fn try_run_consolidated_workspace_warm_replay(
                             .await;
 
                             lock_coord.release_projection_content(&importer);
+
+                            if !options_for_target.json_output {
+                                for warning in &dep_engine_warnings {
+                                    crate::output::warn(warning);
+                                }
+                            }
 
                             let duration = duration_ms(target_started.elapsed());
                             let report = options_for_target.json_output.then(|| {
@@ -4028,6 +4408,27 @@ async fn try_run_consolidated_workspace_warm_replay(
                                         "warnings": [],
                                     })
                                 };
+                                if !setup.root_engine_warnings.is_empty()
+                                    || !dep_engine_warnings.is_empty()
+                                {
+                                    let details: Vec<serde_json::Value> = setup
+                                        .root_engine_warnings
+                                        .iter()
+                                        .chain(dep_engine_warnings.iter())
+                                        .map(|message| {
+                                            serde_json::json!({
+                                                "code": "engine_mismatch",
+                                                "message": message,
+                                            })
+                                        })
+                                        .collect();
+                                    crate::install::report_capture::attach_warning_details(
+                                        &mut json,
+                                        details,
+                                        true,
+                                        true,
+                                    );
+                                }
                                 if emit_timing {
                                     json["timing"] = serde_json::json!({
                                         "resolve_ms": 0u64,
@@ -4044,6 +4445,7 @@ async fn try_run_consolidated_workspace_warm_replay(
                             });
 
                             Ok::<_, LpmError>((
+                                slot,
                                 index,
                                 WorkspaceInstallOutcome {
                                     name,
@@ -4060,21 +4462,24 @@ async fn try_run_consolidated_workspace_warm_replay(
             ));
         };
 
+        let mut next_slot = 0usize;
         while wire_tasks.len() < wire_concurrency {
             let Some(planned) = pending_targets.next() else {
                 break;
             };
-            spawn_wire(&mut wire_tasks, planned);
+            spawn_wire(&mut wire_tasks, next_slot, planned);
+            next_slot += 1;
         }
 
         while let Some(res) = wire_tasks.join_next().await {
             match res {
-                Ok(Ok((index, outcome))) => {
-                    outcomes[index] = Some(outcome);
+                Ok(Ok((slot, index, outcome))) => {
+                    outcomes[slot] = Some((index, outcome));
                     if first_error.is_none()
                         && let Some(planned) = pending_targets.next()
                     {
-                        spawn_wire(&mut wire_tasks, planned);
+                        spawn_wire(&mut wire_tasks, next_slot, planned);
+                        next_slot += 1;
                     }
                 }
                 Ok(Err(error)) => {
@@ -4098,9 +4503,13 @@ async fn try_run_consolidated_workspace_warm_replay(
         tracing::debug!(
             target: "lpm_workspace_replay",
             targets = target_count,
+            deferred = deferred_indices.len(),
             "consolidated_workspace_warm_replay_used"
         );
-        Ok(Some(outcomes.into_iter().flatten().collect()))
+        Ok(Some(ConsolidatedWarmReplayResult {
+            outcomes: outcomes.into_iter().flatten().collect(),
+            deferred_indices,
+        }))
     })
     .await
 }
@@ -8257,14 +8666,30 @@ mod tests {
             .overrides
             .insert("left-pad".to_string(), "1.3.0".to_string());
         assert!(
-            !consolidated_warm_replay_basic_gate(
+            consolidated_warm_replay_basic_gate(
                 &root_overrides_ws,
                 &member_only_targets,
                 &options,
                 None,
                 true
             ),
-            "filtered replay omitting root must still bail when root declares overrides"
+            "consolidated warm replay must allow workspaces declaring supported overrides"
+        );
+
+        let mut root_unsupported_overrides_ws = (*workspace).clone();
+        root_unsupported_overrides_ws
+            .root_package
+            .unsupported_override_values
+            .push("overrides.nested".to_string());
+        assert!(
+            !consolidated_warm_replay_basic_gate(
+                &root_unsupported_overrides_ws,
+                &member_only_targets,
+                &options,
+                None,
+                true
+            ),
+            "filtered replay omitting root must still bail when root declares unsupported override shapes"
         );
 
         let mut root_pnpm_ext_ws = (*workspace).clone();
@@ -8988,5 +9413,179 @@ mod tests {
             uncovered_nested_workspace_members(&ws_malformed).is_empty(),
             "malformed manifest inside root-excluded directory must not trigger a warning"
         );
+    }
+
+    #[tokio::test]
+    async fn consolidated_warm_replay_skips_incompatible_optional_workspace_peers_and_publish_config_directory_members()
+     {
+        let home = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        std::fs::write(
+            root.join("package.json"),
+            r#"{
+  "name": "consolidated-member-engine-ws",
+  "private": true,
+  "workspaces": ["packages/*", "apps/*"]
+}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("packages/peer-future")).unwrap();
+        std::fs::write(
+            root.join("packages/peer-future/package.json"),
+            r#"{
+  "name": "peer-future",
+  "version": "1.0.0",
+  "engines": { "node": ">=99.0.0" }
+}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("packages/pub-future/dist")).unwrap();
+        std::fs::write(
+            root.join("packages/pub-future/package.json"),
+            r#"{
+  "name": "pub-future",
+  "version": "1.0.0",
+  "publishConfig": { "directory": "dist" }
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/pub-future/dist/package.json"),
+            r#"{
+  "name": "pub-future",
+  "version": "1.0.0",
+  "engines": { "node": ">=99.0.0" }
+}"#,
+        )
+        .unwrap();
+        for (dir, name) in [("apps/a", "app-a"), ("apps/b", "app-b")] {
+            let member_dir = root.join(dir);
+            std::fs::create_dir_all(&member_dir).unwrap();
+            std::fs::write(
+                member_dir.join("package.json"),
+                format!(
+                    r#"{{
+  "name": "{name}",
+  "version": "1.0.0",
+  "peerDependencies": {{ "peer-future": "workspace:*" }},
+  "peerDependenciesMeta": {{ "peer-future": {{ "optional": true }} }},
+  "optionalDependencies": {{ "pub-future": "workspace:*" }}
+}}"#
+                ),
+            )
+            .unwrap();
+        }
+
+        // Write a current-version workspace lockfile covering apps/a and apps/b.
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        lockfile
+            .importers
+            .insert(".".to_string(), lpm_lockfile::ImporterSnapshot::default());
+        lockfile.importers.insert(
+            "apps/a".to_string(),
+            lpm_lockfile::ImporterSnapshot::default(),
+        );
+        lockfile.importers.insert(
+            "apps/b".to_string(),
+            lpm_lockfile::ImporterSnapshot::default(),
+        );
+        lockfile
+            .write_to_file(&root.join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let ws = Arc::new(lpm_workspace::discover_workspace(root).unwrap().unwrap());
+        let target_dirs = vec![root.join("apps/a"), root.join("apps/b")];
+        let targets = select_workspace_install_targets(
+            &ws,
+            TargetSelection::Projects(&target_dirs),
+            InstallOmitPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(targets.len(), 2);
+
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some("file".into())),
+            ("LPM_PROVENANCE_ENFORCE", None),
+            ("LPM_SERIAL_LINK", None),
+        ]);
+        let lpm_root = lpm_common::LpmRoot::from_env().unwrap();
+
+        let mut options = test_options();
+        options.json_output = true;
+        options.no_engine_strict = false;
+        options.frozen_lockfile = FrozenLockfileMode::Never;
+        options.lpm_skills_preference = crate::lpm_skills_config::LpmSkillsPreference::Disabled;
+        let options = Arc::new(options);
+
+        let client = RegistryClient::new().with_cache_dir(None);
+        let materialization =
+            Arc::new(workspace_materialization::WorkspaceMaterializationCoordinator::default());
+        let lockfile_coordinator =
+            Arc::new(workspace_lockfile::WorkspaceLockfileCoordinator::new(&ws.root, &[]).unwrap());
+        let project_state_coordinator =
+            Arc::new(workspace_project_state::WorkspaceProjectStateCoordinator::new(targets.len()));
+        let freshness_cache =
+            Arc::new(crate::workspace_discovery_cache::WorkspaceFreshnessCache::default());
+
+        let result = try_run_consolidated_workspace_warm_replay(
+            &ws,
+            &targets,
+            &options,
+            2,
+            &client,
+            &lpm_root,
+            None,
+            &materialization,
+            &lockfile_coordinator,
+            &project_state_coordinator,
+            &freshness_cache,
+            None,
+            None,
+        )
+        .await
+        .expect("consolidated replay must not error")
+        .expect("consolidated workspace warm replay must run for TargetSelection::Projects(&[apps/a, apps/b])");
+
+        assert!(result.deferred_indices.is_empty());
+        assert_eq!(result.outcomes.len(), 2);
+        for (app_dir, name) in [("apps/a", "app-a"), ("apps/b", "app-b")] {
+            assert!(
+                !root.join(app_dir).join("node_modules/peer-future").exists(),
+                "{app_dir} must skip incompatible optional workspace peer `peer-future`"
+            );
+            assert!(
+                !root.join(app_dir).join("node_modules/pub-future").exists(),
+                "{app_dir} must skip incompatible publishConfig.directory member `pub-future`"
+            );
+            let (_, outcome) = result
+                .outcomes
+                .iter()
+                .find(|(_, o)| o.name == name)
+                .expect("outcome present");
+            let report = outcome.report.as_ref().expect("json report captured");
+            let engine_warnings: Vec<&str> = report["warning_details"]
+                .as_array()
+                .expect("warning_details array")
+                .iter()
+                .filter(|w| w["code"] == "engine_mismatch")
+                .filter_map(|w| w["message"].as_str())
+                .collect();
+            assert!(
+                engine_warnings
+                    .iter()
+                    .any(|m| m.contains("peer-future@1.0.0") && m.contains("skipping")),
+                "{name} consolidated replay must emit skip warning for optional workspace peer `peer-future`, got: {engine_warnings:?}"
+            );
+            assert!(
+                engine_warnings
+                    .iter()
+                    .any(|m| m.contains("pub-future@1.0.0") && m.contains("skipping")),
+                "{name} consolidated replay must emit skip warning for publishConfig.directory member `pub-future`, got: {engine_warnings:?}"
+            );
+        }
     }
 }

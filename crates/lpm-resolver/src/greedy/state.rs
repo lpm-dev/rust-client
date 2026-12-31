@@ -1125,15 +1125,14 @@ impl ResolveState {
                 let selected_peer_bindings = peer_bindings.get(&(node_index as NodeId));
                 let resolution_id = lpm_common::ResolutionNodeId::new(node_index as NodeId);
                 let is_local_override = local_override_nodes.contains(&(node_index as NodeId));
-                let version_view = cache.get(&n.canonical).and_then(|info| {
+                let cached_info = cache.get(&n.canonical).map(|info| {
                     if is_local_override {
-                        info.local_override_info()
-                            .unwrap_or(info.as_ref())
-                            .version_view(ver_str)
+                        info.local_override_info().unwrap_or(info.as_ref())
                     } else {
-                        info.version_view(ver_str)
+                        info.as_ref()
                     }
                 });
+                let version_view = cached_info.and_then(|info| info.version_view(ver_str));
 
                 // Sort each parent's dependency list by local_name for
                 // byte-identical lockfile output across resolver arms.
@@ -1245,14 +1244,8 @@ impl ResolveState {
                     })
                     .collect();
 
-                let (publish_time_evidence, packument_modified) = cache
-                    .get(&n.canonical)
-                    .map(|info| {
-                        let effective_info = if is_local_override {
-                            info.local_override_info().unwrap_or(info.as_ref())
-                        } else {
-                            info.as_ref()
-                        };
+                let (publish_time_evidence, packument_modified) = cached_info
+                    .map(|effective_info| {
                         (
                             policy.publish_time_evidence_for_cached(effective_info, ver_str),
                             effective_info.modified.clone(),
@@ -1294,19 +1287,40 @@ impl ResolveState {
         // insertion order, which under fusion follows manifest-arrival order
         // rather than walker-arm alphabetic-BFS order. Sorting by version on
         // tie makes the total order deterministic and arm-independent.
-        out.sort_by_cached_key(|pkg| {
-            let peer_key: Vec<(String, String, String)> = pkg
-                .peers
-                .iter()
-                .map(|p| {
-                    (
-                        p.local_name.clone(),
-                        p.target_name.clone(),
-                        p.target_version.clone(),
-                    )
+        fn resolver_package_sort_cow(pkg: &ResolverPackage) -> std::borrow::Cow<'_, str> {
+            match pkg {
+                ResolverPackage::Root => std::borrow::Cow::Borrowed("<root>"),
+                ResolverPackage::Npm {
+                    name,
+                    context: None,
+                } => std::borrow::Cow::Borrowed(name.as_str()),
+                other => std::borrow::Cow::Owned(other.to_string()),
+            }
+        }
+
+        out.sort_by(|a, b| {
+            resolver_package_sort_cow(&a.package)
+                .as_ref()
+                .cmp(resolver_package_sort_cow(&b.package).as_ref())
+                .then_with(|| a.version.cmp(&b.version))
+                .then_with(|| {
+                    a.peers
+                        .iter()
+                        .map(|p| {
+                            (
+                                p.local_name.as_str(),
+                                p.target_name.as_str(),
+                                p.target_version.as_str(),
+                            )
+                        })
+                        .cmp(b.peers.iter().map(|p| {
+                            (
+                                p.local_name.as_str(),
+                                p.target_name.as_str(),
+                                p.target_version.as_str(),
+                            )
+                        }))
                 })
-                .collect();
-            (pkg.package.to_string(), pkg.version.clone(), peer_key)
         });
         out
     }

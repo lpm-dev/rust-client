@@ -147,6 +147,7 @@ fn reconcile_bin_dir(bin_dir: &Path, desired: &HashSet<String>) -> Result<(), Lp
 /// shims for transitive deps are unreachable from project scripts
 /// without an explicit `npx`/`require.resolve` round-trip, and
 /// hoisted-mode v1 only emits direct-dep shims either.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn create_bin_links_v2(
     project_dir: &Path,
     virtual_store_root: &Path,
@@ -155,6 +156,8 @@ pub(super) fn create_bin_links_v2(
     key_map: &KeyMap,
     compatibility_links: &CompatibilityLinks,
     include_hidden_node_path: bool,
+    observed_no_bin: Option<&HashSet<String>>,
+    use_cached_manifest_hints: bool,
 ) -> Result<Vec<String>, LpmError> {
     let bin_dir = project_dir.join("node_modules").join(".bin");
     let project_node_modules = project_dir.join("node_modules");
@@ -190,6 +193,21 @@ pub(super) fn create_bin_links_v2(
             };
             let _ = compatibility_links;
             let _ = store;
+            if use_cached_manifest_hints
+                && v2t.target.patch_fingerprint.is_none()
+                && v2t.target.materialization == crate::Materialization::CasBacked
+                && (observed_no_bin.is_some_and(|set| set.contains(key.dir_name()))
+                    || (v2t.known_no_lifecycle_scripts()
+                        && (v2t
+                            .verified_object_integrity
+                            .as_ref()
+                            .and_then(|v| v.has_bin())
+                            == Some(false)
+                            || v2t.fresh_object.as_ref().and_then(|obj| obj.has_bin())
+                                == Some(false))))
+            {
+                continue;
+            }
             let pkg_dir = super::project_store::link_package_dir_in(virtual_store_root, key);
             pkg_json_path.clear();
             pkg_json_path.push(&pkg_dir);

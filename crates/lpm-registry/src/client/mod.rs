@@ -58,7 +58,8 @@ pub use self::auth::AuthPosture;
 pub use self::body::parse_capped_api_json;
 pub use self::cache::{
     CachedPlatformMetadata, CachedPlatformVersion, CachedVersionManifestSummary,
-    ensure_private_metadata_cache_dir, set_metadata_cache_validation_time,
+    ensure_private_metadata_cache_dir, open_regular_cache_file, set_metadata_cache_validation_time,
+    valid_metadata_cache_content_id,
 };
 pub use self::ci_read::{CiReadExchange, CiReadPurpose, CiReadToken, CiRefusedReads};
 pub use self::firewall::{
@@ -76,7 +77,9 @@ pub use self::install_accounting::{
 };
 pub use self::manifest::ManifestVersionMetadata;
 pub use self::mcp::{HostedMcpAnswer, HostedMcpRequest, MAX_HOSTED_MCP_RESPONSE_BYTES};
-pub use self::metadata::{BatchMetadataEntryStream, ReleaseTimeSuffixHint};
+pub use self::metadata::{
+    BatchMetadataEntryStream, LocalProjectionProbeRequest, ReleaseTimeSuffixHint,
+};
 pub use self::projection::{
     MetadataProjection, NoProjection, OUTDATED_VERSIONS_PROJECTION_FORMAT, ProjectionBodyReader,
     ProjectionSlot, ResolutionMetadata, StaleResolverView,

@@ -761,7 +761,7 @@ jobs:
           test -x "$LLVM_PROFDATA"
 
           ORIG_RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=/work=/lpm --remap-path-prefix=/cargo=/c"
-          PASS1_RUSTFLAGS="$ORIG_RUSTFLAGS -Cprofile-generate=/pgo/profraw"
+          PASS1_RUSTFLAGS="$ORIG_RUSTFLAGS -Cprofile-generate=/pgo/profraw -Cllvm-args=-pgo-temporal-instrumentation"
 
           RUSTFLAGS="$PASS1_RUSTFLAGS" docker run --rm \
             --user "$(id -u):$(id -g)" \
@@ -808,10 +808,11 @@ jobs:
               --profraw-dir /pgo/profraw \
               --work-dir /pgo/train-work
 
-          "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "$PGO_DIR/profraw"/*.profraw
+          "$LLVM_PROFDATA" merge --temporal-profile-max-trace-length=100000 -o "$PGO_DIR/merged.profdata" "$PGO_DIR/profraw"/*.profraw
+          "$LLVM_PROFDATA" order --output="$PGO_DIR/lpm-linux.order" "$PGO_DIR/merged.profdata"
           rm -rf "$PGO_DIR/pass1-target" "$PGO_DIR/build-profraw" "$PGO_DIR/profraw" "$PGO_DIR/train-work"
 
-          PASS2_RUSTFLAGS="$ORIG_RUSTFLAGS -Cprofile-use=/pgo/merged.profdata"
+          PASS2_RUSTFLAGS="$ORIG_RUSTFLAGS -Cprofile-use=/pgo/merged.profdata -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,--symbol-ordering-file=/pgo/lpm-linux.order -C link-arg=-Wl,--no-warn-symbol-ordering"
           RUSTFLAGS="$PASS2_RUSTFLAGS" docker run --rm \
             --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD,target=/work" \
@@ -878,7 +879,7 @@ jobs:
 
           CARGO_TARGET_DIR="$PGO_DIR/pass1-target" \
             LLVM_PROFILE_FILE="$PGO_DIR/build-profraw/build-%p-%m.profraw" \
-            RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw" \
+            RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw -Cllvm-args=-pgo-temporal-instrumentation" \
             cargo rustc --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -Clto=thin -C link-arg=-static
 
           docker run --rm --network none \
@@ -891,10 +892,11 @@ jobs:
               --profraw-dir /pgo/profraw \
               --work-dir /pgo/train-work
 
-          "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "$PGO_DIR/profraw"/*.profraw
+          "$LLVM_PROFDATA" merge --temporal-profile-max-trace-length=100000 -o "$PGO_DIR/merged.profdata" "$PGO_DIR/profraw"/*.profraw
+          "$LLVM_PROFDATA" order --output="$PGO_DIR/lpm-linux.order" "$PGO_DIR/merged.profdata"
           rm -rf "$PGO_DIR/pass1-target" "$PGO_DIR/build-profraw" "$PGO_DIR/profraw" "$PGO_DIR/train-work"
 
-          RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata" \
+          RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,--symbol-ordering-file=$PGO_DIR/lpm-linux.order -C link-arg=-Wl,--no-warn-symbol-ordering" \
             cargo rustc --locked --release --target "$MATRIX_TARGET" -p lpm-cli --bin lpm-rs -- -C link-arg=-static
 
       - name: Stage non-macOS binary

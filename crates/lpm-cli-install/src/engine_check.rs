@@ -173,6 +173,20 @@ pub enum DependencyEngineDecision {
     Skip(String),
 }
 
+/// Engine warning collected during a silent/batched dependency engine check
+/// for deferred emission once a consolidated replay commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DependencyEngineWarning {
+    Mismatch(String),
+    Skipped(String),
+}
+
+/// Returns `true` when `pnpm-workspace.yaml` declares unhonored
+/// `patchedDependencies` that must fail the install with migration guidance.
+pub fn has_unhonored_workspace_yaml_patches(root_dir: &Path, root_pkg: &PackageJson) -> bool {
+    unhonored_workspace_yaml_patches(root_dir, root_pkg).is_some()
+}
+
 const MAX_DEPENDENCY_ENGINE_WARNINGS: usize = 5;
 
 pub struct DependencyEnginePolicy {
@@ -294,6 +308,90 @@ impl DependencyEnginePolicy {
                 source,
             }),
         }
+    }
+
+    /// Check a package manifest's own `engines` (`lpm` and `node`) using this
+    /// policy's cached Node version without spawning a fresh probe or emitting
+    /// warnings directly.
+    pub fn check_package_engines(&self, pkg: &PackageJson) -> Result<Vec<String>, LpmError> {
+        if pkg.engines.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lpm_result = check_lpm_engine(&pkg.engines);
+        let node_result = pkg.engines.get("node").map_or(Ok(()), |required| {
+            self.check_node_requirement(required, "package.json > engines.node".to_string())
+        });
+        if !self.engine_strict.root {
+            let mut warnings = Vec::new();
+            if let Err(msg) = &lpm_result {
+                warnings.push(format!("{msg} (engine-strict disabled, ignoring)"));
+            }
+            if let Err(msg) = &node_result {
+                warnings.push(format!("{msg} (engine-strict disabled, ignoring)"));
+            }
+            return Ok(warnings);
+        }
+        lpm_result.map_err(|m| m.into_error("lpm"))?;
+        node_result.map_err(|m| m.into_error("node"))?;
+        Ok(Vec::new())
+    }
+
+    /// Emit root engine mismatch warnings once per workspace root in human
+    /// mode, sharing the same process-wide deduplication set as
+    /// `enforce_root_with_policy`.
+    pub fn emit_root_warnings_once(&self, warnings: &[String]) {
+        if self.json_output {
+            return;
+        }
+        for warning in warnings {
+            emit_root_engine_warning_once(&self.script_cwd, warning);
+        }
+    }
+
+    /// Format collected per-target dependency engine warnings using the same
+    /// missing-node collapse and `MAX_DEPENDENCY_ENGINE_WARNINGS` cap as
+    /// [`Self::warn_dependency_mismatch`] and [`Self::warn`].
+    pub fn format_collected_dependency_warnings(
+        &self,
+        warnings: &[DependencyEngineWarning],
+    ) -> Vec<String> {
+        if warnings.is_empty() {
+            return Vec::new();
+        }
+        let missing_node = self.effective_node_version().is_none();
+        let mut emitted_missing_node = false;
+        let mut emitted_dep = 0usize;
+        let mut out = Vec::with_capacity(warnings.len());
+        for warning in warnings {
+            match warning {
+                DependencyEngineWarning::Skipped(message) => {
+                    out.push(message.clone());
+                }
+                DependencyEngineWarning::Mismatch(message) => {
+                    if missing_node {
+                        if !emitted_missing_node {
+                            emitted_missing_node = true;
+                            out.push(message.clone());
+                        }
+                        continue;
+                    }
+                    if emitted_dep < MAX_DEPENDENCY_ENGINE_WARNINGS {
+                        out.push(message.clone());
+                    } else if emitted_dep == MAX_DEPENDENCY_ENGINE_WARNINGS {
+                        let suffix = if !self.engine_strict.root {
+                            "engine-strict disabled, ignoring"
+                        } else {
+                            "set engine-strict = true to enforce"
+                        };
+                        out.push(format!(
+                            "additional dependencies declare incompatible engines.node ({suffix})"
+                        ));
+                    }
+                    emitted_dep += 1;
+                }
+            }
+        }
+        out
     }
 
     pub fn resolved_engine_strict(&self) -> ResolvedEngineStrict {
@@ -1029,6 +1127,22 @@ pub fn enforce_with_root(
     enforce_root_with_policy(root_pkg, &policy)
 }
 
+fn emit_root_engine_warning_once(root_dir: &Path, warning: &str) {
+    static EMITTED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
+    > = std::sync::OnceLock::new();
+    let should_emit = {
+        let mut guard = EMITTED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert((root_dir.to_path_buf(), warning.to_string()))
+    };
+    if should_emit {
+        output::warn(warning);
+    }
+}
+
 fn enforce_root_with_policy(
     root_pkg: &PackageJson,
     policy: &DependencyEnginePolicy,
@@ -1069,20 +1183,7 @@ fn enforce_root_with_policy(
             if policy.json_output {
                 return;
             }
-            static EMITTED: std::sync::OnceLock<
-                std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
-            > = std::sync::OnceLock::new();
-            let should_emit = {
-                let mut guard = EMITTED
-                    .get_or_init(Default::default)
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let key = (policy.script_cwd.clone(), msg.to_string());
-                guard.insert(key)
-            };
-            if should_emit {
-                output::warn(&warning);
-            }
+            emit_root_engine_warning_once(&policy.script_cwd, &warning);
         };
         if let Err(msg) = &lpm_result {
             emit_once(&msg.to_string());

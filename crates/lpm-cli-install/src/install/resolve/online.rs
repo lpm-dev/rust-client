@@ -208,6 +208,27 @@ pub(in crate::install) async fn run_online_resolution_phase(
         dependency_engine_policy,
     } = input;
 
+    // Start probing `node --version` eagerly on lockfile replays that carry
+    // host-platform-compatible optional engine-constrained packages so the
+    // version is ready before `dependency_engine_check_timing` when `node`
+    // responds quickly, while skipping the probe under `--omit=optional` or
+    // when only foreign-platform optional packages declare `engines.node`.
+    let eager_node_probe = lockfile_result
+        .as_ref()
+        .filter(|lockfile| {
+            should_eagerly_probe_node_runtime(
+                &lockfile.packages,
+                omit_policy.optional,
+                dependency_engine_policy.as_ref(),
+            )
+        })
+        .map(|_| {
+            let policy = Arc::clone(&dependency_engine_policy);
+            tokio::task::spawn_blocking(move || {
+                let _ = policy.resolved_node_runtime_fingerprint();
+            })
+        });
+
     // Workspace and `link:` dependencies install nothing from a registry, so
     // an install of only those asks for no verdicts.
     if lockfile_result.is_none()
@@ -521,6 +542,8 @@ pub(in crate::install) async fn run_online_resolution_phase(
                         let ms = resolve_start.elapsed().as_millis();
                         resolver_stage_timing = outcome.resolver_stage_timing;
                         ambient_peer_installs_for_lockfile = outcome.ambient_peer_installs;
+                        peer_warnings = outcome.peer_warnings;
+                        resolver_providers = outcome.resolver_providers;
                         (
                             outcome.packages,
                             ms,
@@ -1665,7 +1688,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                 arc_client.as_ref(),
                             );
                         }
-                        let resolve_result = &held_resolution.result;
+                        let resolve_result = &mut held_resolution.result;
                         let ms = resolve_start.elapsed().as_millis();
 
                         let peer_rules_cfg = pkg.lpm.as_ref().map(|l| &l.peer_dependency_rules);
@@ -1753,28 +1776,37 @@ pub(in crate::install) async fn run_online_resolution_phase(
                         ambient_peer_installs_for_lockfile =
                             resolve_result.ambient_peer_installs.clone();
 
-                        let mut packages = resolved_to_install_packages_with_workspace_members(
-                            &resolve_result.packages,
-                            deps,
-                            &resolve_result.root_aliases,
-                            &resolve_result.root_resolutions,
-                            &resolve_result.ambient_peer_installs,
-                            &resolve_result.cache,
-                            RegistrySourceContext::new(&route_table, arc_client.as_ref()),
-                            all_workspace_members,
-                            local_override_targets,
-                            &resolve_result.local_override_nodes,
-                            project_dir,
-                        )?;
+                        let removed_peer_resolution_ids: Vec<_> =
+                            if resolve_result.removed_peers.is_empty() {
+                                Vec::new()
+                            } else {
+                                resolve_result
+                                    .packages
+                                    .iter()
+                                    .map(|resolved| resolved.resolution_id)
+                                    .collect()
+                            };
+                        let resolved_packages = std::mem::take(&mut resolve_result.packages);
+                        let mut packages =
+                            resolved_to_install_packages_with_workspace_members_owned(
+                                resolved_packages,
+                                deps,
+                                &resolve_result.root_aliases,
+                                &resolve_result.root_resolutions,
+                                &resolve_result.ambient_peer_installs,
+                                &resolve_result.cache,
+                                RegistrySourceContext::new(&route_table, arc_client.as_ref()),
+                                all_workspace_members,
+                                local_override_targets,
+                                &resolve_result.local_override_nodes,
+                                project_dir,
+                            )?;
                         if !resolve_result.removed_peers.is_empty() {
-                            let instance_by_res_id: HashMap<_, _> = resolve_result
-                                .packages
-                                .iter()
+                            let instance_by_res_id: HashMap<_, _> = removed_peer_resolution_ids
+                                .into_iter()
                                 .zip(packages.iter())
-                                .filter_map(|(resolved, install_pkg)| {
-                                    install_pkg
-                                        .instance_id
-                                        .map(|id| (resolved.resolution_id, id))
+                                .filter_map(|(res_id, install_pkg)| {
+                                    install_pkg.instance_id.map(|id| (res_id, id))
                                 })
                                 .collect();
                             for (res_id, peer_name) in &resolve_result.removed_peers {
@@ -1834,12 +1866,16 @@ pub(in crate::install) async fn run_online_resolution_phase(
                             &non_registry_source_deps,
                             Some(&resolve_result.cache),
                         );
+                        let resolved_cache_len = resolve_result.cache.len();
                         if requested_v2_mode
                             && !v2_workspace_root_pre_resolve.install_pkgs.is_empty()
                         {
                             v2_resolve_cache = Some(Arc::clone(&resolve_result.cache));
                         }
                         drop(held_resolution);
+                        if v2_resolve_cache.is_none() && resolved_cache_len >= 128 {
+                            workspace_resolution::trim_allocator_now();
+                        }
                         (packages, ms, false, platform_skipped, latest)
                     }
                 }
@@ -1899,6 +1935,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
             }
         }
         let v2_cache = v2_resolve_cache.take();
+        let v2_cache_len = v2_cache.as_ref().map_or(0, |cache| cache.len());
         if !used_lockfile {
             apply_local_folder_sibling_peer_scope(
                 &mut packages,
@@ -1907,6 +1944,9 @@ pub(in crate::install) async fn run_online_resolution_phase(
             );
         }
         drop(v2_cache);
+        if v2_cache_len >= 128 {
+            workspace_resolution::trim_allocator_now();
+        }
     }
     strip_internal_source_override_roots(&mut packages, &synthetic_override_roots);
     if requested_v2_mode && !used_lockfile && !promoted_workspace_registry_roots.is_empty() {
@@ -2073,6 +2113,19 @@ pub(in crate::install) async fn run_online_resolution_phase(
         resolver_policy.skip_incompatible_platform(),
         json_output,
     )?;
+    if let Some(mut probe) = eager_node_probe
+        && dependency_engine_policy.skips_optional_mismatches()
+        && packages
+            .iter()
+            .any(|package| package.optional && package.node_engine.is_some())
+    {
+        // Fast local `node --version` probes settle within a few milliseconds
+        // so the full package set enters fetch overlap together, while slow
+        // version-manager shims stay bounded and retain `AfterNodeProbe`
+        // download overlap for independent packages.
+        const EAGER_NODE_PROBE_WAIT: std::time::Duration = std::time::Duration::from_millis(15);
+        let _ = tokio::time::timeout(EAGER_NODE_PROBE_WAIT, &mut probe).await;
+    }
     let engine_check_timing =
         dependency_engine_check_timing(&packages, &dependency_engine_policy, requested_v2_mode);
     if engine_check_timing == EngineCheckTiming::AfterNodeProbe
@@ -2525,6 +2578,21 @@ fn locked_root_package_for_name<'a>(
     })
 }
 
+fn should_eagerly_probe_node_runtime(
+    packages: &[InstallPackage],
+    omit_optional: bool,
+    policy: &crate::engine_check::DependencyEnginePolicy,
+) -> bool {
+    !omit_optional
+        && !policy.node_resolution_is_ready()
+        && policy.skips_optional_mismatches()
+        && packages.iter().any(|package| {
+            package.optional
+                && package.node_engine.is_some()
+                && package_platform_compatible(package)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2815,6 +2883,68 @@ mod tests {
                 &non_git_deps,
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn eager_node_probe_skips_omitted_and_foreign_platform_optional_packages() {
+        let bin_dir = tempfile::tempdir().unwrap();
+        let policy = crate::engine_check::DependencyEnginePolicy::for_test_recorded_node(
+            bin_dir.path(),
+            "20.11.0",
+        );
+        let base_pkg = |name: &str, os: Option<Vec<&str>>| InstallPackage {
+            instance_id: None,
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            source: "registry+https://registry.npmjs.org".to_string(),
+            dependencies: Vec::new(),
+            dependency_targets: HashMap::new(),
+            aliases: HashMap::new(),
+            optional_dependencies: None,
+            root_link_names: None,
+            is_direct: false,
+            is_lpm: false,
+            peers: Vec::new(),
+            peer_targets: HashMap::new(),
+            integrity: Some("sha512-test".to_string()),
+            unpacked_size: None,
+            registry_signatures: Vec::new(),
+            registry_published_at: None,
+            registry_publish_time_old_by_modified: false,
+            packument_modified: None,
+            platform: os.map(|values| lpm_resolver::PlatformMeta {
+                os: values.into_iter().map(str::to_string).collect(),
+                cpu: Vec::new(),
+                libc: Vec::new(),
+            }),
+            node_engine: Some(">=18".to_string()),
+            optional: true,
+            tarball_url: Some(format!(
+                "https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"
+            )),
+            metadata_checked_for_tarball: true,
+            manifest_fingerprint: None,
+        };
+
+        let foreign_pkg = base_pkg("foreign-native", Some(vec!["plan9"]));
+        assert!(
+            !should_eagerly_probe_node_runtime(&[foreign_pkg], false, &policy),
+            "foreign-platform optional package must not launch eager node probe"
+        );
+
+        let compatible_pkg = base_pkg("host-native", None);
+        assert!(
+            !should_eagerly_probe_node_runtime(
+                std::slice::from_ref(&compatible_pkg),
+                true,
+                &policy
+            ),
+            "omit_optional installs must not launch eager node probe"
+        );
+        assert!(
+            should_eagerly_probe_node_runtime(&[compatible_pkg], false, &policy),
+            "host-platform optional engine-constrained package should launch eager node probe"
         );
     }
 }

@@ -459,18 +459,20 @@ use super::format::{
     parse_cli_or_exit,
 };
 use super::helpers::{
-    TunnelAuthMode, adds_no_secrets_to_the_lpm_home, argv_fast_internal_nested_pm,
-    argv_fast_internal_sessions_menu, argv_fast_internal_ts_transform,
-    argv_requests_top_level_version, build_install_global_overrides_with_excludes,
-    classify_tunnel_action, cli_script_policy_override, command_allows_background_update,
+    TopLevelHelpKind, TunnelAuthMode, adds_no_secrets_to_the_lpm_home,
+    argv_fast_internal_nested_pm, argv_fast_internal_sessions_menu,
+    argv_fast_internal_ts_transform, argv_requests_top_level_help, argv_requests_top_level_version,
+    build_install_global_overrides_with_excludes, classify_tunnel_action,
+    cli_script_policy_override, command_allows_background_update,
     command_enforces_package_manager_check, command_may_exchange_for_reads,
     command_needs_global_state, command_will_write_lockfile,
     ensure_install_project_state_not_in_lpm_home, install_omit_policy_from_cli,
     maybe_emit_network_fs_warning, npmrc_project_dir, package_root_for, parse_cli_min_release_age,
     print_version_output, project_relative_path, project_root_for, project_root_for_state,
     remove_created_manifest, resolve_install_project_dir, resolve_tunnel_bearer,
-    should_suppress_update_banner, spawn_background_update_check, tunnel_action_auth_mode,
-    uninstall_project_root_for, validate_cli_min_release_age_excludes,
+    should_suppress_update_banner, spawn_background_update_check, top_level_help_uses_ansi,
+    tunnel_action_auth_mode, uninstall_project_root_for, validate_cli_min_release_age_excludes,
+    write_top_level_help,
 };
 
 struct CliEnvHost;
@@ -556,14 +558,15 @@ pub(crate) fn run() -> Result<()> {
         commands::cert::change_windows_root_store_through_helper,
     );
 
-    // Before any part of LPM handles Ctrl+C itself: once one is done with
-    // it, Ctrl+C must end the process again.
-    lpm_common::termination::install();
-
-    lpm_runner::node_gyp::offer_to_scripts();
-    lpm_runner::passive_session::register_task_cache_policy_resolver(
-        commands::remote_cache::session_task_cache_policy_from_snapshot,
-    );
+    if let Some(help_req) = argv_requests_top_level_help(std::env::args_os())
+        && !top_level_help_uses_ansi()
+    {
+        write_top_level_help(&help_req);
+        if help_req.kind == TopLevelHelpKind::Bare {
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
 
     // Color policy must initialize BEFORE any styled output, including
     // the `--version` fast path (which prints an `update_check` notice)
@@ -581,6 +584,15 @@ pub(crate) fn run() -> Result<()> {
         print_version_output(version_req.json);
         return Ok(());
     }
+
+    // Before any part of LPM handles Ctrl+C itself: once one is done with
+    // it, Ctrl+C must end the process again.
+    lpm_common::termination::install();
+
+    lpm_runner::node_gyp::offer_to_scripts();
+    lpm_runner::passive_session::register_task_cache_policy_resolver(
+        commands::remote_cache::session_task_cache_policy_from_snapshot,
+    );
 
     if let Some(persistent) = argv_fast_internal_ts_transform(std::env::args_os()) {
         if let Err(error) = privilege::ensure_user_invocation_allowed()
@@ -891,9 +903,20 @@ pub(crate) fn run() -> Result<()> {
     run_async_main()
 }
 
+#[derive(Default)]
+pub(super) struct SyncPreflight {
+    pub(super) socket_scope:
+        Option<std::sync::Arc<commands::install::socket_firewall::SocketScope>>,
+    pub(super) dedupe: Option<Box<commands::dedupe::SyncDedupePreflight>>,
+}
+
 pub(super) enum SyncDispatch {
     Handled(Result<()>),
-    ContinueAsync(Box<Cli>, Option<update_check::PendingUpdateCheck>),
+    ContinueAsync(
+        Box<Cli>,
+        Option<update_check::PendingUpdateCheck>,
+        SyncPreflight,
+    ),
 }
 
 fn command_requests_offline(command: &Commands) -> bool {
@@ -948,16 +971,21 @@ fn init_tracing_once(command: &Commands, verbose: bool) {
         // Set up tracing based on verbosity. Tracing is pinned to stderr so
         // stdout stays reserved for command output and `--json` remains a
         // single parseable document.
+        use tracing_subscriber::util::SubscriberInitExt as _;
+
+        let rust_log = std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV).ok();
+        let timeline = super::install_timeline::start(command);
+        if !verbose && rust_log.is_none() && timeline.is_none() && !cfg!(feature = "tracy") {
+            let _ = default_warn_log_subscriber().try_init();
+            return;
+        }
         let filter = if verbose {
             "lpm=debug,reqwest=debug"
         } else {
             "lpm=warn"
         };
-        use tracing_subscriber::util::SubscriberInitExt as _;
-
-        let rust_log = std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV).ok();
         let env_filter = env_filter_from_rust_log(rust_log.as_deref(), filter);
-        let _ = log_subscriber(env_filter, super::install_timeline::start(command)).try_init();
+        let _ = log_subscriber(env_filter, timeline).try_init();
     });
 }
 
@@ -1324,6 +1352,12 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
         | Commands::Cron(_)
         | Commands::Why(_) => true,
         Commands::Graph(args) => args.query.is_none(),
+        Commands::Outdated(args) => !args.sources,
+        Commands::Dedupe(args) => {
+            args.strategy == super::args::DedupeStrategyCli::Locked && (args.check || args.dry_run)
+        }
+        Commands::Audit(args) => args.action.is_none() && !args.fix && args.secrets,
+        Commands::Dlx(args) => !args.refresh && !cli.registry_from_cli,
         Commands::Env(args) => {
             commands::env::is_help_request(&args.extra)
                 || !commands::env::is_account_action(&args.extra)
@@ -1373,7 +1407,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
         _ => false,
     };
     if !sync_eligible {
-        return SyncDispatch::ContinueAsync(Box::new(cli), None);
+        return SyncDispatch::ContinueAsync(Box::new(cli), None, SyncPreflight::default());
     }
 
     init_tracing_once(command, cli.verbose);
@@ -1387,6 +1421,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
     let pending_update_check =
         needs_update_check(cli.json, suppress_banner, allow_background_update)
             .then(update_check::PendingUpdateCheck::start);
+    let mut sync_preflight = SyncPreflight::default();
     let sync_result: Option<std::result::Result<(), lpm_common::LpmError>> = match command {
         Commands::Schema(args) => Some(commands::schema::run(args.kind, args.out.as_deref())),
         Commands::Workspace(args) => {
@@ -1805,11 +1840,141 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 Err(error) => Some(Err(error)),
             }
         }
+        Commands::Outdated(args) if !args.sources => {
+            let raw_cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
+                }
+            };
+            let home = dirs::home_dir();
+            let cwd = lpm_workspace::find_package_root(&raw_cwd, home.as_deref())
+                .unwrap_or_else(|| raw_cwd.clone());
+            // Fall back to async when running from a subdirectory so the
+            // ancestor-manifest notice is never emitted twice on sync miss.
+            if cwd != raw_cwd && !cli.json {
+                None
+            } else {
+                let active_registry = cli.registry.as_deref().map(|url| url.trim_end_matches('/'));
+                match commands::outdated::try_run_local_sync(
+                    &cwd,
+                    active_registry,
+                    cli.json,
+                    matches!(args.registry_only, OutdatedRegistryScope::All),
+                    args.prefer_offline,
+                    args.no_prefer_offline,
+                    args.offline,
+                ) {
+                    Ok(Some(())) => Some(Ok(())),
+                    Ok(None) => None,
+                    Err(error) => Some(Err(error)),
+                }
+            }
+        }
+        Commands::Dedupe(args)
+            if args.strategy == super::args::DedupeStrategyCli::Locked
+                && (args.check || args.dry_run) =>
+        {
+            let raw_cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
+                }
+            };
+            let home = dirs::home_dir();
+            let cwd = lpm_workspace::find_package_root(&raw_cwd, home.as_deref())
+                .unwrap_or_else(|| raw_cwd.clone());
+            if cwd != raw_cwd && !cli.json {
+                None
+            } else {
+                match commands::dedupe::try_run_check_sync(&cwd, args, cli.json) {
+                    Ok(commands::dedupe::SyncDedupeCheckOutcome::Completed) => Some(Ok(())),
+                    Ok(commands::dedupe::SyncDedupeCheckOutcome::Fallback(preflight)) => {
+                        sync_preflight.dedupe = preflight;
+                        None
+                    }
+                    Err(error) => Some(Err(error)),
+                }
+            }
+        }
+        Commands::Audit(args) if args.action.is_none() && !args.fix && args.secrets => {
+            let raw_cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
+                }
+            };
+            let cwd = package_root_for(&raw_cwd, cli.json);
+            Some(commands::audit::run_secrets(&cwd, cli.json, args.fail_on))
+        }
+        Commands::Dlx(args) if !args.refresh && !cli.registry_from_cli => {
+            let cwd = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
+                }
+            };
+            let home = lpm_common::npm_home_dir();
+            let config_dir = lpm_workspace::find_package_root(&cwd, home.as_deref())
+                .unwrap_or_else(|| cwd.clone());
+            if let Err(error) = crate::prefer_offline_config::resolve_prefer_offline(
+                &config_dir,
+                args.prefer_offline,
+                args.no_prefer_offline,
+                false,
+                None,
+            ) {
+                exit_with_lpm_error(&error, cli.json);
+            }
+            let registry_url = cli
+                .registry
+                .as_deref()
+                .map_or(lpm_common::DEFAULT_REGISTRY_URL, |url| {
+                    url.trim_end_matches('/')
+                });
+            let min_release_age_override = match args.min_release_age.as_deref() {
+                Some(s) => match parse_cli_min_release_age(s) {
+                    Ok(v) => Some(v),
+                    Err(error) => exit_with_lpm_error(&error, cli.json),
+                },
+                None => None,
+            };
+            let min_release_age_exclude =
+                match validate_cli_min_release_age_excludes(&args.min_release_age_exclude) {
+                    Ok(v) => v,
+                    Err(error) => exit_with_lpm_error(&error, cli.json),
+                };
+            let socket_scope = commands::install::socket_firewall::SocketScope::new();
+            match commands::run::try_dlx_cached_sync(
+                &cwd,
+                &args.package,
+                registry_url,
+                cli.insecure,
+                cli.token.clone(),
+                commands::run::DlxOptions {
+                    extra_args: &args.args,
+                    refresh: args.refresh,
+                    allow_new: args.allow_new,
+                    strict_integrity: false,
+                    min_release_age_override,
+                    min_release_age_exclude: &min_release_age_exclude,
+                    reserve_stdout: cli.json,
+                },
+                std::sync::Arc::clone(&socket_scope),
+            ) {
+                Ok(Some(())) => Some(Ok(())),
+                Ok(None) => {
+                    sync_preflight.socket_scope = Some(socket_scope);
+                    None
+                }
+                Err(error) => Some(Err(error)),
+            }
+        }
         _ => None,
     };
 
     let Some(result) = sync_result else {
-        return SyncDispatch::ContinueAsync(Box::new(cli), pending_update_check);
+        return SyncDispatch::ContinueAsync(Box::new(cli), pending_update_check, sync_preflight);
     };
 
     finish_update_check(
@@ -1827,7 +1992,12 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
 async fn async_main(
     cli: Cli,
     pending_update_check: Option<update_check::PendingUpdateCheck>,
+    sync_preflight: SyncPreflight,
 ) -> Result<()> {
+    let SyncPreflight {
+        socket_scope: prewarmed_socket_scope,
+        dedupe: dedupe_preflight,
+    } = sync_preflight;
     let Some(command) = cli.command else {
         unreachable!("no-subcommand help exits before async dispatch");
     };
@@ -2214,7 +2384,7 @@ async fn async_main(
             )
             .await
         }
-        Commands::Install(args) => async {
+        Commands::Install(args) => Box::pin(async {
             let lifecycle_args::InstallArgs {
                 packages,
                 recursive,
@@ -2953,8 +3123,8 @@ async fn async_main(
             installed?;
             // Refreshes listed scripts run inside the install left to it.
             commands::run::refresh_left_by_installs(client, &cwd, cli.json).await
-        }.await,
-        Commands::Uninstall(args) => {
+        }).await,
+        Commands::Uninstall(args) => Box::pin(async {
             let lifecycle_args::UninstallArgs {
                 packages,
                 filter,
@@ -3022,8 +3192,8 @@ async fn async_main(
                 )
                 .await
             }
-        }
-        Commands::Add(args) => {
+        }).await,
+        Commands::Add(args) => Box::pin(async {
             let lifecycle_args::AddArgs {
                 packages,
                 path,
@@ -3088,8 +3258,8 @@ async fn async_main(
                 update_options,
             )
             .await
-        }
-        Commands::Publish(args) => {
+        }).await,
+        Commands::Publish(args) => Box::pin(async {
             let registry_args::PublishArgs {
                 dry_run,
                 check,
@@ -3171,7 +3341,7 @@ async fn async_main(
                 provenance_file.as_deref(),
             )
             .await
-        }
+        }).await,
         Commands::Version(args) => {
             let registry_args::VersionArgs {
                 bump,
@@ -3205,7 +3375,7 @@ async fn async_main(
                 &message,
             )
         }
-        Commands::Release(args) => {
+        Commands::Release(args) => Box::pin(async {
             let release_args::ReleaseArgs { command } = *args;
             let invocation_dir = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let cwd = package_root_for(&invocation_dir, cli.json);
@@ -3281,8 +3451,8 @@ async fn async_main(
                     commands::release::publish(&client, &cwd, &selection, &options, cli.json).await
                 }
             }
-        }
-        Commands::Stage(args) => {
+        }).await,
+        Commands::Stage(args) => Box::pin(async {
             let registry_args::StageArgs { command } = *args;
             if argv_has_global_registry_flag(std::env::args_os()) {
                 return Err(lpm_common::LpmError::Usage {
@@ -3419,7 +3589,7 @@ async fn async_main(
                     .await
                 }
             }
-        }
+        }).await,
         Commands::Login(args) => {
             let registry_args::LoginArgs {
                 npm,
@@ -3580,7 +3750,7 @@ async fn async_main(
             )
             .await
         }
-        Commands::Outdated(args) => {
+        Commands::Outdated(args) => Box::pin(async {
             let lifecycle_args::OutdatedArgs {
                 registry_only,
                 sources,
@@ -3650,8 +3820,8 @@ async fn async_main(
                 )
                 .await
             }
-        }
-        Commands::Upgrade(args) => async {
+        }).await,
+        Commands::Upgrade(args) => Box::pin(async {
             let lifecycle_args::UpgradeArgs {
                 packages,
                 major,
@@ -3691,7 +3861,7 @@ async fn async_main(
                 cli.json,
             )
             .await
-        }.await,
+        }).await,
         Commands::Init(args) => {
             let lifecycle_args::InitArgs {
                 yes,
@@ -3829,7 +3999,14 @@ async fn async_main(
             let prefer_offline_client = eff_prefer_offline
                 .then(|| client.clone_with_config().with_prefer_offline(true));
             let client = prefer_offline_client.as_ref().unwrap_or(&client);
-            commands::dedupe::run(client, &cwd, args, cli.json).await
+            commands::dedupe::run_with_preflight(
+                client,
+                &cwd,
+                args,
+                cli.json,
+                dedupe_preflight,
+            )
+            .await
         }
         Commands::Global(args) => commands::global::run(&client, args.action, cli.json).await,
         Commands::Trust(args) => {
@@ -3861,7 +4038,7 @@ async fn async_main(
             );
             commands::remove::run(&cwd, &package, cli.json).await
         }
-        Commands::Audit(args) => {
+        Commands::Audit(args) => Box::pin(async {
             let security_args::AuditArgs {
                 action,
                 level,
@@ -3925,7 +4102,7 @@ async fn async_main(
             } else if fix {
                 commands::audit::run_fix(&client, &cwd, cli.json, dry_run, no_ignores).await
             } else if secrets {
-                commands::audit::run_secrets(&cwd, cli.json, fail_on).await
+                commands::audit::run_secrets(&cwd, cli.json, fail_on)
             } else {
                 commands::audit::run(
                     &client,
@@ -3942,7 +4119,7 @@ async fn async_main(
                 )
                 .await
             }
-        }
+        }).await,
         Commands::Query(args) => {
             let security_args::QueryArgs {
                 selector,
@@ -3997,7 +4174,7 @@ async fn async_main(
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             commands::licenses::run(&client, &cwd, &fail_on, &deny, query.as_ref(), cli.json).await
         }
-        Commands::Rebuild(args) => {
+        Commands::Rebuild(args) => Box::pin(async {
             let lifecycle_args::RebuildArgs {
                 packages,
                 all,
@@ -4144,7 +4321,7 @@ async fn async_main(
             } else {
                 rebuild_future.await
             }
-        }
+        }).await,
         Commands::Doctor(args) => match args.action {
             Some(DoctorAction::SandboxSetup { project, metadata_dirs, tool_dirs, user_sid, apply, remove }) => {
                 commands::doctor::sandbox_setup(project.as_deref(), &metadata_dirs, &tool_dirs, user_sid.as_deref(), apply, remove, args.yes, cli.json)
@@ -4211,7 +4388,7 @@ async fn async_main(
             };
             commands::env::run(&client, &project_dir, &extra, cli.json, &CliEnvHost).await
         },
-        Commands::Run(args) => {
+        Commands::Run(args) => Box::pin(async {
             let network_args::RunArgs {
                 scripts,
                 env,
@@ -4359,7 +4536,7 @@ async fn async_main(
                 )
                 .await
             }
-        }
+        }).await,
         Commands::Exec(args) => {
             let network_args::ExecArgs {
                 env,
@@ -4438,7 +4615,7 @@ async fn async_main(
                 .await
             }
         }
-        Commands::Dlx(args) => {
+        Commands::Dlx(args) => Box::pin(async {
             let network_args::DlxArgs {
                 package,
                 refresh,
@@ -4470,7 +4647,7 @@ async fn async_main(
             };
             let min_release_age_exclude =
                 validate_cli_min_release_age_excludes(&min_release_age_exclude)?;
-            commands::run::dlx(
+            commands::run::dlx_with_socket_scope(
                 client,
                 &cwd,
                 &package,
@@ -4483,9 +4660,10 @@ async fn async_main(
                     min_release_age_exclude: &min_release_age_exclude,
                     reserve_stdout: cli.json,
                 },
+                prewarmed_socket_scope.unwrap_or_default(),
             )
             .await
-        }
+        }).await,
         Commands::Create(args) => {
             let network_args::CreateArgs {
                 package,
@@ -4599,7 +4777,7 @@ async fn async_main(
             )
             .await
         }
-        Commands::ApproveScripts(args) => {
+        Commands::ApproveScripts(args) => Box::pin(async {
             let security_args::ApproveScriptsArgs {
                 package,
                 yes,
@@ -4658,7 +4836,7 @@ async fn async_main(
                 )
                 .await
             }
-        }
+        }).await,
         Commands::Patch(args) => {
             let lifecycle_args::PatchArgs { key, range } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
@@ -5038,7 +5216,7 @@ async fn async_main(
             )
             .await
         }
-        Commands::Ci(args) => async {
+        Commands::Ci(args) => Box::pin(async {
             let build_args::CiArgs {
                 omit,
                 prod,
@@ -5373,8 +5551,8 @@ async fn async_main(
             installed?;
             // Refreshes listed scripts run inside the install left to it.
             commands::run::refresh_left_by_installs(client, &cwd, cli.json).await
-        }.await,
-        Commands::Dev(args) => {
+        }).await,
+        Commands::Dev(args) => Box::pin(async {
             let build_args::DevArgs {
                 https,
                 tunnel,
@@ -5513,7 +5691,7 @@ async fn async_main(
                 allow_ca_bootstrap,
             )
             .await
-        }
+        }).await,
         Commands::Cert(args) => {
             let security_args::CertArgs {
                 action,
@@ -5662,7 +5840,7 @@ async fn async_main(
         | Commands::InternalCertStore(_) => {
             unreachable!("privileged helpers return before normal command startup")
         }
-        Commands::Tunnel(args) => {
+        Commands::Tunnel(args) => Box::pin(async {
             args.validate_mode()?;
             let network_args::TunnelArgs {
                 action,
@@ -5746,7 +5924,7 @@ async fn async_main(
                 tunnel_relay_url.as_deref(),
             )
             .await
-        }
+        }).await,
         Commands::Migrate(args) => {
             let lifecycle_args::MigrateArgs {
                 skip_verify,
@@ -5995,6 +6173,73 @@ fn release_selection(args: ReleaseSelectionArgs) -> commands::release::ReleaseSe
         changed_files_ignore_pattern: args.changed_files_ignore_pattern,
         test_pattern: args.test_pattern,
         fail_if_no_match: args.fail_if_no_match,
+    }
+}
+
+/// Lightweight default `lpm=warn` subscriber used when `--verbose`, `RUST_LOG`,
+/// `LPM_INSTALL_TIMELINE_DIR`, and `--features tracy` are all inactive, avoiding
+/// `EnvFilter`'s regex parser initialization while preserving every `lpm=warn`
+/// diagnostic on stderr.
+fn default_warn_log_subscriber() -> Box<dyn tracing::Subscriber + Send + Sync + 'static> {
+    use tracing_subscriber::layer::{Layer as _, SubscriberExt as _};
+
+    let stderr_ansi = lpm_cli_ui::color_policy::stderr_color_enabled();
+    Box::new(
+        tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(stderr_ansi)
+                .with_writer(crate::live_region::TracingEvent::default)
+                .with_target(false)
+                .fmt_fields(crate::terminal_output::SanitizedTracingFields::default())
+                .without_time()
+                .with_filter(LpmDefaultWarnFilter),
+        ),
+    )
+}
+
+struct LpmDefaultWarnFilter;
+
+impl LpmDefaultWarnFilter {
+    fn matches(meta: &tracing::Metadata<'_>) -> bool {
+        *meta.level() <= tracing::Level::WARN
+            && meta.target().starts_with("lpm")
+            && !LpmEventsFilter::is_excluded(meta)
+    }
+}
+
+impl<S> tracing_subscriber::layer::Filter<S> for LpmDefaultWarnFilter
+where
+    S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
+{
+    fn enabled(
+        &self,
+        meta: &tracing::Metadata<'_>,
+        _cx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        Self::matches(meta)
+    }
+
+    fn callsite_enabled(
+        &self,
+        meta: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        if Self::matches(meta) {
+            tracing::subscriber::Interest::always()
+        } else {
+            tracing::subscriber::Interest::never()
+        }
+    }
+
+    fn max_level_hint(&self) -> Option<tracing_subscriber::filter::LevelFilter> {
+        Some(tracing_subscriber::filter::LevelFilter::WARN)
+    }
+
+    fn event_enabled(
+        &self,
+        event: &tracing::Event<'_>,
+        _cx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        Self::matches(event.metadata())
     }
 }
 
@@ -6584,6 +6829,29 @@ mod log_layer_tests {
                 super::log_subscriber(tracing_subscriber::EnvFilter::new(filter), None);
             assert_eq!(subscriber.max_level_hint(), Some(level), "{filter}");
         }
+        assert_eq!(
+            super::default_warn_log_subscriber().max_level_hint(),
+            Some(LevelFilter::WARN)
+        );
+        use tracing_subscriber::Layer as _;
+
+        let capture = CaptureLayer::default();
+        let default_sub = tracing_subscriber::registry()
+            .with(capture.clone().with_filter(super::LpmDefaultWarnFilter));
+        tracing::subscriber::with_default(default_sub, || {
+            tracing::warn!(target: "lpm_runner::dotenv", "dotenv warning");
+            tracing::error!(target: "lpm_runtime", "runtime error");
+            tracing::info!(target: "lpm_runner::dotenv", "dotenv info");
+            tracing::warn!(target: "reqwest", "third-party warning");
+            tracing::warn!(
+                target: super::super::install_timeline::TARGET,
+                "timeline warning"
+            );
+        });
+        assert_eq!(
+            *capture.targets.lock().unwrap(),
+            vec!["lpm_runner::dotenv".to_string(), "lpm_runtime".to_string()]
+        );
     }
 
     #[test]
@@ -6765,7 +7033,7 @@ mod update_check_dispatch_tests {
 
         let cli = crate::Cli::try_parse_from(["lpm", "env", "pair"]).unwrap();
         match super::try_run_sync_command(cli) {
-            super::SyncDispatch::ContinueAsync(_, pending) => assert!(pending.is_none()),
+            super::SyncDispatch::ContinueAsync(_, pending, _) => assert!(pending.is_none()),
             super::SyncDispatch::Handled(_) => panic!("env pair must continue async"),
         }
     }
@@ -6783,7 +7051,7 @@ mod update_check_dispatch_tests {
 
         let cli = crate::Cli::try_parse_from(["lpm", "env", "pull"]).unwrap();
         match super::try_run_sync_command(cli) {
-            super::SyncDispatch::ContinueAsync(cli, pending) => {
+            super::SyncDispatch::ContinueAsync(cli, pending, _) => {
                 let pending = pending.expect("sync-eligible fallback must forward update check");
                 assert!(pending.has_inflight_lookup());
                 assert_eq!(
@@ -6825,7 +7093,7 @@ mod update_check_dispatch_tests {
 
         let cli = crate::Cli::try_parse_from(["lpm", "env", "pull"]).unwrap();
         match super::try_run_sync_command(cli) {
-            super::SyncDispatch::ContinueAsync(_, pending) => {
+            super::SyncDispatch::ContinueAsync(_, pending, _) => {
                 let pending = pending.expect("fallback still returns PendingUpdateCheck wrapper");
                 assert!(!pending.has_inflight_lookup());
                 let _ = pending.finish();
@@ -6846,7 +7114,7 @@ mod update_check_dispatch_tests {
 
         let cli = crate::Cli::try_parse_from(["lpm", "graph", "--query", ":root"]).unwrap();
         match super::try_run_sync_command(cli) {
-            super::SyncDispatch::ContinueAsync(_, pending) => assert!(pending.is_none()),
+            super::SyncDispatch::ContinueAsync(_, pending, _) => assert!(pending.is_none()),
             super::SyncDispatch::Handled(_) => {
                 panic!("graph --query must continue to the async path")
             }

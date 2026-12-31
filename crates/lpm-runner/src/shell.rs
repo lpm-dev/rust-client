@@ -1132,6 +1132,8 @@ where
     let resolver_stop_requested = std::sync::Arc::clone(&stop_requested);
     let resolution_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let resolver_failed = std::sync::Arc::clone(&resolution_failed);
+    let loop_wake = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let resolver_wake = std::sync::Arc::clone(&loop_wake);
     // Script runners can reparent the listener process after discovery, so
     // cancellation retains the verified PID and port instead of relying only
     // on a fresh descendant walk from the original shell.
@@ -1161,6 +1163,11 @@ where
         };
         if result.is_err() {
             resolver_failed.store(true, std::sync::atomic::Ordering::Release);
+            let (lock, condvar) = &*resolver_wake;
+            if let Ok(mut notified) = lock.lock() {
+                *notified = true;
+                condvar.notify_all();
+            }
         }
         if let Ok(Some(endpoint)) = &result
             && let Ok(mut owner) = resolver_owner.lock()
@@ -1177,6 +1184,8 @@ where
     let mut stopped = false;
     #[cfg(windows)]
     let mut job_ended = false;
+    let mut poll_delay = std::time::Duration::from_millis(2);
+    const MAX_POLL_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
     let status_result = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -1290,7 +1299,18 @@ where
                 LpmError::Script(format!("failed to stop '{}': {error}", cmd.command))
             });
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let (lock, condvar) = &*loop_wake;
+        let mut notified = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*notified {
+            let (guard, _) = condvar
+                .wait_timeout(notified, poll_delay)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            notified = guard;
+        }
+        *notified = false;
+        poll_delay = (poll_delay * 2).min(MAX_POLL_DELAY);
     };
     child_exited.store(true, std::sync::atomic::Ordering::Release);
     #[cfg(unix)]

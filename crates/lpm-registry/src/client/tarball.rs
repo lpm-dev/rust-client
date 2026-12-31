@@ -11,12 +11,12 @@ pub(super) const COMPRESSED_TARBALL_SPOOL_PERMIT_BYTES: u64 = 64 * 1024;
 /// memory-constrained hosts (< 4 GiB) before falling back to a temporary file spool.
 pub const MAX_IN_MEMORY_TARBALL_BYTES: u64 = 2 * 1024 * 1024;
 const LARGE_HOST_MAX_IN_MEMORY_TARBALL_BYTES: u64 = 8 * 1024 * 1024;
-/// Single-slot in-memory ceiling on >=8 GiB hosts so 8–36 MiB native/framework
-/// tarballs (`@next/swc`, `@turbo`, `react-native`) stay off temporary disk
-/// spools and decode with `libdeflate` while keeping at most one resident.
-const LARGE_HOST_SINGLE_SLOT_IN_MEMORY_TARBALL_BYTES: u64 = 36 * 1024 * 1024;
+/// Single-slot in-memory ceiling on >=8 GiB hosts for mid-sized compressed
+/// tarballs (8–12 MiB) that still fit within the buffered `libdeflate` decode
+/// ceiling, keeping at most one resident while larger archives stream or spool.
+const LARGE_HOST_SINGLE_SLOT_IN_MEMORY_TARBALL_BYTES: u64 = 12 * 1024 * 1024;
 const IN_MEMORY_TARBALL_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
-const LARGE_HOST_IN_MEMORY_TARBALL_BUDGET_BYTES: u64 = 24 * 1024 * 1024;
+const LARGE_HOST_IN_MEMORY_TARBALL_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
 const IN_MEMORY_TARBALL_PERMIT_BYTES: u64 = 16 * 1024;
 
 pub(super) fn effective_large_slot_in_memory_tarball_bytes_for_memory_limit(
@@ -519,6 +519,34 @@ impl RegistryClient {
         })
     }
 
+    /// Adaptive tarball spool that bypasses in-memory buffering whenever the
+    /// archive's declared `unpacked_size` already exceeds the caller's buffered
+    /// decode ceiling, avoiding RAM allocations that would immediately fall
+    /// back to streaming decompression.
+    #[tracing::instrument(
+        target = "lpm_install_timeline",
+        level = "debug",
+        name = "tarball_spool",
+        skip_all
+    )]
+    pub fn spool_tarball_response_adaptive_for_unpacked_size<'fut>(
+        &'fut self,
+        response: reqwest::Response,
+        unpacked_size: Option<u64>,
+        max_buffered_decode_bytes: usize,
+    ) -> lpm_common::BoxFuture<'fut, Result<AdaptiveDownloadedTarball, TarballBodyError>> {
+        Box::pin(async move {
+            if unpacked_size.is_some_and(|size| size > max_buffered_decode_bytes as u64) {
+                return self
+                    .spool_tarball_response_with_limit(response, MAX_COMPRESSED_TARBALL_SIZE)
+                    .await
+                    .map(AdaptiveDownloadedTarball::File);
+            }
+            self.spool_tarball_response_adaptive_with_limit(response, MAX_COMPRESSED_TARBALL_SIZE)
+                .await
+        })
+    }
+
     pub(super) async fn spool_tarball_response_adaptive_with_limit(
         &self,
         mut response: reqwest::Response,
@@ -537,7 +565,7 @@ impl RegistryClient {
             Some(_) => effective_max_in_memory_tarball_bytes().min(max_compressed_size),
             // Chunked responses have no declared Content-Length; cap their
             // upfront in-memory reservation at 2 MiB so concurrent chunked
-            // downloads don't exhaust the shared 24 MiB memory budget.
+            // downloads don't exhaust the shared 16 MiB memory budget.
             None => MAX_IN_MEMORY_TARBALL_BYTES.min(max_compressed_size),
         };
         let large_slot_cap =
@@ -1494,7 +1522,7 @@ mod large_in_memory_slot_tests {
 
         if effective_large_slot_in_memory_tarball_bytes() <= effective_max_in_memory_tarball_bytes()
         {
-            // Constrained host (<8 GiB): single-slot 36 MiB lane is intentionally off.
+            // Constrained host (<8 GiB): single-slot 12 MiB lane is intentionally off.
             return;
         }
 
@@ -1580,6 +1608,51 @@ mod large_in_memory_slot_tests {
         assert!(
             matches!(fourth, AdaptiveDownloadedTarball::InMemory(_)),
             "large slot must be released when a download errors mid-stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_download_bypasses_in_memory_buffer_when_unpacked_size_exceeds_decode_cap() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let payload = vec![0x5Au8; 256 * 1024];
+        Mock::given(method("GET"))
+            .and(path("/huge-unpacked.tgz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(payload))
+            .mount(&server)
+            .await;
+
+        let client = RegistryClient::new().with_cache_dir(None);
+        let url = format!("{}/huge-unpacked.tgz", server.uri());
+
+        let resp_over = reqwest::get(&url).await.unwrap();
+        let over = client
+            .spool_tarball_response_adaptive_for_unpacked_size(
+                resp_over,
+                Some(91 * 1024 * 1024),
+                32 * 1024 * 1024,
+            )
+            .await
+            .expect("oversized unpacked download should spool to file");
+        assert!(
+            matches!(over, AdaptiveDownloadedTarball::File(_)),
+            "archive exceeding buffered decode ceiling must not buffer in RAM"
+        );
+
+        let resp_under = reqwest::get(&url).await.unwrap();
+        let under = client
+            .spool_tarball_response_adaptive_for_unpacked_size(
+                resp_under,
+                Some(4 * 1024 * 1024),
+                32 * 1024 * 1024,
+            )
+            .await
+            .expect("within-ceiling download should stay in memory");
+        assert!(
+            matches!(under, AdaptiveDownloadedTarball::InMemory(_)),
+            "archive within buffered decode ceiling should keep using in-memory buffer"
         );
     }
 }

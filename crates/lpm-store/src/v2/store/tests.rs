@@ -16978,3 +16978,387 @@ fn fused_cold_extract_seeds_verified_for_in_adopted_record_and_extracted_object(
     );
     assert!(!record.matches_requested_identity("other-pkg", "1.0.0"));
 }
+
+#[test]
+fn object_record_caches_no_in_tree_markers_optional_peers_and_has_bin_and_reads_via_meta_fd() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+
+    let pkg_with_peers_no_bin = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{
+                "name": "peer-holder",
+                "version": "1.0.0",
+                "dependencies": { "shadowed-peer": "^1.0.0" },
+                "peerDependencies": {
+                    "react": "^19.0.0",
+                    "react-dom": "^19.0.0",
+                    "shadowed-peer": "^1.0.0"
+                },
+                "peerDependenciesMeta": {
+                    "react-dom": { "optional": true },
+                    "shadowed-peer": { "optional": true }
+                }
+            }"#,
+        ),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (obj_dir, sri, _) = store
+        .extract_object_from_bytes(&pkg_with_peers_no_bin, None)
+        .unwrap();
+    let record = read_object_record(&obj_dir).unwrap();
+    assert!(
+        record.no_in_tree_markers,
+        "registry tarball without security analysis must record no_in_tree_markers"
+    );
+    assert_eq!(
+        record.optional_peer_names.as_deref(),
+        Some(&["react-dom".to_string()][..]),
+        "optional_peer_names must exclude dependencies-shadowed and required peers"
+    );
+    assert_eq!(
+        record.has_bin,
+        Some(false),
+        "manifest without bin or directories.bin must record has_bin = Some(false)"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        let meta_fd = crate::v2::object_record::open_meta_dir_fd(&obj_dir)
+            .expect("meta dir fd must open for extracted object");
+        let via_fd = crate::v2::object_record::read_object_record_from_meta_dir_fd(
+            meta_fd.as_raw_fd(),
+            &obj_dir,
+        )
+        .expect("single-read object record via meta_dir_fd must parse cleanly");
+        assert_eq!(via_fd, record);
+    }
+
+    let batch = store.reusable_object_validation_batch();
+    let (reused, _) = store
+        .reusable_object_with_timings_in_batch(&sri, &batch)
+        .unwrap();
+    let reused = reused.expect("extracted object must validate cleanly via batch");
+    assert_eq!(
+        reused.object_integrity.optional_peer_names(),
+        Some(&["react-dom".to_string()][..])
+    );
+    assert_eq!(reused.object_integrity.has_bin(), Some(false));
+
+    let pkg_with_bin = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"cli-tool","version":"1.0.0","bin":{"cli":"./bin.js"}}"#,
+        ),
+        ("bin.js", b"#!/usr/bin/env node\n"),
+    ]);
+    let (bin_dir, bin_sri, _) = store
+        .extract_object_from_bytes(&pkg_with_bin, None)
+        .unwrap();
+    let bin_record = read_object_record(&bin_dir).unwrap();
+    assert_eq!(bin_record.has_bin, Some(true));
+    assert!(bin_record.no_optional_peers);
+    assert_eq!(bin_record.optional_peer_names, None);
+    let bin_reused = store.reusable_object(&bin_sri).unwrap().unwrap();
+    assert_eq!(bin_reused.object_integrity.has_bin(), Some(true));
+
+    let hints = store.object_link_hints(&bin_sri);
+    assert!(hints.no_lifecycle_scripts);
+    assert_eq!(
+        hints.expected_completeness,
+        Some((2, bin_record.expected_total_bytes.unwrap()))
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn warm_readonly_reuse_requires_structural_walk_for_source_known_readonly_and_clears_on_writable_file()
+ {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _trust_guard = crate::v2::override_trust_restored_store_for_test(Some(false));
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    )
+    .with_readonly_hardlink_objects(true);
+    let tgz = build_test_tarball(&[
+        ("package.json", br#"{"name":"ro-anchor","version":"1.0.0"}"#),
+        ("lib/index.js", b"module.exports = 'readonly';\n"),
+    ]);
+    let (obj_dir, sri, _) = store.extract_object_from_bytes(&tgz, None).unwrap();
+
+    // Clean warm reuse without a structural walk must NOT claim source_known_readonly,
+    // because a nested file could have been chmod'd without tripping root/package.json anchors.
+    let reused = store
+        .reusable_object(&sri)
+        .unwrap()
+        .expect("clean readonly object must be reusable");
+    assert!(reused.readonly_files);
+    assert!(
+        !reused.object_integrity.source_known_readonly(),
+        "anchor-only warm reuse must not skip per-file mode checks"
+    );
+    assert_eq!(reused.object_integrity.package_json_readonly(), Some(true));
+
+    // Tampering package.json permissions to writable must fail closed immediately.
+    let pkg_json = obj_dir.join("package.json");
+    std::fs::set_permissions(&pkg_json, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let tampered = store
+        .reusable_object(&sri)
+        .unwrap()
+        .expect("object with writable package.json stays readable but not trusted readonly");
+    assert!(
+        !tampered.object_integrity.source_known_readonly(),
+        "writable package.json must clear source_known_readonly"
+    );
+    assert_eq!(
+        tampered.object_integrity.package_json_readonly(),
+        Some(false)
+    );
+
+    // Restoring package.json readonly + drifting an anchor while every file is still 0444
+    // runs the full structural walk, which MAY set source_known_readonly.
+    std::fs::set_permissions(&pkg_json, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let mut record = read_object_record(&obj_dir).unwrap();
+    record.object_dir_ino = record.object_dir_ino.map(|ino| ino.wrapping_add(1));
+    crate::v2::object_record::replace_object_record(&obj_dir, &record).unwrap();
+    let walk_verified = store
+        .reusable_object(&sri)
+        .unwrap()
+        .expect("drifted all-readonly object must pass full structural walk");
+    assert!(
+        walk_verified.object_integrity.source_known_readonly(),
+        "full structural walk confirming every file is readonly may set source_known_readonly"
+    );
+
+    // Making a child file writable + drifting an anchor must trigger the structural walk
+    // and clear both readonly_files and source_known_readonly (tested with lazy readonly
+    // re-conversion disabled so the cleared flag is observed directly).
+    std::fs::set_permissions(
+        obj_dir.join("lib/index.js"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let mut record = read_object_record(&obj_dir).unwrap();
+    record.object_dir_ino = record.object_dir_ino.map(|ino| ino.wrapping_add(2));
+    crate::v2::object_record::replace_object_record(&obj_dir, &record).unwrap();
+
+    let non_converting_store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    )
+    .with_readonly_hardlink_objects(false);
+    let drifted = non_converting_store
+        .reusable_object(&sri)
+        .unwrap()
+        .expect("structurally complete drifted object with writable child stays reusable via copy");
+    assert!(
+        !drifted.object_integrity.source_known_readonly(),
+        "drifted object with writable child must never propagate source_known_readonly"
+    );
+    assert!(
+        !drifted.readonly_files,
+        "drifted object with writable child must clear readonly_files"
+    );
+}
+
+#[test]
+fn local_source_snapshot_is_never_promoted_to_source_integrity_in_validation_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let source = dir.path().join("local-pkg");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(
+        source.join("package.json"),
+        br#"{"name":"local-snap","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(source.join("index.js"), b"module.exports = 'local';\n").unwrap();
+
+    let sri = synthetic_sri(b"local_source_snapshot_never_promoted_with_hint");
+    let object_dir = store
+        .populate_object_from_local_source(&source, &sri)
+        .unwrap();
+    assert!(has_local_source_sentinel(&object_dir));
+    let original_tree_integrity = read_object_integrity(&object_dir).unwrap();
+    assert_ne!(original_tree_integrity, source_object_integrity(&sri));
+
+    let batch = store.reusable_object_validation_batch();
+    let (reused, _) = store
+        .reusable_object_with_timings_in_batch(&sri, &batch)
+        .unwrap();
+    let reused = reused.expect("local-source snapshot must remain reusable under tree integrity");
+    assert_eq!(
+        reused.object_integrity.as_str(),
+        original_tree_integrity,
+        "local-source snapshot must keep its tree integrity digest"
+    );
+    assert_ne!(
+        reused.object_integrity.as_str(),
+        source_object_integrity(&sri),
+        "local-source snapshot must never be promoted to source integrity"
+    );
+    assert_eq!(
+        read_object_integrity(&object_dir).unwrap(),
+        original_tree_integrity,
+        "on-disk object integrity sidecar must remain tree integrity"
+    );
+    assert!(
+        read_object_record(&object_dir).is_none(),
+        "local-source snapshot must not gain a promoted ObjectRecord"
+    );
+}
+
+#[test]
+fn object_record_with_many_long_optional_peer_names_stays_under_size_cap_and_reuses_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+
+    let mut peers = serde_json::Map::new();
+    let mut peer_meta = serde_json::Map::new();
+    for idx in 0..64 {
+        let name = format!("@long-scope-{idx:02}/{}", "p".repeat(115));
+        assert_eq!(name.len(), 130);
+        peers.insert(name.clone(), serde_json::Value::String("^1.0.0".into()));
+        peer_meta.insert(name, serde_json::json!({ "optional": true }));
+    }
+    let pkg_json = serde_json::json!({
+        "name": "huge-opt-peers",
+        "version": "1.0.0",
+        "peerDependencies": peers,
+        "peerDependenciesMeta": peer_meta,
+    });
+    let pkg_bytes = serde_json::to_vec(&pkg_json).unwrap();
+    let tgz = build_test_tarball(&[("package.json", &pkg_bytes), ("index.js", b"export {};\n")]);
+
+    let (obj_dir, sri, _) = store.extract_object_from_bytes(&tgz, None).unwrap();
+    let record = read_object_record(&obj_dir)
+        .expect("object with 64 x 130-byte optional peers must produce a readable ObjectRecord");
+    assert!(
+        record.optional_peer_names.is_none(),
+        "optional_peer_names exceeding the byte budget must be omitted rather than overflowing the 8 KiB record cap"
+    );
+    let record_path = crate::v2::object_record::object_record_path(&obj_dir).unwrap();
+    let on_disk_len = std::fs::metadata(&record_path).unwrap().len();
+    assert!(
+        on_disk_len <= 8 * 1024,
+        "serialized ObjectRecord must stay within the 8 KiB cap (got {on_disk_len} bytes)"
+    );
+
+    let reused = store
+        .reusable_object(&sri)
+        .unwrap()
+        .expect("extracted object with oversized optional_peer_names must reuse cleanly");
+    assert_eq!(reused.object_integrity.optional_peer_names(), None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn btrfs_hardlink_populate_permit_bypasses_writer_cap_while_copy_keeps_cap() {
+    assert!(
+        Store::acquire_project_populate_permit_for(true, true).is_none(),
+        "hardlink materialization on Linux btrfs must bypass the 2-writer copy/reflink cap"
+    );
+    assert!(
+        Store::acquire_project_populate_permit_for(true, false).is_some(),
+        "copy/reflink materialization on Linux btrfs must retain the bounded writer permit"
+    );
+    assert!(
+        Store::acquire_project_populate_permit_for(false, false).is_none(),
+        "volumes without a populate cap must not acquire a permit"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn lazy_readonly_conversion_strips_only_unshipped_root_junk_and_evicts_tampered_mixed_junk() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let ds_tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"ships-ds","version":"1.0.0"}"#),
+        (".DS_Store", b"shipped-finder-metadata"),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+
+    // Case A: shipped `.DS_Store` in a writable store plus post-extract OS-added `Thumbs.db`.
+    // Lazy readonly conversion must strip only `Thumbs.db`, preserve `.DS_Store` read-only,
+    // and succeed without evicting the valid object.
+    let dir_valid = tempfile::tempdir().unwrap();
+    let writable_store = Store::at(dir_valid.path()).with_readonly_hardlink_objects(false);
+    let (extracted_valid, sri_valid, _) = writable_store
+        .extract_object_from_bytes_with_policy(&ds_tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    std::fs::write(extracted_valid.path.join("Thumbs.db"), b"os-added-junk").unwrap();
+
+    let ro_store = Store::at(dir_valid.path()).with_readonly_hardlink_objects(true);
+    let reused = ro_store
+        .reusable_object_with_policy(&sri_valid, ObjectIntegrityPolicy::Source)
+        .unwrap()
+        .expect("mixed shipped .DS_Store and OS-added Thumbs.db must convert cleanly");
+    assert!(
+        reused.readonly_files,
+        "mixed root junk object must complete lazy readonly conversion"
+    );
+    assert!(
+        extracted_valid.path.join(".DS_Store").is_file(),
+        "shipped .DS_Store must be preserved"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(extracted_valid.path.join(".DS_Store"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o222,
+        0,
+        "preserved shipped .DS_Store must be read-only after conversion"
+    );
+    assert!(
+        !extracted_valid.path.join("Thumbs.db").exists(),
+        "unshipped OS-added Thumbs.db must be stripped during conversion"
+    );
+
+    // Case B: tampered package file with both `.DS_Store` and `Thumbs.db` present must still
+    // be detected and evicted as corrupt.
+    let dir_tampered = tempfile::tempdir().unwrap();
+    let writable_tampered = Store::at(dir_tampered.path()).with_readonly_hardlink_objects(false);
+    let (extracted_tampered, sri_tampered, _) = writable_tampered
+        .extract_object_from_bytes_with_policy(&ds_tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    std::fs::write(extracted_tampered.path.join("Thumbs.db"), b"os-added-junk").unwrap();
+    std::fs::write(
+        extracted_tampered.path.join("index.js"),
+        b"module.exports = 9;\n",
+    )
+    .unwrap();
+
+    let ro_tampered = Store::at(dir_tampered.path()).with_readonly_hardlink_objects(true);
+    let reused_tampered = ro_tampered
+        .reusable_object_with_policy(&sri_tampered, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    assert!(
+        reused_tampered.is_none(),
+        "tampered object with mixed root junk files must still be evicted"
+    );
+    assert!(
+        !extracted_tampered.path.exists(),
+        "evicted tampered object directory must be removed"
+    );
+}

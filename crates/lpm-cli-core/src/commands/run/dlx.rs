@@ -145,16 +145,26 @@ fn dlx_manifest_text(install_spec: &str) -> Result<String, LpmError> {
         .map_err(|e| LpmError::Internal(format!("failed to render dlx package.json: {e}")))
 }
 
+fn read_dlx_identity_and_lockfile(
+    root: &Path,
+    package_name: &str,
+    requested_spec: &str,
+    source: DlxIdentitySource,
+) -> Option<(DlxResolvedIdentity, lpm_lockfile::Lockfile)> {
+    let lockfile =
+        lpm_lockfile::Lockfile::read_fast(&root.join(lpm_lockfile::LOCKFILE_NAME)).ok()?;
+    let package = lockfile_package_for_dlx(&lockfile, package_name, requested_spec)?;
+    Some((identity_from_locked_package(package, source), lockfile))
+}
+
 fn read_dlx_identity(
     root: &Path,
     package_name: &str,
     requested_spec: &str,
     source: DlxIdentitySource,
 ) -> Option<DlxResolvedIdentity> {
-    let lockfile =
-        lpm_lockfile::Lockfile::read_fast(&root.join(lpm_lockfile::LOCKFILE_NAME)).ok()?;
-    let package = lockfile_package_for_dlx(&lockfile, package_name, requested_spec)?;
-    Some(identity_from_locked_package(package, source))
+    read_dlx_identity_and_lockfile(root, package_name, requested_spec, source)
+        .map(|(identity, _)| identity)
 }
 
 fn identity_matches_expected(actual: &DlxResolvedIdentity, expected: &DlxResolvedIdentity) -> bool {
@@ -469,6 +479,16 @@ fn cached_dlx_identity(
     receipt: Option<&str>,
     prepared_generation: Option<&str>,
 ) -> Option<DlxResolvedIdentity> {
+    cached_dlx_identity_with_lockfile(install, target, receipt, prepared_generation)
+        .map(|(identity, _)| identity)
+}
+
+fn cached_dlx_identity_with_lockfile(
+    install: &lpm_runner::isolate::IsolatedInstall,
+    target: &DlxTarget,
+    receipt: Option<&str>,
+    prepared_generation: Option<&str>,
+) -> Option<(DlxResolvedIdentity, lpm_lockfile::Lockfile)> {
     if !install.is_ready() {
         return None;
     }
@@ -483,7 +503,7 @@ fn cached_dlx_identity(
     if !prepared_here && !receipt_matches {
         return None;
     }
-    let mut identity = read_dlx_identity(
+    let (mut identity, lockfile) = read_dlx_identity_and_lockfile(
         install.root(),
         &target.package_name,
         &target.requested_spec,
@@ -499,7 +519,7 @@ fn cached_dlx_identity(
     if target.expected_identity.is_some() {
         identity.source = DlxIdentitySource::Project;
     }
-    Some(identity)
+    Some((identity, lockfile))
 }
 
 fn check_dlx_execution_engines(
@@ -513,6 +533,26 @@ fn check_dlx_execution_engines(
     let lockfile =
         lpm_lockfile::Lockfile::read_fast(&install_dir.join(lpm_lockfile::LOCKFILE_NAME))
             .map_err(|error| LpmError::Exec(format!("invalid dlx lockfile: {error}")))?;
+    check_dlx_execution_engines_with_lockfile(
+        command,
+        cwd,
+        policy_dir,
+        install_dir,
+        &lockfile,
+        identity,
+        json_output,
+    )
+}
+
+fn check_dlx_execution_engines_with_lockfile(
+    command: &std::process::Command,
+    cwd: &Path,
+    policy_dir: &Path,
+    install_dir: &Path,
+    lockfile: &lpm_lockfile::Lockfile,
+    identity: &DlxResolvedIdentity,
+    json_output: bool,
+) -> Result<(), LpmError> {
     if !lockfile
         .packages
         .iter()
@@ -521,7 +561,7 @@ fn check_dlx_execution_engines(
         return Ok(());
     }
     let installed =
-        crate::commands::manifest_metadata::installed_lockfile_paths(install_dir, &lockfile)?;
+        crate::commands::manifest_metadata::installed_lockfile_paths(install_dir, lockfile)?;
     let policy =
         crate::engine_check::dependency_policy_for_command(cwd, policy_dir, command, json_output)?;
     for package in &lockfile.packages {
@@ -608,15 +648,188 @@ pub fn initializer_package(initializer: &str) -> Result<String, String> {
     })
 }
 
+/// Synchronous fast path for warm cached `lpm dlx` invocations (`!refresh`).
+/// Acquires the cache locks synchronously without starting a Tokio runtime or
+/// thread pool, reads the cached `lpm.lock` once, and returns `Ok(None)` on
+/// any cache miss so the caller falls back to the async install path.
+#[allow(clippy::too_many_arguments)]
+pub fn try_dlx_cached_sync(
+    project_dir: &Path,
+    package_spec: &str,
+    registry_url: &str,
+    insecure: bool,
+    explicit_token: Option<String>,
+    options: DlxOptions<'_>,
+    socket_scope: std::sync::Arc<crate::commands::install::socket_firewall::SocketScope>,
+) -> Result<Option<()>, LpmError> {
+    if options.refresh {
+        return Ok(None);
+    }
+    let root = LpmRoot::from_env()?;
+    let session_manager = lpm_auth::SessionManager::new(registry_url.to_string(), explicit_token);
+    let session = std::sync::Arc::new(session_manager);
+    let mut client = lpm_registry::RegistryClient::new()
+        .with_base_url(registry_url.to_string())
+        .with_insecure(insecure)
+        .with_session(session.clone());
+    if let Some(bearer) = session.current_bearer_for_bridge() {
+        client = client.with_token(bearer);
+    }
+    #[cfg(debug_assertions)]
+    if let Some(npm_transport_url) = std::env::var("LPM_INTERNAL_TEST_NPM_REGISTRY_URL")
+        .ok()
+        .filter(|url| !url.is_empty())
+    {
+        client = client.with_npm_transport_url(npm_transport_url);
+    }
+
+    crate::commands::install::socket_firewall::SocketScope::run_sync(&socket_scope, || {
+        lpm_common::with_shared_lock(root.store_lock(), || {
+            let home = lpm_common::npm_home_dir();
+            let caller_root = lpm_workspace::find_package_root(project_dir, home.as_deref())
+                .unwrap_or_else(|| project_dir.to_path_buf());
+            let target = resolve_dlx_target(&caller_root, package_spec)?;
+            // Probe for a warm cache hit using a read-only receipt BEFORE calling
+            // `dlx_policy::authorize` so a cache miss falls back to async without
+            // ever prompting for interactive approval twice.
+            let Some(peeked) =
+                super::dlx_policy::peek_reusable_receipt(&client, &caller_root, &options)?
+            else {
+                return Ok(None);
+            };
+            let peeked_receipt = peeked.receipt.clone();
+            let effective_runtime =
+                lpm_runtime::effective_runtime::detect_effective_runtime_for_project(&caller_root);
+            let platform_key = dlx_platform_key(effective_runtime.target);
+            let entry_key = dlx_entry_key(&target.cache_key, &platform_key, Some(&peeked_receipt));
+            let cache_dir = lpm_runner::dlx::dlx_cache_dir(&entry_key)?;
+            let dlx_lock_path = root.cache_root().join(".dlx.lock");
+            let entry_lock_path = lpm_common::with_shared_lock(dlx_lock_path.clone(), || {
+                let install = lpm_runner::isolate::IsolatedInstall::ephemeral(
+                    &target.install_spec,
+                    cache_dir.clone(),
+                    std::time::Duration::from_secs(lpm_runner::dlx::CACHE_TTL_SECS),
+                );
+                if !install.root().exists() {
+                    return Ok(None);
+                }
+                let cache_parent = install
+                    .root()
+                    .parent()
+                    .ok_or_else(|| LpmError::Internal("dlx cache has no parent".into()))?;
+                let lock_path = cache_parent.join(".entry-locks").join(format!(
+                    "{}.lock",
+                    lpm_runner::dlx::deterministic_hash(&entry_key)
+                ));
+                lpm_common::with_shared_lock(lock_path.clone(), || {
+                    let hit = cached_dlx_identity_with_lockfile(
+                        &install,
+                        &target,
+                        Some(&peeked_receipt),
+                        None,
+                    )
+                    .is_some();
+                    Ok(hit.then_some(lock_path))
+                })
+            })?;
+            let Some(lock_path) = entry_lock_path else {
+                return Ok(None);
+            };
+
+            let caller_policy =
+                super::dlx_policy::authorize_from_peek(&client, &caller_root, &options, peeked)?;
+            let Some(receipt) = caller_policy.receipt.as_deref() else {
+                return Ok(None);
+            };
+            if receipt != peeked_receipt {
+                return Ok(None);
+            }
+
+            lpm_common::with_shared_lock(dlx_lock_path, || {
+                let install = lpm_runner::isolate::IsolatedInstall::ephemeral(
+                    &target.install_spec,
+                    cache_dir,
+                    std::time::Duration::from_secs(lpm_runner::dlx::CACHE_TTL_SECS),
+                );
+                if !install.root().exists() {
+                    return Ok(None);
+                }
+                lpm_common::with_shared_lock(lock_path, || {
+                    caller_policy.recheck(&client, &caller_root)?;
+                    let Some((identity, lockfile)) =
+                        cached_dlx_identity_with_lockfile(&install, &target, Some(receipt), None)
+                    else {
+                        return Ok(None);
+                    };
+                    install_ui::phase_line(crate::install_ui::terminal_line!(
+                        "Resolving {}",
+                        install_ui::yellow(package_spec)
+                    ));
+                    let mut command = lpm_runner::dlx::build_dlx_command(
+                        project_dir,
+                        install.root(),
+                        &target.install_spec,
+                        options.extra_args,
+                    )?;
+                    check_dlx_execution_engines_with_lockfile(
+                        &command,
+                        project_dir,
+                        &caller_root,
+                        install.root(),
+                        &lockfile,
+                        &identity,
+                        options.reserve_stdout,
+                    )?;
+                    install_ui::phase_line(crate::install_ui::terminal_line!(
+                        "Reusing dlx cache entry ({})",
+                        install_ui::status_ok("fresh")
+                    ));
+                    print_dlx_identity(&identity);
+                    emit_dlx_blocked_scripts_notice(install.root(), package_spec);
+                    install_ui::warn_untrusted(&format!(
+                        "running `{package_spec}` inherits cwd privileges; credential env vars are stripped"
+                    ));
+                    let tool = super::nested_pm::ToolRun::attach_in_project(
+                        &mut command,
+                        Some(project_dir),
+                    );
+                    let result =
+                        lpm_runner::dlx::exec_built_dlx_command(command, &target.install_spec);
+                    tool.report(package_spec, project_dir);
+                    result?;
+                    Ok(Some(()))
+                })
+            })
+        })
+    })
+}
+
 pub async fn dlx(
     client: &lpm_registry::RegistryClient,
     project_dir: &Path,
     package_spec: &str,
     options: DlxOptions<'_>,
 ) -> Result<(), LpmError> {
+    dlx_with_socket_scope(
+        client,
+        project_dir,
+        package_spec,
+        options,
+        crate::commands::install::socket_firewall::SocketScope::new(),
+    )
+    .await
+}
+
+pub async fn dlx_with_socket_scope(
+    client: &lpm_registry::RegistryClient,
+    project_dir: &Path,
+    package_spec: &str,
+    options: DlxOptions<'_>,
+    socket_scope: std::sync::Arc<crate::commands::install::socket_firewall::SocketScope>,
+) -> Result<(), LpmError> {
     let root = LpmRoot::from_env()?;
     crate::commands::install::socket_firewall::SocketScope::run(
-        crate::commands::install::socket_firewall::SocketScope::new(),
+        socket_scope,
         lpm_common::with_shared_lock_async(
             root.store_lock(),
             dlx_under_store_lock(client, project_dir, package_spec, options, &root),
@@ -663,9 +876,9 @@ async fn dlx_under_store_lock(
             if !force_refresh {
                 let executed = lpm_common::with_shared_lock_async(lock_path.clone(), async {
                     caller_policy.recheck(client, &caller_root)?;
-                    let Some(identity) = cached_dlx_identity(&install, &target, receipt, prepared_generation.as_deref()) else { return Ok(false) };
+                    let Some((identity, lockfile)) = cached_dlx_identity_with_lockfile(&install, &target, receipt, prepared_generation.as_deref()) else { return Ok(false) };
                     let mut command = lpm_runner::dlx::build_dlx_command(project_dir, install.root(), &target.install_spec, options.extra_args)?;
-                    check_dlx_execution_engines(&command, project_dir, &caller_root, install.root(), &identity, options.reserve_stdout)?;
+                    check_dlx_execution_engines_with_lockfile(&command, project_dir, &caller_root, install.root(), &lockfile, &identity, options.reserve_stdout)?;
                     if prepared_generation.is_none() {
                         install_ui::phase_line(crate::install_ui::terminal_line!("Reusing dlx cache entry ({})", install_ui::status_ok("fresh")));
                     }

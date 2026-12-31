@@ -7,6 +7,8 @@ use super::*;
 mod preferred;
 pub(super) mod version_selection;
 
+pub use preferred::LocalProjectionProbeRequest;
+
 /// Encode a scoped npm package name (`@scope/name`) as `@scope%2fname` for
 /// registry HTTP packument requests and cache keys.
 pub(super) fn npm_packument_url(base_url: &str, name: &str) -> String {
@@ -2912,6 +2914,40 @@ impl RegistryClient {
         })
     }
 
+    /// Fetch an exact manifest and return a [`ProjectionSlot`] bound strictly
+    /// to a newly scheduled or completed disk cache write for that exact
+    /// version document. In-memory, coalesced, 304, and warm disk hits return
+    /// `None` so callers never publish a projection against an unrelated
+    /// on-disk content ID.
+    #[allow(clippy::type_complexity)]
+    pub fn get_npm_version_metadata_direct_with_projection_attempt<'fut, P: MetadataProjection>(
+        &'fut self,
+        name: &'fut str,
+        version: &'fut str,
+        access: PublicNpmAccess<'fut>,
+    ) -> lpm_common::BoxFuture<
+        'fut,
+        Result<(TimedPackageMetadata, Option<ProjectionSlot>), Box<PackageMetadataFetchError>>,
+    > {
+        Box::pin(async move {
+            let (result, timings) = self
+                .get_npm_selected_version_with_timings_and_source(name, version, false, access)
+                .await;
+            match result {
+                Ok((fetched, source)) => {
+                    let facts = ProjectionFacts {
+                        versions_complete: false,
+                        latest: None,
+                        covered_ranges: vec![version.to_owned(), format!("={version}")],
+                    };
+                    let slot = source.and_then(|source| source.slot::<P>(facts));
+                    Ok((fetched, slot))
+                }
+                Err(error) => Err(Box::new(PackageMetadataFetchError { error, timings })),
+            }
+        })
+    }
+
     /// Select one authoritative version from a capped, full npm package history.
     /// Falls back to the version endpoint when the history is unavailable or too large.
     pub fn get_npm_version_from_history_with_timings<'fut>(
@@ -3027,6 +3063,22 @@ impl RegistryClient {
         Result<TimedPackageMetadata, LpmError>,
         PackageMetadataFetchTimings,
     ) {
+        let (result, timings) = self
+            .get_npm_selected_version_with_timings_and_source(name, version, from_history, access)
+            .await;
+        (result.map(|(fetched, _)| fetched), timings)
+    }
+
+    async fn get_npm_selected_version_with_timings_and_source(
+        &self,
+        name: &str,
+        version: &str,
+        from_history: bool,
+        access: PublicNpmAccess<'_>,
+    ) -> (
+        Result<(TimedPackageMetadata, Option<ProjectionSource>), LpmError>,
+        PackageMetadataFetchTimings,
+    ) {
         crate::timing::record_metadata_request(name);
         let cache_key = if from_history {
             self.npm_selected_history_cache_key(name, version, access)
@@ -3047,10 +3099,13 @@ impl RegistryClient {
                 timings.cache_read_ms = cache_read_start.elapsed().as_millis();
                 timings.cache_hit = true;
                 crate::timing::record_metadata_cache_hit();
-                return Ok(TimedPackageMetadata {
-                    metadata: cached,
-                    timings,
-                });
+                return Ok((
+                    TimedPackageMetadata {
+                        metadata: cached,
+                        timings,
+                    },
+                    None,
+                ));
             }
             if !from_history {
                 // The `npm-direct` entry is the abbreviated packument, which
@@ -3078,10 +3133,13 @@ impl RegistryClient {
                     timings.cache_read_ms = cache_read_start.elapsed().as_millis();
                     timings.cache_hit = true;
                     crate::timing::record_metadata_cache_hit();
-                    return Ok(TimedPackageMetadata {
-                        metadata: projected,
-                        timings,
-                    });
+                    return Ok((
+                        TimedPackageMetadata {
+                            metadata: projected,
+                            timings,
+                        },
+                        None,
+                    ));
                 }
             }
             if !self.force_revalidate_metadata
@@ -3266,10 +3324,13 @@ impl RegistryClient {
                     timings.selected_from_history = selected_from_history;
                     crate::timing::record_metadata_cache_hit();
                     tracing::debug!("metadata cache hit (direct version): npm:{name}@{version}");
-                    return Ok(TimedPackageMetadata {
-                        metadata: cached,
-                        timings,
-                    });
+                    return Ok((
+                        TimedPackageMetadata {
+                            metadata: cached,
+                            timings,
+                        },
+                        None,
+                    ));
                 }
             }
             timings.cache_read_ms = cache_read_start.elapsed().as_millis();
@@ -3284,10 +3345,13 @@ impl RegistryClient {
                     .cache_read_ms
                     .saturating_add(coalesced_read_start.elapsed().as_millis());
                 timings.cache_hit = true;
-                return Ok(TimedPackageMetadata {
-                    metadata: cached,
-                    timings,
-                });
+                return Ok((
+                    TimedPackageMetadata {
+                        metadata: cached,
+                        timings,
+                    },
+                    None,
+                ));
             }
             if let Some(cached) = self
                 .read_fresh_metadata_cache_entry_as_async::<PackageMetadata>(&cache_key)
@@ -3306,10 +3370,13 @@ impl RegistryClient {
                 tracing::debug!(
                     "metadata cache hit (direct version, coalesced): npm:{name}@{version}"
                 );
-                return Ok(TimedPackageMetadata {
-                    metadata: cached.value,
-                    timings,
-                });
+                return Ok((
+                    TimedPackageMetadata {
+                        metadata: cached.value,
+                        timings,
+                    },
+                    None,
+                ));
             }
             timings.cache_read_ms = timings
                 .cache_read_ms
@@ -3378,7 +3445,7 @@ impl RegistryClient {
                             fresh_for: derived_fresh_for,
                         }
                     };
-                    let (metadata, _written) = self
+                    let (metadata, written) = self
                         .write_metadata_cache_entry_async(
                             &cache_key,
                             metadata,
@@ -3395,7 +3462,13 @@ impl RegistryClient {
                     timings.cache_hit = true;
                     timings.selected_from_history = true;
                     crate::timing::record_metadata_cache_hit();
-                    return Ok(TimedPackageMetadata { metadata, timings });
+                    let projection_source = (!from_history)
+                        .then(|| written.and_then(|write| write.source))
+                        .flatten();
+                    return Ok((
+                        TimedPackageMetadata { metadata, timings },
+                        projection_source,
+                    ));
                 }
             }
 
@@ -3472,10 +3545,13 @@ impl RegistryClient {
                     tracing::debug!(
                         "metadata cache revalidated (direct version 304): npm:{name}@{version}"
                     );
-                    return finish!(Ok(TimedPackageMetadata {
-                        metadata: cached.value,
-                        timings,
-                    }));
+                    return finish!(Ok((
+                        TimedPackageMetadata {
+                            metadata: cached.value,
+                            timings,
+                        },
+                        None,
+                    )));
                 }
                 timings.cache_after_304_ms = cache_304_start.elapsed().as_millis();
                 timings.not_modified = false;
@@ -3599,7 +3675,7 @@ impl RegistryClient {
                 );
             }
             let cache_write_start = std::time::Instant::now();
-            let (metadata, _written) = match self
+            let (metadata, written) = match self
                 .write_metadata_cache_entry_async(
                     &cache_key,
                     metadata,
@@ -3618,7 +3694,13 @@ impl RegistryClient {
                 &metadata,
                 cache_directive.local_freshness().unwrap_or_default(),
             );
-            finish!(Ok(TimedPackageMetadata { metadata, timings }))
+            let projection_source = (!from_history)
+                .then(|| written.and_then(|write| write.source))
+                .flatten();
+            finish!(Ok((
+                TimedPackageMetadata { metadata, timings },
+                projection_source,
+            )))
         }
         .await;
         (result, timings)

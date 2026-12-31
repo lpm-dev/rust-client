@@ -259,14 +259,51 @@ fn dir_may_have_posix_default_acl(dir: &File) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_process_umask() -> Option<u32> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    for line in status.lines() {
+fn parse_linux_umask_from_status(text: &str) -> Option<u32> {
+    for line in text.lines() {
         if let Some(rest) = line.strip_prefix("Umask:") {
             return u32::from_str_radix(rest.trim(), 8).ok();
         }
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_process_umask_from_reader<R: io::Read>(reader: &mut R) -> Option<u32> {
+    let mut buf = [0u8; 256];
+    let n = loop {
+        match reader.read(&mut buf) {
+            Ok(n) => break n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    };
+    if n == 0 {
+        return None;
+    }
+    if let Some(last_nl) = buf[..n].iter().rposition(|&b| b == b'\n')
+        && let Ok(complete_head) = std::str::from_utf8(&buf[..last_nl])
+        && let Some(mask) = parse_linux_umask_from_status(complete_head)
+    {
+        return Some(mask);
+    }
+    let mut full = Vec::with_capacity(n.saturating_add(512));
+    full.extend_from_slice(&buf[..n]);
+    loop {
+        match reader.read_to_end(&mut full) {
+            Ok(_) => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    let text = std::str::from_utf8(&full).ok()?;
+    parse_linux_umask_from_status(text)
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_process_umask() -> Option<u32> {
+    let mut file = File::open("/proc/self/status").ok()?;
+    read_linux_process_umask_from_reader(&mut file)
 }
 
 impl OutputTree {
@@ -1592,5 +1629,82 @@ mod parent_cache_tests {
             "swapped leaf directory must fail validation"
         );
         std::fs::remove_dir_all(&displaced).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_default_acl_probe_and_proc_status_umask_parsing_handle_boundaries_and_eintr() {
+        struct ScriptedReader {
+            chunks: std::collections::VecDeque<io::Result<Vec<u8>>>,
+        }
+
+        impl io::Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.chunks.pop_front() {
+                    None => Ok(0),
+                    Some(Err(err)) => Err(err),
+                    Some(Ok(chunk)) => {
+                        let take = chunk.len().min(buf.len());
+                        buf[..take].copy_from_slice(&chunk[..take]);
+                        if take < chunk.len() {
+                            self.chunks.push_front(Ok(chunk[take..].to_vec()));
+                        }
+                        Ok(take)
+                    }
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("pkg-1");
+        std::fs::create_dir_all(&child).unwrap();
+        let child_file = open_directory(libc::AT_FDCWD, &c_path(&child).unwrap()).unwrap();
+        let _ = dir_may_have_posix_default_acl(&child_file);
+
+        // Split `Umask:\t0027\n` right across the 256-byte head boundary: scanning
+        // past the last newline would misparse `00` instead of `0027`.
+        let prefix = format!("Name:\t{}\n", "a".repeat(240));
+        let mut head = prefix.into_bytes();
+        head.extend_from_slice(b"Umask:\t00");
+        assert_eq!(head.len(), 256);
+        let mut split_reader = ScriptedReader {
+            chunks: std::collections::VecDeque::from([
+                Err(io::Error::from(io::ErrorKind::Interrupted)),
+                Ok(head),
+                Err(io::Error::from(io::ErrorKind::Interrupted)),
+                Ok(b"27\nState:\tR\n".to_vec()),
+            ]),
+        };
+        assert_eq!(
+            read_linux_process_umask_from_reader(&mut split_reader),
+            Some(0o027),
+            "Umask split across the 256-byte boundary must wait for the complete line"
+        );
+
+        // Umask line appearing after a >256-byte prefix must still parse on fallback.
+        let mut late_reader = ScriptedReader {
+            chunks: std::collections::VecDeque::from([
+                Ok(format!("Name:\t{}\n", "b".repeat(260)).into_bytes()),
+                Ok(b"Umask:\t0077\n".to_vec()),
+            ]),
+        };
+        assert_eq!(
+            read_linux_process_umask_from_reader(&mut late_reader),
+            Some(0o077),
+            "fallback read_to_end must retain head bytes and parse late Umask"
+        );
+
+        // Single short line without a trailing newline must still parse via fallback.
+        let mut no_newline_reader = ScriptedReader {
+            chunks: std::collections::VecDeque::from([Ok(b"Umask:\t0022".to_vec())]),
+        };
+        assert_eq!(
+            read_linux_process_umask_from_reader(&mut no_newline_reader),
+            Some(0o022)
+        );
+
+        // Live process umask read from /proc/self/status must return a valid 9-bit mask.
+        let mask = read_linux_process_umask().expect("Linux /proc/self/status must report Umask");
+        assert!(mask <= 0o777, "umask must fit within 0o777, got {mask:#o}");
     }
 }

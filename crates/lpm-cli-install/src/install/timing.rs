@@ -116,8 +116,9 @@ pub(super) struct TaskTimings {
     pub(super) dir_count: u64,
     pub(super) symlink_count: u64,
     pub(super) unpacked_bytes: u64,
-    /// Wall time from streamed-pipeline setup through verified object
-    /// publication. Non-zero only when network and extraction overlap.
+    /// Wall time from body-stream start through verified object publication,
+    /// excluding extract-permit admission wait. Non-zero only when network and
+    /// extraction overlap.
     pub(super) pipeline_wall_ms: u128,
     pub(super) pipeline_wall_recorded: bool,
     pub(super) streaming_weight_requested: u64,

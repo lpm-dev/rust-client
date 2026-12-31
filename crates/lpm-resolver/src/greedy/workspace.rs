@@ -1827,15 +1827,24 @@ fn project_importer(
         &importer_roots,
         parsed_peers_cache,
     )?;
-    let (mut peer_bindings, ambient_root_resolutions, peer_conflicts) = match peer_projection {
-        PeerProjectionOutcome::Projected(projection) => projection,
-        PeerProjectionOutcome::NeedsAmbientPeers(missing) => {
-            return Ok(ImporterProjection::NeedsAmbientPeers(missing));
-        }
-        PeerProjectionOutcome::RequiresIsolatedResolution => {
-            return Ok(ImporterProjection::RequiresIsolatedResolution);
-        }
-    };
+    let (mut peer_bindings, ambient_root_resolutions, mut peer_conflicts, split_edges) =
+        match peer_projection {
+            PeerProjectionOutcome::Projected(projection) => {
+                (projection.0, projection.1, projection.2, None)
+            }
+            PeerProjectionOutcome::ProjectedNeedsSplit {
+                bindings,
+                ambient,
+                conflicts,
+                edges,
+            } => (bindings, ambient, conflicts, Some(edges)),
+            PeerProjectionOutcome::NeedsAmbientPeers(missing) => {
+                return Ok(ImporterProjection::NeedsAmbientPeers(missing));
+            }
+            PeerProjectionOutcome::RequiresIsolatedResolution => {
+                return Ok(ImporterProjection::RequiresIsolatedResolution);
+            }
+        };
     let mut ambient_peer_installs = Vec::with_capacity(ambient_root_resolutions.len());
     for (name, resolution) in ambient_root_resolutions {
         if let Some(&idx) = context.package_index.get(&resolution.target) {
@@ -1863,89 +1872,115 @@ fn project_importer(
     }
     ambient_peer_installs.sort_unstable();
 
-    if context.union_sorted {
-        subset.included_indices.sort_unstable();
-    }
-    let mut packages = subset
-        .included_indices
-        .iter()
-        .copied()
-        .map(|index| {
-            let union_pkg = &union.packages[index];
-            let projected_peers = peer_bindings.remove(&index).unwrap_or_default();
-            let (peers, peer_targets) = if projected_peers.is_empty() {
-                (
-                    ResolvedPackage::empty_peers(),
-                    ResolvedPackage::empty_peer_targets(),
-                )
-            } else if projected_peers.len() == union_pkg.peers.len()
-                && projected_peers.iter().zip(union_pkg.peers.iter()).all(
-                    |((edge, target), union_edge)| {
-                        edge == union_edge
-                            && union_pkg.peer_targets.get(&edge.local_name) == Some(target)
-                    },
-                )
-            {
-                (
-                    Arc::clone(&union_pkg.peers),
-                    Arc::clone(&union_pkg.peer_targets),
-                )
-            } else if let Some((cached_edges, cached_targets)) = last_peer_bindings
-                .get(index)
-                .and_then(Option::as_ref)
-                .filter(|(edges, targets)| {
-                    projected_peers.len() == edges.len()
-                        && projected_peers.iter().zip(edges.iter()).all(
-                            |((edge, target), cached_edge)| {
-                                edge == cached_edge && targets.get(&edge.local_name) == Some(target)
-                            },
-                        )
-                })
-            {
-                (Arc::clone(cached_edges), Arc::clone(cached_targets))
-            } else {
-                let mut targets = HashMap::with_capacity(projected_peers.len());
-                let mut edges = Vec::with_capacity(projected_peers.len());
-                for (edge, target) in projected_peers {
-                    targets.insert(edge.local_name.clone(), target);
-                    edges.push(edge);
+    let packages = if let Some(split_edges) = split_edges {
+        let Some(split) = split_projected_importer_in_place(
+            slots,
+            &subset,
+            &peer_context,
+            &root_resolutions,
+            &root_aliases,
+            &ambient_peer_installs,
+            &split_edges,
+            &peer_bindings,
+        ) else {
+            tracing::debug!(
+                importer_index,
+                reason = "conflicting-ancestor-peer-contexts",
+                "workspace union importer requires isolated resolution"
+            );
+            return Ok(ImporterProjection::RequiresIsolatedResolution);
+        };
+        peer_conflicts.extend(split.peer_conflicts);
+        peer_conflicts.sort_by(|a, b| a.canonical.cmp(&b.canonical));
+        root_resolutions = split.root_resolutions;
+        split.packages
+    } else {
+        if context.union_sorted {
+            subset.included_indices.sort_unstable();
+        }
+        let mut packages = subset
+            .included_indices
+            .iter()
+            .copied()
+            .map(|index| {
+                let union_pkg = &union.packages[index];
+                let projected_peers = peer_bindings.remove(&index).unwrap_or_default();
+                let (peers, peer_targets) = if projected_peers.is_empty() {
+                    (
+                        ResolvedPackage::empty_peers(),
+                        ResolvedPackage::empty_peer_targets(),
+                    )
+                } else if projected_peers.len() == union_pkg.peers.len()
+                    && projected_peers.iter().zip(union_pkg.peers.iter()).all(
+                        |((edge, target), union_edge)| {
+                            edge == union_edge
+                                && union_pkg.peer_targets.get(&edge.local_name) == Some(target)
+                        },
+                    )
+                {
+                    (
+                        Arc::clone(&union_pkg.peers),
+                        Arc::clone(&union_pkg.peer_targets),
+                    )
+                } else if let Some((cached_edges, cached_targets)) = last_peer_bindings
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .filter(|(edges, targets)| {
+                        projected_peers.len() == edges.len()
+                            && projected_peers.iter().zip(edges.iter()).all(
+                                |((edge, target), cached_edge)| {
+                                    edge == cached_edge
+                                        && targets.get(&edge.local_name) == Some(target)
+                                },
+                            )
+                    })
+                {
+                    (Arc::clone(cached_edges), Arc::clone(cached_targets))
+                } else {
+                    let mut targets = HashMap::with_capacity(projected_peers.len());
+                    let mut edges = Vec::with_capacity(projected_peers.len());
+                    for (edge, target) in projected_peers {
+                        targets.insert(edge.local_name.clone(), target);
+                        edges.push(edge);
+                    }
+                    let edges: Arc<[lpm_common::PeerEdge]> = Arc::from(edges);
+                    let targets = Arc::new(targets);
+                    if let Some(slot) = last_peer_bindings.get_mut(index) {
+                        *slot = Some((Arc::clone(&edges), Arc::clone(&targets)));
+                    }
+                    (edges, targets)
+                };
+                ResolvedPackage {
+                    shared: Arc::clone(&union_pkg.shared),
+                    peers,
+                    peer_targets,
+                    optional: !subset.is_required(index),
                 }
-                let edges: Arc<[lpm_common::PeerEdge]> = Arc::from(edges);
-                let targets = Arc::new(targets);
-                if let Some(slot) = last_peer_bindings.get_mut(index) {
-                    *slot = Some((Arc::clone(&edges), Arc::clone(&targets)));
-                }
-                (edges, targets)
-            };
-            ResolvedPackage {
-                shared: Arc::clone(&union_pkg.shared),
-                peers,
-                peer_targets,
-                optional: !subset.is_required(index),
-            }
-        })
-        .collect::<Vec<_>>();
-    if !all_projected_packages_reachable(
-        &packages,
-        &subset.included_indices,
-        union.packages.len(),
-        context.package_index,
-        &root_resolutions,
-    ) {
-        tracing::debug!(
-            importer_index,
-            reason = "unreachable-projected-package",
-            "workspace union importer requires isolated resolution"
-        );
-        return Ok(ImporterProjection::RequiresIsolatedResolution);
-    }
-    if !context.union_sorted {
-        packages.sort_by(|left, right| {
-            left.package
-                .cmp_display(&right.package)
-                .then_with(|| left.version.cmp(&right.version))
-        });
-    }
+            })
+            .collect::<Vec<_>>();
+        if !all_projected_packages_reachable(
+            &packages,
+            &subset.included_indices,
+            union.packages.len(),
+            context.package_index,
+            &root_resolutions,
+        ) {
+            tracing::debug!(
+                importer_index,
+                reason = "unreachable-projected-package",
+                "workspace union importer requires isolated resolution"
+            );
+            return Ok(ImporterProjection::RequiresIsolatedResolution);
+        }
+        if !context.union_sorted {
+            packages.sort_by(|left, right| {
+                left.package
+                    .cmp_display(&right.package)
+                    .then_with(|| left.version.cmp(&right.version))
+            });
+        }
+        packages
+    };
     let owned_hits = owned_overrides
         .as_ref()
         .map(OverrideSet::take_hits)
@@ -2237,12 +2272,284 @@ type PeerProjection = (
     Vec<super::PeerConflictReport>,
 );
 
+struct SplitProjectedImporter {
+    packages: Vec<ResolvedPackage>,
+    root_resolutions: HashMap<String, RootResolution>,
+    peer_conflicts: Vec<super::PeerConflictReport>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_projected_importer_in_place(
+    slots: &[RootSlot],
+    subset: &PackageSubset,
+    context: &ImporterProjectionContext<'_>,
+    root_resolutions: &HashMap<String, RootResolution>,
+    root_aliases: &HashMap<String, String>,
+    ambient_peer_installs: &[String],
+    edges: &[EvaluatedPeerEdge],
+    peer_bindings: &HashMap<usize, Vec<(lpm_common::PeerEdge, ResolutionNodeId)>>,
+) -> Option<SplitProjectedImporter> {
+    let union = context.union;
+    let package_index = context.package_index;
+    if !union.local_override_nodes.is_empty() || !union.override_warnings.is_empty() {
+        return None;
+    }
+    let root_idx = union.packages.len();
+    let mut included = subset.included_indices.clone();
+    included.sort_unstable();
+    let node_count = included.len() + 1;
+    let Ok(_) = u32::try_from(node_count) else {
+        return None;
+    };
+
+    let mut union_to_node_id = vec![0u32; union.packages.len()];
+    for (pos, &union_idx) in included.iter().enumerate() {
+        let pkg = &union.packages[union_idx];
+        let canonical = CanonicalKey::from(&pkg.package);
+        if !union.cache.contains_key(&canonical) {
+            return None;
+        }
+        union_to_node_id[union_idx] = (pos + 1) as u32;
+    }
+
+    let mut root_deps = HashMap::with_capacity(slots.len());
+    let mut optional_names = HashSet::new();
+    let mut undeclared_names = HashSet::new();
+    let mut declared_slot_names = HashSet::new();
+    for slot in slots {
+        root_deps.insert(slot.local.clone(), "*".to_string());
+        if slot.optional {
+            optional_names.insert(slot.local.clone());
+        }
+        if slot.declared {
+            declared_slot_names.insert(slot.local.as_str());
+        } else {
+            undeclared_names.insert(slot.local.clone());
+        }
+    }
+    for ambient_name in ambient_peer_installs {
+        if !declared_slot_names.contains(ambient_name.as_str()) {
+            undeclared_names.insert(ambient_name.clone());
+        }
+    }
+
+    let mut root_dependencies =
+        crate::resolve::RootDependencies::with_optional_names(root_deps, optional_names)
+            .with_undeclared_names(undeclared_names)
+            .with_own_peers(context.own_peers.cloned().unwrap_or_default());
+    if let Some((root_name, root_ver)) = context.root_package {
+        root_dependencies =
+            root_dependencies.with_root_package(root_name.clone(), root_ver.clone());
+    }
+
+    let mut state = super::state::ResolveState::new_with_root_dependencies_and_policy(
+        root_dependencies,
+        context.overrides.clone(),
+        true,
+        context.policy.clone(),
+    );
+    state.root_aliases = root_aliases.clone();
+    state.ambient_peer_installs = ambient_peer_installs.to_vec();
+
+    // Node 0: synthetic project root.
+    state.nodes.push(super::state::ResolvedNodeBuilder {
+        canonical: CanonicalKey::Root,
+        version: NpmVersion::new(0, 0, 0),
+        optional: false,
+        self_platform_compatible: true,
+        host_materializable: true,
+        deferred_selected_event: None,
+        children: Vec::new(),
+    });
+    state
+        .resolved
+        .insert(CanonicalKey::Root, vec![(NpmVersion::new(0, 0, 0), 0)]);
+
+    for (pos, &union_idx) in included.iter().enumerate() {
+        let node_id = (pos + 1) as u32;
+        let pkg = &union.packages[union_idx];
+        let canonical = CanonicalKey::from(&pkg.package);
+        let self_platform_compatible = pkg
+            .platform
+            .as_ref()
+            .is_none_or(crate::provider::is_platform_compatible);
+        let mut children = Vec::with_capacity(pkg.dependency_targets.len());
+        for (local, target_res_id) in &pkg.dependency_targets {
+            let &child_union = package_index.get(target_res_id)?;
+            let child_node = union_to_node_id[child_union];
+            if child_node == 0 {
+                return None;
+            }
+            children.push((local.clone(), child_node));
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        state.nodes.push(super::state::ResolvedNodeBuilder {
+            canonical: canonical.clone(),
+            version: pkg.version.clone(),
+            optional: !subset.is_required(union_idx),
+            self_platform_compatible,
+            host_materializable: self_platform_compatible,
+            deferred_selected_event: None,
+            children,
+        });
+        state
+            .resolved
+            .entry(canonical)
+            .or_default()
+            .push((pkg.version.clone(), node_id));
+    }
+
+    let mut root_children: Vec<(String, u32)> = Vec::with_capacity(root_resolutions.len());
+    for (local, res) in root_resolutions {
+        let &union_idx = package_index.get(&res.target)?;
+        let child_node = union_to_node_id[union_idx];
+        if child_node == 0 {
+            return None;
+        }
+        root_children.push((local.clone(), child_node));
+        state.root_children_set.insert(child_node);
+        if declared_slot_names.contains(local.as_str()) {
+            let canonical = state.nodes[child_node as usize].canonical.clone();
+            let entry = state.declared_root_nodes.entry(canonical).or_default();
+            if !entry.contains(&child_node) {
+                entry.push(child_node);
+            }
+        }
+    }
+    root_children.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    state.nodes[0].children = root_children;
+
+    for ambient_name in ambient_peer_installs {
+        if let Some(res) = root_resolutions.get(ambient_name)
+            && let Some(&union_idx) = package_index.get(&res.target)
+        {
+            let child_node = union_to_node_id[union_idx];
+            if child_node != 0 {
+                let node = &state.nodes[child_node as usize];
+                state
+                    .ambient_peer_providers
+                    .entry((node.canonical.clone(), false))
+                    .or_insert((node.version.clone(), Some(child_node)));
+            }
+        }
+    }
+
+    state.node_parents = vec![Vec::new(); state.nodes.len()];
+    for parent in 0..state.nodes.len() {
+        let children: Vec<u32> = state.nodes[parent]
+            .children
+            .iter()
+            .map(|&(_, c)| c)
+            .collect();
+        for child in children {
+            let parents = &mut state.node_parents[child as usize];
+            if !parents.contains(&(parent as u32)) {
+                parents.push(parent as u32);
+            }
+        }
+    }
+
+    for (&union_idx, bindings) in peer_bindings {
+        if union_idx >= union_to_node_id.len() {
+            continue;
+        }
+        let consumer_id = union_to_node_id[union_idx];
+        if consumer_id == 0 {
+            continue;
+        }
+        for (edge, target_res_id) in bindings {
+            let &target_union = package_index.get(target_res_id)?;
+            let target_id = union_to_node_id[target_union];
+            if target_id == 0 {
+                return None;
+            }
+            state.record_exact_peer_binding(consumer_id, edge.local_name.clone(), target_id);
+        }
+    }
+
+    for edge in edges {
+        if edge.consumer_idx == root_idx || edge.consumer_idx >= union_to_node_id.len() {
+            continue;
+        }
+        let consumer_id = union_to_node_id[edge.consumer_idx];
+        if consumer_id == 0 {
+            continue;
+        }
+        state
+            .recorded_peer_requirements
+            .push(super::types::PeerRequirement {
+                consumer: consumer_id,
+                peer_name: edge.peer_name.clone(),
+                canonical: CanonicalKey::from_dep_name(&edge.target),
+                range: edge.range.clone(),
+                optional: edge.optional,
+                range_overridden: edge.overridden,
+                from_local_override: false,
+            });
+    }
+
+    super::peer_scope::split_peer_context_nodes(&mut state, &union.cache);
+
+    let split_peer_conflicts = std::mem::take(&mut state.peer_conflicts);
+    let new_root_resolutions = state.root_resolutions();
+    let packages = state.into_resolved_packages(&union.cache, root_aliases);
+
+    // Verify all packages are reachable from the split root resolutions.
+    let pos_by_id: HashMap<ResolutionNodeId, usize> = packages
+        .iter()
+        .enumerate()
+        .map(|(i, pkg)| (pkg.resolution_id, i))
+        .collect();
+    let mut visited = vec![false; packages.len()];
+    let mut visited_count = 0usize;
+    let mut queue = VecDeque::with_capacity(new_root_resolutions.len());
+    for root in new_root_resolutions.values() {
+        let &pos = pos_by_id.get(&root.target)?;
+        if !visited[pos] {
+            visited[pos] = true;
+            visited_count += 1;
+            queue.push_back(pos);
+        }
+    }
+    while let Some(pos) = queue.pop_front() {
+        let pkg = &packages[pos];
+        for target in pkg
+            .dependency_targets
+            .values()
+            .chain(pkg.peer_targets.values())
+        {
+            let &child_pos = pos_by_id.get(target)?;
+            if !visited[child_pos] {
+                visited[child_pos] = true;
+                visited_count += 1;
+                queue.push_back(child_pos);
+            }
+        }
+    }
+    if visited_count != packages.len() {
+        return None;
+    }
+
+    Some(SplitProjectedImporter {
+        packages,
+        root_resolutions: new_root_resolutions,
+        peer_conflicts: split_peer_conflicts,
+    })
+}
+
 enum PeerProjectionOutcome {
     Projected(PeerProjection),
+    ProjectedNeedsSplit {
+        bindings: HashMap<usize, Vec<(lpm_common::PeerEdge, ResolutionNodeId)>>,
+        ambient: HashMap<String, RootResolution>,
+        conflicts: Vec<super::PeerConflictReport>,
+        edges: Vec<EvaluatedPeerEdge>,
+    },
     NeedsAmbientPeers(MissingPeerMetadata),
     RequiresIsolatedResolution,
 }
 
+#[derive(Clone)]
 struct EvaluatedPeerEdge {
     consumer_idx: usize,
     peer_name: String,
@@ -2568,12 +2875,14 @@ fn project_peer_context(
                 },
             );
             if needs_split {
-                tracing::debug!(
-                    importer_index,
-                    reason = "conflicting-ancestor-peer-contexts",
-                    "workspace union importer requires isolated resolution"
-                );
-                return PeerProjectionOutcome::RequiresIsolatedResolution;
+                let bindings = build_bindings(edges);
+                conflicts.sort_by(|left, right| left.canonical.cmp(&right.canonical));
+                return PeerProjectionOutcome::ProjectedNeedsSplit {
+                    bindings,
+                    ambient,
+                    conflicts,
+                    edges: edges.to_vec(),
+                };
             }
         }
 
@@ -7852,5 +8161,308 @@ mod tests {
             vec![send_id],
             "via_send must retain only send's resolution ID"
         );
+    }
+
+    #[tokio::test]
+    async fn project_importer_splits_conflicting_peer_contexts_in_place_matching_isolated_resolve()
+    {
+        // Importer 0 has two branches providing different versions of `react` (18 and 19)
+        // to the same shared consumer `shared-ui@1.0.0` (which peers on `react@>=18`).
+        // Importer 1 is an unrelated sibling so workspace union runs with >=2 importers.
+        let roots = vec![
+            RootDependencies::required(HashMap::from([
+                ("branch-a".to_string(), "^1.0.0".to_string()),
+                ("branch-b".to_string(), "^1.0.0".to_string()),
+            ])),
+            RootDependencies::required(HashMap::from([("leaf".to_string(), "^1.0.0".to_string())])),
+        ];
+        let cache_entries = vec![
+            (
+                "branch-a",
+                cached_package(&[(
+                    "1.0.0",
+                    &[("react", "^18.0.0"), ("shared-ui", "^1.0.0")],
+                    &[],
+                )]),
+            ),
+            (
+                "branch-b",
+                cached_package(&[(
+                    "1.0.0",
+                    &[("react", "^19.0.0"), ("shared-ui", "^1.0.0")],
+                    &[],
+                )]),
+            ),
+            (
+                "shared-ui",
+                cached_package(&[("1.0.0", &[], &[("react", ">=18.0.0")])]),
+            ),
+            (
+                "react",
+                cached_package(&[("18.3.1", &[], &[]), ("19.1.0", &[], &[])]),
+            ),
+            ("leaf", cached_package(&[("1.0.0", &[], &[])])),
+        ];
+        let outcome = resolve_roots_with_policies_and_overrides(
+            roots.clone(),
+            cache_entries.clone(),
+            vec![ResolverPolicy::default(); 2],
+            OverrideSet::empty(),
+        )
+        .await;
+        let WorkspaceResolveOutcome::Projected { results, .. } = outcome else {
+            panic!("workspace union must project cleanly");
+        };
+
+        let projected = results[0].as_ref().expect(
+            "importer with conflicting peer contexts must project in-place instead of ejecting",
+        );
+        let shared_ui_copies: Vec<&ResolvedPackage> = projected
+            .packages
+            .iter()
+            .filter(|pkg| pkg.package.canonical_name() == "shared-ui")
+            .collect();
+        assert_eq!(
+            shared_ui_copies.len(),
+            2,
+            "conflicting peer contexts must split shared-ui into two specialized copies"
+        );
+        let mut peer_versions: Vec<&str> = shared_ui_copies
+            .iter()
+            .map(|pkg| pkg.peers[0].target_version.as_str())
+            .collect();
+        peer_versions.sort_unstable();
+        assert_eq!(peer_versions, vec!["18.3.1", "19.1.0"]);
+
+        // Compare against isolated resolution of importer 0: peer bindings and conflicts must match.
+        let isolated_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+        for (name, info) in cache_entries {
+            isolated_cache.insert(CanonicalKey::from_dep_name(name), info);
+        }
+        let isolated = crate::greedy::fused::resolve_greedy_fused_attempt_roots(
+            Arc::new(RegistryClient::new().with_cache_dir(None)),
+            roots[0].clone(),
+            OverrideSet::empty(),
+            RouteTable::from_mode_only(lpm_registry::RouteMode::Direct),
+            8,
+            isolated_cache,
+            true,
+            true,
+            ResolverPolicy::default(),
+            None,
+            None,
+        )
+        .await
+        .expect("isolated resolve");
+        type PeerTriple = (String, String, String);
+        type PackagePeerSummary = (String, String, Vec<PeerTriple>);
+        let summarize = |pkgs: &[ResolvedPackage]| -> Vec<PackagePeerSummary> {
+            let mut out: Vec<PackagePeerSummary> = pkgs
+                .iter()
+                .map(|p| {
+                    (
+                        p.package.canonical_name(),
+                        p.version.to_string(),
+                        p.peers
+                            .iter()
+                            .map(|e| {
+                                (
+                                    e.local_name.clone(),
+                                    e.target_name.clone(),
+                                    e.target_version.clone(),
+                                )
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        assert_eq!(
+            summarize(&projected.packages),
+            summarize(&isolated.packages)
+        );
+        type ConflictTuple<'a> = (&'a str, &'a str, &'a [(String, String)]);
+        fn conflict_tuples(reports: &[crate::PeerConflictReport]) -> Vec<ConflictTuple<'_>> {
+            reports
+                .iter()
+                .map(|r| {
+                    (
+                        r.canonical.as_str(),
+                        r.chosen_version.as_str(),
+                        r.unsatisfied_consumers.as_slice(),
+                    )
+                })
+                .collect()
+        }
+        assert_eq!(
+            conflict_tuples(&projected.peer_conflicts),
+            conflict_tuples(&isolated.peer_conflicts)
+        );
+    }
+
+    #[tokio::test]
+    async fn split_projected_importer_merges_and_sorts_peer_conflicts_deterministically_by_canonical()
+     {
+        // Build a 13-layer binary peer-context DAG (2^13 = 8192 > MAX_CLONES = 4096)
+        // so `split_projected_importer_in_place` emits `<peer-context-clone-cap>`,
+        // alongside two ambient peer conflicts (`zebra-peer` and `alpha-peer`) from
+        // `project_peer_context`. Merged `peer_conflicts` must sort deterministically
+        // by `canonical` (putting `<peer-context-clone-cap>` before `alpha-peer` and
+        // `zebra-peer`), matching isolated resolution.
+        const LAYERS: usize = 13;
+        let mut cache_entries: Vec<(String, Arc<CachedPackageInfo>)> = Vec::new();
+
+        for i in 0..LAYERS {
+            let peer_name = format!("p{i}");
+            let next_layer = format!("layer-{}", i + 1);
+            let branch_a = format!("branch-{i}-a");
+            let branch_b = format!("branch-{i}-b");
+            let layer_name = format!("layer-{i}");
+
+            cache_entries.push((
+                peer_name.clone(),
+                cached_package(&[("1.0.0", &[], &[]), ("2.0.0", &[], &[])]),
+            ));
+            cache_entries.push((
+                branch_a.clone(),
+                cached_package(&[(
+                    "1.0.0",
+                    &[
+                        (peer_name.as_str(), "^1.0.0"),
+                        (next_layer.as_str(), "1.0.0"),
+                    ],
+                    &[],
+                )]),
+            ));
+            cache_entries.push((
+                branch_b.clone(),
+                cached_package(&[(
+                    "1.0.0",
+                    &[
+                        (peer_name.as_str(), "^2.0.0"),
+                        (next_layer.as_str(), "1.0.0"),
+                    ],
+                    &[],
+                )]),
+            ));
+            cache_entries.push((
+                layer_name,
+                cached_package(&[(
+                    "1.0.0",
+                    &[(branch_a.as_str(), "1.0.0"), (branch_b.as_str(), "1.0.0")],
+                    &[],
+                )]),
+            ));
+        }
+
+        let peer_names: Vec<String> = (0..LAYERS).map(|i| format!("p{i}")).collect();
+        let leaf_peers: Vec<(&str, &str)> =
+            peer_names.iter().map(|n| (n.as_str(), ">=1.0.0")).collect();
+        cache_entries.push((
+            format!("layer-{LAYERS}"),
+            cached_package(&[("1.0.0", &[], &leaf_peers)]),
+        ));
+
+        // Conflicting ambient peer requirements (`zebra-peer` and `alpha-peer`).
+        cache_entries.push((
+            "zebra-peer".to_string(),
+            cached_package(&[("1.0.0", &[], &[]), ("2.0.0", &[], &[])]),
+        ));
+        cache_entries.push((
+            "alpha-peer".to_string(),
+            cached_package(&[("1.0.0", &[], &[]), ("2.0.0", &[], &[])]),
+        ));
+        cache_entries.push((
+            "need-zebra-1".to_string(),
+            cached_package(&[("1.0.0", &[], &[("zebra-peer", "^1.0.0")])]),
+        ));
+        cache_entries.push((
+            "need-zebra-2".to_string(),
+            cached_package(&[("1.0.0", &[], &[("zebra-peer", "^2.0.0")])]),
+        ));
+        cache_entries.push((
+            "need-alpha-1".to_string(),
+            cached_package(&[("1.0.0", &[], &[("alpha-peer", "^1.0.0")])]),
+        ));
+        cache_entries.push((
+            "need-alpha-2".to_string(),
+            cached_package(&[("1.0.0", &[], &[("alpha-peer", "^2.0.0")])]),
+        ));
+        cache_entries.push((
+            "sibling-leaf".to_string(),
+            cached_package(&[("1.0.0", &[], &[])]),
+        ));
+
+        let roots = vec![
+            RootDependencies::required(HashMap::from([
+                ("layer-0".to_string(), "1.0.0".to_string()),
+                ("need-zebra-1".to_string(), "1.0.0".to_string()),
+                ("need-zebra-2".to_string(), "1.0.0".to_string()),
+                ("need-alpha-1".to_string(), "1.0.0".to_string()),
+                ("need-alpha-2".to_string(), "1.0.0".to_string()),
+            ])),
+            RootDependencies::required(HashMap::from([(
+                "sibling-leaf".to_string(),
+                "1.0.0".to_string(),
+            )])),
+        ];
+
+        let borrowed_entries: Vec<(&str, Arc<CachedPackageInfo>)> = cache_entries
+            .iter()
+            .map(|(name, info)| (name.as_str(), Arc::clone(info)))
+            .collect();
+        let outcome = resolve_roots_with_policies_and_overrides(
+            roots.clone(),
+            borrowed_entries,
+            vec![ResolverPolicy::default(); 2],
+            OverrideSet::empty(),
+        )
+        .await;
+        let WorkspaceResolveOutcome::Projected { results, .. } = outcome else {
+            panic!("workspace union must project cleanly");
+        };
+        let projected = results[0]
+            .as_ref()
+            .expect("importer with split peer contexts and ambient conflicts must project");
+
+        let projected_canonicals: Vec<&str> = projected
+            .peer_conflicts
+            .iter()
+            .map(|c| c.canonical.as_str())
+            .collect();
+        assert_eq!(
+            projected_canonicals,
+            vec!["<peer-context-clone-cap>", "alpha-peer", "zebra-peer"],
+            "merged SplitProjectedImporter + projection peer_conflicts must be sorted deterministically by canonical"
+        );
+
+        // Verify parity with isolated resolution.
+        let isolated_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+        for (name, info) in cache_entries {
+            isolated_cache.insert(CanonicalKey::from_dep_name(&name), info);
+        }
+        let isolated = crate::greedy::fused::resolve_greedy_fused_attempt_roots(
+            Arc::new(RegistryClient::new().with_cache_dir(None)),
+            roots[0].clone(),
+            OverrideSet::empty(),
+            RouteTable::from_mode_only(lpm_registry::RouteMode::Direct),
+            8,
+            isolated_cache,
+            true,
+            true,
+            ResolverPolicy::default(),
+            None,
+            None,
+        )
+        .await
+        .expect("isolated resolve");
+        let isolated_canonicals: Vec<&str> = isolated
+            .peer_conflicts
+            .iter()
+            .map(|c| c.canonical.as_str())
+            .collect();
+        assert_eq!(projected_canonicals, isolated_canonicals);
     }
 }

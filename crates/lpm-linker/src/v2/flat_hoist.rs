@@ -1947,8 +1947,18 @@ pub fn link_packages_flat_hoisted(
                         .map(|(ro, _)| ro)
                         .or_else(|| v2t.warm_object_hints.as_ref().map(|h| h.readonly_files))
                         .unwrap_or(false);
+                    let walk_verified_readonly = !store.force_reverify()
+                        && is_canonical_obj
+                        && store.object_integrity_policy()
+                            == lpm_store::v2::ObjectIntegrityPolicy::Source
+                        && v2t
+                            .verified_object_integrity
+                            .as_ref()
+                            .is_some_and(|v| v.source_known_readonly());
                     let source_known_readonly = record_readonly
-                        && (fresh_published_by_this_process || warm_published_by_this_process);
+                        && (fresh_published_by_this_process
+                            || warm_published_by_this_process
+                            || walk_verified_readonly);
                     #[cfg(target_os = "macos")]
                     let object_dir_owner_writable = v2t
                         .verified_object_integrity

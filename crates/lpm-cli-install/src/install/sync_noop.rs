@@ -37,7 +37,6 @@ pub fn is_up_to_date(
     if !package.invalid_dependency_specs.is_empty() {
         return Ok(false);
     }
-    let ancestors = scan_ancestors(project_dir)?;
     if crate::install_recovery::pending(project_dir)
         || project_dir.join("Package.swift").exists()
         || !crate::install_state::patched_dependencies_current_for_map(
@@ -50,8 +49,11 @@ pub fn is_up_to_date(
             &package,
         )
         .has_scripts()
-        || ancestors.has_workspace_root
     {
+        return Ok(false);
+    }
+    let ancestors = scan_ancestors(project_dir)?;
+    if ancestors.has_workspace_root {
         return Ok(false);
     }
     let global = lpm_cli_config::GlobalConfig::load_checked()?;
@@ -3157,8 +3159,10 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 declared_linker,
                 declared_strict_hoist,
                 react_native_auto_hoisted:
-                    crate::linker_config::package_depends_on_react_native_or_expo(current_pkg)
-                        .is_some(),
+                    crate::linker_config::package_auto_hoists_for_react_native(
+                        current_pkg,
+                        (!is_root).then_some(&watch_snapshot.root_package),
+                    ),
                 nm_dir_stamp,
                 local_store_dir_stamp,
                 manifest_stamp,

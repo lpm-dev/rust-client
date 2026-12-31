@@ -1099,6 +1099,11 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static TASK_OWN_THREAD_LOCK_SPAWNS: std::sync::Arc<std::sync::atomic::AtomicUsize>;
+}
+
 /// A lock wait for an async wrapper, run on a thread of its own: another
 /// process can hold the lock for as long as it likes, and waits held on the
 /// blocking pool could take every thread the holders in this process need to
@@ -1108,6 +1113,10 @@ async fn acquire_on_own_thread<H: Send + 'static>(
     join_context: &'static str,
     acquire: impl FnOnce() -> Result<H, LpmError> + Send + 'static,
 ) -> Result<H, LpmError> {
+    #[cfg(test)]
+    let _ = TASK_OWN_THREAD_LOCK_SPAWNS.try_with(|counter| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
     struct AbandonOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
     impl Drop for AbandonOnDrop {
         fn drop(&mut self) {
@@ -2224,11 +2233,18 @@ pub async fn with_shared_lock_async<R>(
     if shared_lock_held_by_caller(&lock_path) {
         return body.await;
     }
-    let acquire_path = lock_path.clone();
-    let _h = acquire_on_own_thread("lock task join", move || {
-        acquire_shared_with_hint(&acquire_path, default_wait_hint)
-    })
-    .await?;
+    let _h = match try_acquire_shared_from_source(&AmbientLockFileSource {
+        data_path: &lock_path,
+    })? {
+        Some(handle) => handle,
+        None => {
+            let acquire_path = lock_path.clone();
+            acquire_on_own_thread("lock task join", move || {
+                acquire_shared_with_hint(&acquire_path, default_wait_hint)
+            })
+            .await?
+        }
+    };
     let mut held = TASK_SHARED_LOCKS.try_with(Clone::clone).unwrap_or_default();
     held.push(lock_path);
     TASK_SHARED_LOCKS.scope(held, body).await
@@ -2242,11 +2258,18 @@ pub async fn with_shared_lock_async_readonly_fallback<R>(
     if shared_lock_held_by_caller(&lock_path) {
         return body.await;
     }
-    let acquire_path = lock_path.clone();
-    let _h = acquire_on_own_thread("lock task join", move || {
-        acquire_shared_with_hint_readonly_fallback(&acquire_path, default_wait_hint)
-    })
-    .await?;
+    let _h = match try_acquire_shared_from_source(&AmbientLockFileSource {
+        data_path: &lock_path,
+    }) {
+        Ok(Some(handle)) => handle,
+        Ok(None) | Err(_) => {
+            let acquire_path = lock_path.clone();
+            acquire_on_own_thread("lock task join", move || {
+                acquire_shared_with_hint_readonly_fallback(&acquire_path, default_wait_hint)
+            })
+            .await?
+        }
+    };
     let mut held = TASK_SHARED_LOCKS.try_with(Clone::clone).unwrap_or_default();
     held.push(lock_path);
     TASK_SHARED_LOCKS.scope(held, body).await
@@ -2260,10 +2283,15 @@ pub async fn with_project_shared_lock_async<R>(
     body: impl std::future::Future<Output = Result<R, LpmError>>,
 ) -> Result<R, LpmError> {
     let source = CapabilityLockFileSource::new(lock_directory, kind);
-    let _handle = acquire_on_own_thread("project lock task join", move || {
-        acquire_shared_from_source(&source, default_wait_hint)
-    })
-    .await?;
+    let _handle = match try_acquire_shared_from_source(&source)? {
+        Some(handle) => handle,
+        None => {
+            acquire_on_own_thread("project lock task join", move || {
+                acquire_shared_from_source(&source, default_wait_hint)
+            })
+            .await?
+        }
+    };
     body.await
 }
 
@@ -2278,10 +2306,15 @@ pub async fn with_project_shared_lock_async_readonly_fallback<R>(
         return body.await;
     };
     let source = CapabilityLockFileSource::new(lock_directory, kind);
-    let _handle = acquire_on_own_thread("project lock task join", move || {
-        acquire_project_shared_from_source_readonly_fallback(&source, default_wait_hint)
-    })
-    .await?;
+    let _handle = match try_acquire_shared_from_source(&source) {
+        Ok(Some(handle)) => handle,
+        Ok(None) | Err(_) => {
+            acquire_on_own_thread("project lock task join", move || {
+                acquire_project_shared_from_source_readonly_fallback(&source, default_wait_hint)
+            })
+            .await?
+        }
+    };
     body.await
 }
 
@@ -2629,6 +2662,10 @@ pub fn acquire_single_file_exclusive_lock_within(
 pub async fn acquire_single_file_exclusive_lock_async(
     lock_path: PathBuf,
 ) -> Result<SingleFileExclusiveLockHandle, LpmError> {
+    let file = open_lock_file(&lock_path)?;
+    if let Some(handle) = try_acquire_single_file_exclusive_lock_from_file(file)? {
+        return Ok(handle);
+    }
     acquire_on_own_thread("lock task join", move || {
         acquire_single_file_exclusive_lock(lock_path)
     })
@@ -2727,10 +2764,19 @@ pub fn try_acquire_capability_exclusive_lock(
 fn try_acquire_exclusive_from_source(
     source: &impl LockFileSource,
 ) -> Result<Option<ExclusiveLockHandle>, LpmError> {
+    try_acquire_exclusive_from_source_inner(source, true)
+}
+
+fn try_acquire_exclusive_from_source_inner(
+    source: &impl LockFileSource,
+    notify_contention: bool,
+) -> Result<Option<ExclusiveLockHandle>, LpmError> {
     let queue_file = source.open(LockFileComponent::WriterQueue)?;
     let mut queue_rw = fd_lock::RwLock::new(queue_file);
     if !try_acquire(&mut queue_rw, LockMode::Shared)? {
-        if let Some(callback) = test_lock_contention_callback(source.display_path()) {
+        if notify_contention
+            && let Some(callback) = test_lock_contention_callback(source.display_path())
+        {
             callback();
         }
         return Ok(None);
@@ -2740,7 +2786,9 @@ fn try_acquire_exclusive_from_source(
     let intent_file = source.open(LockFileComponent::WriterIntent)?;
     let mut intent_rw = fd_lock::RwLock::new(intent_file);
     if !try_acquire(&mut intent_rw, LockMode::Exclusive)? {
-        if let Some(callback) = test_lock_contention_callback(source.display_path()) {
+        if notify_contention
+            && let Some(callback) = test_lock_contention_callback(source.display_path())
+        {
             callback();
         }
         return Ok(None);
@@ -2752,7 +2800,9 @@ fn try_acquire_exclusive_from_source(
     let data_fd = std::os::fd::AsRawFd::as_raw_fd(&data_file);
     let mut data_rw = fd_lock::RwLock::new(data_file);
     if !try_acquire(&mut data_rw, LockMode::Exclusive)? {
-        if let Some(callback) = test_lock_contention_callback(source.display_path()) {
+        if notify_contention
+            && let Some(callback) = test_lock_contention_callback(source.display_path())
+        {
             callback();
         }
         return Ok(None);
@@ -2786,10 +2836,20 @@ pub async fn with_exclusive_lock_async<R>(
     lock_path: PathBuf,
     body: impl std::future::Future<Output = Result<R, LpmError>>,
 ) -> Result<R, LpmError> {
-    let _h = acquire_on_own_thread("lock task join", move || {
-        acquire_exclusive_with_hint(&lock_path, default_wait_hint)
-    })
-    .await?;
+    let _h = match try_acquire_exclusive_from_source_inner(
+        &AmbientLockFileSource {
+            data_path: &lock_path,
+        },
+        false,
+    )? {
+        Some(handle) => handle,
+        None => {
+            acquire_on_own_thread("lock task join", move || {
+                acquire_exclusive_with_hint(&lock_path, default_wait_hint)
+            })
+            .await?
+        }
+    };
     body.await
 }
 
@@ -2801,10 +2861,15 @@ pub async fn with_project_exclusive_lock_async<R>(
     body: impl std::future::Future<Output = Result<R, LpmError>>,
 ) -> Result<R, LpmError> {
     let source = CapabilityLockFileSource::new(lock_directory, kind);
-    let _handle = acquire_on_own_thread("project lock task join", move || {
-        acquire_exclusive_from_source(&source, default_wait_hint)
-    })
-    .await?;
+    let _handle = match try_acquire_exclusive_from_source_inner(&source, false)? {
+        Some(handle) => handle,
+        None => {
+            acquire_on_own_thread("project lock task join", move || {
+                acquire_exclusive_from_source(&source, default_wait_hint)
+            })
+            .await?
+        }
+    };
     body.await
 }
 
@@ -2821,10 +2886,15 @@ pub async fn with_project_exclusive_lock_async_readonly_fallback<R>(
         return body.await;
     };
     let source = CapabilityLockFileSource::new(lock_directory, kind);
-    let _handle = acquire_on_own_thread("project lock task join", move || {
-        acquire_project_exclusive_from_source_readonly_fallback(&source, default_wait_hint)
-    })
-    .await?;
+    let _handle = match try_acquire_exclusive_from_source_inner(&source, false) {
+        Ok(Some(handle)) => ExclusiveOrReadonlySharedLockHandle::Exclusive(handle),
+        Ok(None) | Err(_) => {
+            acquire_on_own_thread("project lock task join", move || {
+                acquire_project_exclusive_from_source_readonly_fallback(&source, default_wait_hint)
+            })
+            .await?
+        }
+    };
     body.await
 }
 
@@ -5403,6 +5473,37 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(value, 7);
+    }
+
+    #[tokio::test]
+    async fn uncontended_async_locks_acquire_without_spawning_wait_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("store.lock");
+        let single_path = dir.path().join("single.lock");
+
+        let spawns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (shared, exclusive) = TASK_OWN_THREAD_LOCK_SPAWNS
+            .scope(std::sync::Arc::clone(&spawns), async {
+                let shared = with_shared_lock_async(lock_path.clone(), async { Ok(1usize) })
+                    .await
+                    .unwrap();
+                let exclusive = with_exclusive_lock_async(lock_path.clone(), async { Ok(2usize) })
+                    .await
+                    .unwrap();
+                let _single = acquire_single_file_exclusive_lock_async(single_path)
+                    .await
+                    .unwrap();
+                (shared, exclusive)
+            })
+            .await;
+
+        assert_eq!(shared, 1);
+        assert_eq!(exclusive, 2);
+        assert_eq!(
+            spawns.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "uncontended async locks must succeed via non-blocking try_acquire without spawning a wait thread"
+        );
     }
 }
 

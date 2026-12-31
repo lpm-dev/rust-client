@@ -2765,8 +2765,10 @@ pub fn build_local_bin_command(
     no_env_check: bool,
     bin_hint: &ManagedRuntimeHint,
 ) -> Result<BuiltLocalBinCommand, LpmError> {
-    let bin_path = resolve_local_bin_path(project_dir, command_name)?;
-    let path = bin_path::build_path_with_bins_pre_resolved(project_dir, bin_hint)?;
+    require_local_bin_name(command_name)?;
+    let bin_dirs = bin_path::find_bin_dirs(project_dir);
+    let bin_path = resolve_local_bin_path_from_dirs(command_name, &bin_dirs)?;
+    let path = bin_path::build_path_from_bin_dirs(project_dir, &bin_dirs, bin_hint)?;
     build_configured_local_bin_command(
         project_dir,
         None,

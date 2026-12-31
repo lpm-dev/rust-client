@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use crate::install_ui;
 
-pub use dlx::{DlxOptions, dlx, initializer_package};
+pub use dlx::{DlxOptions, dlx, dlx_with_socket_scope, initializer_package, try_dlx_cached_sync};
 pub(crate) use runtime::{
     dev_engine_constraints_require_probe, enforce_dev_engine_runtime_checks,
     ensure_detected_runtimes_for_project, ensure_member_runtimes_with_root, ensure_runtime_bounded,
@@ -144,8 +144,15 @@ pub fn try_run_multi_sync(
             return Ok(None);
         }
         // Authorize the project folder before probing project-local `node_modules/.bin/node`
-        // or running dependency freshness checks.
-        ensure_folder_linked_for_run(project_dir, env_mode, plan.config.as_ref(), json_output)?;
+        // or running dependency freshness checks. Cron approval was already
+        // validated above for this exact `plan.config`.
+        if !lpm_runner::dotenv::cron_preloaded_covers_run(
+            project_dir,
+            env_mode,
+            plan.config.as_ref(),
+        ) {
+            crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
+        }
         let preloaded = pkg_content.as_deref().zip(plan.package.as_ref());
         let preloaded_ws = Some(
             discovered_ws

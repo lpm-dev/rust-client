@@ -15,7 +15,7 @@ use super::policy::FailPolicy;
 ///
 /// Walks the installed package graph and scans each package for API keys, tokens,
 /// and private keys.
-pub async fn run_secrets(
+pub fn run_secrets(
     project_dir: &Path,
     json_output: bool,
     fail_on: Option<FailPolicy>,
