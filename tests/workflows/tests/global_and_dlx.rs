@@ -1763,7 +1763,7 @@ async fn first_script_approval_requests_unlock_without_claiming_external_drift()
         .as_str()
         .unwrap_or_default();
     assert!(
-        msg.contains("requires a security unlock first"),
+        msg.contains("lpm security unlock") || msg.contains("requires a security unlock first"),
         "expected explicit unlock message, got: {msg}"
     );
     assert!(

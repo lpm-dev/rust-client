@@ -207,8 +207,8 @@ fn multi_environment_cli_commands_route_through_scoped_vault_apis() {
         std::fs::read_to_string(workspace_root().join("crates/lpm-cli-env/src/inventory.rs"))
             .unwrap();
     assert!(
-        inventory_src.contains("copy_environment_with_schema_secrets"),
-        "env copy must use `copy_environment_with_schema_secrets`"
+        inventory_src.contains("copy_environment_with_schema("),
+        "env copy must use `copy_environment_with_schema`"
     );
 
     let local_src =

@@ -724,32 +724,15 @@ fn create_private_single_dir(path: &Path) -> bool {
 }
 
 fn write_private_atomic_file(dir: &Path, final_name: &str, bytes: &[u8]) -> bool {
-    let Ok(tmp_name) = random_private_name(".tmp-") else {
-        return false;
-    };
-    let tmp_path = dir.join(&tmp_name);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let Ok(mut file) = options.open(&tmp_path) else {
-        return false;
-    };
-    if file.write_all(bytes).is_err() {
-        drop(file);
-        let _ = std::fs::remove_file(&tmp_path);
-        return false;
-    }
-    drop(file);
     let final_path = dir.join(final_name);
-    if std::fs::rename(&tmp_path, &final_path).is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return false;
-    }
-    true
+    lpm_common::write_file_atomic_with_options(
+        &final_path,
+        bytes,
+        lpm_common::AtomicWriteOptions::new()
+            .unix_mode(0o600)
+            .durability(lpm_common::atomic_write::Durability::Atomic),
+    )
+    .is_ok()
 }
 
 fn open_or_create_active_dir(root: &LpmRoot, canonical_project: &Path) -> Option<PathBuf> {

@@ -5222,6 +5222,7 @@ mod tests {
                 files_modified: 2,
                 files_added: 0,
                 files_deleted: 0,
+                output_digests: Vec::new(),
             }],
         }
     }
@@ -5292,6 +5293,7 @@ mod tests {
                 files_modified: 1,
                 files_added: 0,
                 files_deleted: 0,
+                output_digests: Vec::new(),
             }],
         };
         let why = render_why(&graph, "ms", None, Some(&state));
@@ -5323,6 +5325,7 @@ mod tests {
                 files_modified: 0,
                 files_added: 0,
                 files_deleted: 0,
+                output_digests: Vec::new(),
             }],
         };
         let why = render_why(&graph, "ms", None, Some(&state));

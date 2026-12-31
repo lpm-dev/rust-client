@@ -1182,7 +1182,10 @@ fn assert_port_override_persisted(project: &TempProject, service: &str, port: u6
         .values()
         .filter_map(toml::Value::as_table)
         .any(|project_ports| {
-            project_ports.get(service).and_then(toml::Value::as_integer) == Some(port as i64)
+            project_ports.get(service).and_then(|val| {
+                val.as_integer()
+                    .or_else(|| val.get("port").and_then(toml::Value::as_integer))
+            }) == Some(port as i64)
         });
     assert!(persisted, "ports.toml did not persist {service}={port}");
 }

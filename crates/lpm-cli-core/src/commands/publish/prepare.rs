@@ -1169,16 +1169,24 @@ fn read_bounded_license_files_from_dir(
             )));
         }
         let read_cap = per_file_cap.min(remaining);
-        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-        file.into_std()
-            .take(read_cap + 1)
-            .read_to_end(&mut bytes)
-            .map_err(LpmError::Io)?;
-        if bytes.len() as u64 > read_cap {
-            return Err(LpmError::Publish(format!(
-                "{label} fallback license files exceed the {MAX_ROOT_LICENSE_FALLBACK_TOTAL_BYTES}-byte aggregate limit"
-            )));
-        }
+        let mut std_file = file.into_std();
+        let bytes = match lpm_common::read_opened_file_capped(
+            &mut std_file,
+            &dir_path.join(&name),
+            read_cap,
+            meta.len(),
+        ) {
+            Ok(bytes) => bytes,
+            Err(lpm_common::BoundedReadError::TooLarge { .. }) => {
+                return Err(LpmError::Publish(format!(
+                    "{label} fallback license files exceed the {MAX_ROOT_LICENSE_FALLBACK_TOTAL_BYTES}-byte aggregate limit"
+                )));
+            }
+            Err(lpm_common::BoundedReadError::Io { source, .. }) => {
+                return Err(LpmError::Io(source));
+            }
+            Err(error) => return Err(LpmError::Publish(error.to_string())),
+        };
         total_bytes = total_bytes.saturating_add(bytes.len() as u64);
         licenses.push((name, bytes));
     }

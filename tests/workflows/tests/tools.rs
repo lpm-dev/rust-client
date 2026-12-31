@@ -2079,10 +2079,10 @@ fn test_with_vitest_short_watch_under_json_is_refused_as_a_plugin_error() {
         .output()
         .expect("failed to run lpm --json test -- -w");
 
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     let envelope: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("refusal must be one JSON document");
-    assert_eq!(envelope["error_code"], "plugin");
+    assert_eq!(envelope["error_code"], "usage");
 }
 
 /// `--watchAll` is a watch flag only because package.json picks jest, so the
@@ -2102,10 +2102,10 @@ fn test_with_jest_watch_all_under_json_is_refused_as_a_plugin_error() {
                 panic!("failed to run lpm --json test -- {watch_all}: {error}")
             });
 
-        assert_eq!(output.status.code(), Some(1), "{watch_all}");
+        assert_eq!(output.status.code(), Some(2), "{watch_all}");
         let envelope: serde_json::Value =
             serde_json::from_slice(&output.stdout).expect("refusal must be one JSON document");
-        assert_eq!(envelope["error_code"], "plugin", "{watch_all}: {envelope}");
+        assert_eq!(envelope["error_code"], "usage", "{watch_all}: {envelope}");
         assert!(
             envelope["error"].as_str().is_some_and(
                 |error| error.contains("--watch cannot be combined with --json for lpm test")

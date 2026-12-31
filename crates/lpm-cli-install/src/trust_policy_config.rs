@@ -101,107 +101,110 @@ fn candidate_subject_to_trust_policy(
 /// Enforces `trust-policy = "no-downgrade"` against full registry packuments
 /// for pre-resolved registry packages (such as `lpm.lock` installs, `lpm ci`,
 /// and `lpm fetch`).
-pub async fn enforce_trust_policy_on_candidates(
+pub fn enforce_trust_policy_on_candidates<'a>(
     client: Arc<lpm_registry::RegistryClient>,
-    route_table: &lpm_registry::RouteTable,
-    candidates: &[TrustPolicyCandidate],
-    policy: &ResolverPolicy,
+    route_table: &'a lpm_registry::RouteTable,
+    candidates: &'a [TrustPolicyCandidate],
+    policy: &'a ResolverPolicy,
     offline: bool,
-) -> Result<(), LpmError> {
-    if !policy.trust_policy().is_no_downgrade() || candidates.is_empty() {
-        return Ok(());
-    }
-
-    let mut by_package: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
-    for candidate in candidates {
-        if !candidate_subject_to_trust_policy(candidate, policy) {
-            continue;
+) -> lpm_common::BoxFuture<'a, Result<(), LpmError>> {
+    Box::pin(async move {
+        if !policy.trust_policy().is_no_downgrade() || candidates.is_empty() {
+            return Ok(());
         }
-        if seen_pairs.insert((candidate.name.clone(), candidate.version.clone())) {
-            by_package
-                .entry(candidate.name.clone())
-                .or_default()
-                .push(candidate.version.clone());
+
+        let mut by_package: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
+        for candidate in candidates {
+            if !candidate_subject_to_trust_policy(candidate, policy) {
+                continue;
+            }
+            if seen_pairs.insert((candidate.name.clone(), candidate.version.clone())) {
+                by_package
+                    .entry(candidate.name.clone())
+                    .or_default()
+                    .push(candidate.version.clone());
+            }
         }
-    }
-    if by_package.is_empty() {
-        return Ok(());
-    }
+        if by_package.is_empty() {
+            return Ok(());
+        }
 
-    const TRUST_POLICY_FETCH_CONCURRENCY: usize = 16;
-    let route_table = route_table.clone();
-    let policy_owned = policy.clone();
+        const TRUST_POLICY_FETCH_CONCURRENCY: usize = 16;
+        let route_table = route_table.clone();
+        let policy_owned = policy.clone();
 
-    if offline {
-        let results: Vec<(String, Result<bool, LpmError>)> = futures::stream::iter(by_package)
+        if offline {
+            let results: Vec<(String, Result<bool, LpmError>)> = futures::stream::iter(by_package)
+                .map(|(name, versions)| {
+                    let client = Arc::clone(&client);
+                    let route = route_table.route_for_package(&name);
+                    let policy = policy_owned.clone();
+                    async move {
+                        let Some(metadata) =
+                            client.cached_full_package_metadata(&name, &route).await
+                        else {
+                            return (name, Ok(false));
+                        };
+                        if let Some((version, reason)) =
+                            lpm_resolver::check_package_metadata_versions_trust_downgrade(
+                                &metadata, &versions, &policy,
+                            )
+                        {
+                            return (
+                                name,
+                                Err(trust_policy_blocked_error(&metadata.name, version, &reason)),
+                            );
+                        }
+                        (name, Ok(true))
+                    }
+                })
+                .buffer_unordered(TRUST_POLICY_FETCH_CONCURRENCY)
+                .collect()
+                .await;
+
+            let mut uncached: Vec<String> = Vec::new();
+            for (name, outcome) in results {
+                if !outcome? {
+                    uncached.push(name);
+                }
+            }
+            if !uncached.is_empty() {
+                uncached.sort();
+                let sample = uncached.into_iter().take(5).collect::<Vec<_>>().join(", ");
+                return Err(LpmError::InstallPolicy(format!(
+                    "trust-policy no-downgrade cannot verify locked package(s) offline without cached registry metadata ({sample}); run online or configure an approved exclusion"
+                )));
+            }
+            return Ok(());
+        }
+
+        let results: Vec<Result<(), LpmError>> = futures::stream::iter(by_package)
             .map(|(name, versions)| {
                 let client = Arc::clone(&client);
                 let route = route_table.route_for_package(&name);
                 let policy = policy_owned.clone();
                 async move {
-                    let Some(metadata) = client.cached_full_package_metadata(&name, &route).await
-                    else {
-                        return (name, Ok(false));
-                    };
+                    let metadata = client.get_npm_metadata_routed_full(&name, route).await?;
                     if let Some((version, reason)) =
                         lpm_resolver::check_package_metadata_versions_trust_downgrade(
                             &metadata, &versions, &policy,
                         )
                     {
-                        return (
-                            name,
-                            Err(trust_policy_blocked_error(&metadata.name, version, &reason)),
-                        );
+                        return Err(trust_policy_blocked_error(&metadata.name, version, &reason));
                     }
-                    (name, Ok(true))
+                    Ok(())
                 }
             })
             .buffer_unordered(TRUST_POLICY_FETCH_CONCURRENCY)
             .collect()
             .await;
 
-        let mut uncached: Vec<String> = Vec::new();
-        for (name, outcome) in results {
-            if !outcome? {
-                uncached.push(name);
-            }
+        for result in results {
+            result?;
         }
-        if !uncached.is_empty() {
-            uncached.sort();
-            let sample = uncached.into_iter().take(5).collect::<Vec<_>>().join(", ");
-            return Err(LpmError::InstallPolicy(format!(
-                "trust-policy no-downgrade cannot verify locked package(s) offline without cached registry metadata ({sample}); run online or configure an approved exclusion"
-            )));
-        }
-        return Ok(());
-    }
-
-    let results: Vec<Result<(), LpmError>> = futures::stream::iter(by_package)
-        .map(|(name, versions)| {
-            let client = Arc::clone(&client);
-            let route = route_table.route_for_package(&name);
-            let policy = policy_owned.clone();
-            async move {
-                let metadata = client.get_npm_metadata_routed_full(&name, route).await?;
-                if let Some((version, reason)) =
-                    lpm_resolver::check_package_metadata_versions_trust_downgrade(
-                        &metadata, &versions, &policy,
-                    )
-                {
-                    return Err(trust_policy_blocked_error(&metadata.name, version, &reason));
-                }
-                Ok(())
-            }
-        })
-        .buffer_unordered(TRUST_POLICY_FETCH_CONCURRENCY)
-        .collect()
-        .await;
-
-    for result in results {
-        result?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub fn read_trust_policy_excludes(

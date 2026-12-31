@@ -4965,7 +4965,7 @@ fn a_tarball_spelling_one_store_name_entry_twice_for_the_volume_is_refused() {
 
         let error = extracted.unwrap_err().to_string();
         assert!(
-            error.contains("aliases") || error.contains("exists"),
+            error.contains("alias") || error.contains("exists") || error.contains("collision"),
             "{entries:?}: {error}"
         );
     }

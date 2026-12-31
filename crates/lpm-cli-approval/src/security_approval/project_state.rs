@@ -144,11 +144,15 @@ impl ProjectPolicyStateSnapshot {
     pub fn capture(project_dir: &Path) -> Result<Self, LpmError> {
         let root = ProjectRoot::of(project_dir);
         let path = project_policy_state_path(&root)?;
-        let raw_bytes = match std::fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => return Err(LpmError::Io(err)),
-        };
+        let raw_bytes =
+            match lpm_common::read_file_capped(&path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
+                Ok(bytes) => Some(bytes),
+                Err(lpm_common::BoundedReadError::NotFound { .. }) => None,
+                Err(lpm_common::BoundedReadError::Io { source, .. }) => {
+                    return Err(LpmError::Io(source));
+                }
+                Err(err) => return Err(LpmError::Config(err.to_string())),
+            };
         Ok(Self { path, raw_bytes })
     }
 

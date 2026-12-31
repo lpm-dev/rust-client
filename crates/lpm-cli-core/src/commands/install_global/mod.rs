@@ -661,6 +661,14 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200).set_body_json(metadata))
                 .mount(&server)
                 .await;
+            if name.contains('/') {
+                let encoded = name.replace('/', "%2f");
+                Mock::given(method("GET"))
+                    .and(match_path(format!("/{encoded}")))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(metadata))
+                    .mount(&server)
+                    .await;
+            }
         }
 
         let batch_body = serde_json::json!({

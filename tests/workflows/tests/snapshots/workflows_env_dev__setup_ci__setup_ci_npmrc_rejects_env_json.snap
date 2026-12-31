@@ -8,5 +8,5 @@ expression: envelope
   "error_code": "usage",
   "kind": "argument_conflict",
   "error": "`--env` does not apply to `lpm setup ci npmrc`. Use `--env` only with github-actions, gitlab or vercel.",
-  "hint": "Run `lpm setup --help` for command usage."
+  "hint": "Run `lpm setup ci --help` for command usage."
 }

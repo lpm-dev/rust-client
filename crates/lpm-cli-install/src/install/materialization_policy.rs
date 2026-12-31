@@ -85,7 +85,23 @@ fn synthetic_install_package(pkg: &MaterializationPolicyPackage) -> InstallPacka
     }
 }
 
-pub async fn enforce_materialization_policies(
+pub fn enforce_materialization_policies<'a>(
+    client: Arc<RegistryClient>,
+    route_table: &'a RouteTable,
+    project_dir: &'a Path,
+    packages: &'a [MaterializationPolicyPackage],
+    options: MaterializationPolicyOptions,
+) -> lpm_common::LocalBoxFuture<'a, Result<MaterializationPolicyReport, LpmError>> {
+    Box::pin(enforce_materialization_policies_impl(
+        client,
+        route_table,
+        project_dir,
+        packages,
+        options,
+    ))
+}
+
+async fn enforce_materialization_policies_impl(
     client: Arc<RegistryClient>,
     route_table: &RouteTable,
     project_dir: &Path,
@@ -311,67 +327,73 @@ async fn enforce_sigstore_on_materialization_packages(
 
     let mut outcomes: Vec<(usize, &MaterializationPolicyPackage, JobOutcome)> =
         futures::stream::iter(jobs)
-            .map(|(idx, pkg, registry_url)| {
-                let http_ref = &http;
-                let cache_root_ref = &cache_root;
-                async move {
-                    let attestation_ref = match pkg.attestations.clone() {
-                        Some(att) => Some(att),
-                        None if pkg.is_lpm => match lpm_common::PackageName::parse(&pkg.name) {
-                            Ok(pkg_name) => metadata_client
-                                .get_package_metadata(&pkg_name)
-                                .await
-                                .ok()
-                                .and_then(|meta| {
-                                    meta.versions
-                                        .get(&pkg.version)
-                                        .and_then(|v| v.dist.as_ref())
-                                        .and_then(|d| d.attestations.clone())
-                                }),
-                            Err(_) => None,
-                        },
-                        None => {
-                            let route = route_table.route_for_package(&pkg.name);
-                            metadata_client
-                                .get_npm_metadata_routed(&pkg.name, route)
-                                .await
-                                .ok()
-                                .and_then(|meta| {
-                                    meta.versions
-                                        .get(&pkg.version)
-                                        .and_then(|v| v.dist.as_ref())
-                                        .and_then(|d| d.attestations.clone())
-                                })
-                        }
-                    };
-                    let req = crate::provenance_fetch::ProvenanceFetchRequest::new(
-                        &registry_url,
-                        &pkg.name,
-                        &pkg.version,
-                        pkg.integrity.as_deref(),
-                        attestation_ref.as_ref(),
-                    );
-                    let outcome = match crate::provenance_fetch::fetch_provenance_evidence(
-                        http_ref,
-                        cache_root_ref,
-                        req,
-                        None,
-                    )
-                    .await
-                    {
-                        Ok(crate::provenance_fetch::ProvenanceFetch::Verified(_)) => JobOutcome::Ok,
-                        Ok(crate::provenance_fetch::ProvenanceFetch::Absent) => JobOutcome::Absent,
-                        Ok(crate::provenance_fetch::ProvenanceFetch::TransportDegraded) => {
-                            JobOutcome::TransportDegraded
-                        }
-                        Err(LpmError::ProvenanceVerification(reason)) => {
-                            JobOutcome::VerificationFailed(reason)
-                        }
-                        Err(other) => JobOutcome::Error(other),
-                    };
-                    (idx, pkg, outcome)
-                }
-            })
+            .map(
+                |(idx, pkg, registry_url): (usize, &MaterializationPolicyPackage, String)| {
+                    let http_ref = &http;
+                    let cache_root_ref = &cache_root;
+                    async move {
+                        let attestation_ref = match pkg.attestations.clone() {
+                            Some(att) => Some(att),
+                            None if pkg.is_lpm => match lpm_common::PackageName::parse(&pkg.name) {
+                                Ok(pkg_name) => metadata_client
+                                    .get_package_metadata(&pkg_name)
+                                    .await
+                                    .ok()
+                                    .and_then(|meta| {
+                                        meta.versions
+                                            .get(&pkg.version)
+                                            .and_then(|v| v.dist.as_ref())
+                                            .and_then(|d| d.attestations.clone())
+                                    }),
+                                Err(_) => None,
+                            },
+                            None => {
+                                let route = route_table.route_for_package(&pkg.name);
+                                metadata_client
+                                    .get_npm_metadata_routed(&pkg.name, route)
+                                    .await
+                                    .ok()
+                                    .and_then(|meta| {
+                                        meta.versions
+                                            .get(&pkg.version)
+                                            .and_then(|v| v.dist.as_ref())
+                                            .and_then(|d| d.attestations.clone())
+                                    })
+                            }
+                        };
+                        let req = crate::provenance_fetch::ProvenanceFetchRequest::new(
+                            &registry_url,
+                            &pkg.name,
+                            &pkg.version,
+                            pkg.integrity.as_deref(),
+                            attestation_ref.as_ref(),
+                        );
+                        let outcome = match crate::provenance_fetch::fetch_provenance_evidence(
+                            http_ref,
+                            cache_root_ref,
+                            req,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(crate::provenance_fetch::ProvenanceFetch::Verified(_)) => {
+                                JobOutcome::Ok
+                            }
+                            Ok(crate::provenance_fetch::ProvenanceFetch::Absent) => {
+                                JobOutcome::Absent
+                            }
+                            Ok(crate::provenance_fetch::ProvenanceFetch::TransportDegraded) => {
+                                JobOutcome::TransportDegraded
+                            }
+                            Err(LpmError::ProvenanceVerification(reason)) => {
+                                JobOutcome::VerificationFailed(reason)
+                            }
+                            Err(other) => JobOutcome::Error(other),
+                        };
+                        (idx, pkg, outcome)
+                    }
+                },
+            )
             .buffer_unordered(PROVENANCE_CONCURRENCY)
             .collect()
             .await;

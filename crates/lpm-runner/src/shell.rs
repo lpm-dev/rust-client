@@ -1046,7 +1046,7 @@ where
     if inherit_tty_stdin {
         // Keep interactive foreground-TTY servers in LPM's foreground process
         // group so Ctrl+Z, stty tostop, and terminal Ctrl+C behave natively.
-        command.stdin(Stdio::inherit());
+        crate::child_io::configure_inherited_stdin_for_piped_child(&mut command);
     } else {
         let _ = crate::child_io::configure_null_stdin_child_hardening(&mut command, true);
     }

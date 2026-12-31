@@ -28,11 +28,6 @@ const AUDITED_OUTPUT_INHERIT_EXCEPTIONS: &[(&str, &str)] = &[
         "crates/lpm-cert/src/trust.rs",
         "run_interactive_trust_command",
     ),
-    // `swift package-registry login`, no project Vault env.
-    (
-        "crates/lpm-cli-core/src/commands/swift_registry.rs",
-        "run_swift_login",
-    ),
     // Conversion from `SandboxStdio` enum (checked separately by `SandboxStdio::Inherit` rule).
     ("crates/lpm-sandbox/src/lib.rs", "from"),
 ];
@@ -60,7 +55,7 @@ const AUDITED_NON_PIPED_OUTPUT_STDIO_EXCEPTIONS: &[(&str, &str)] = &[
     // Swift manifest helper pipes stdout/stderr via `std::io::pipe()`, no Vault env.
     (
         "crates/lpm-cli-core/src/swift_manifest/tool_output.rs",
-        "run_forwarding_output_to",
+        "run_forwarding_output_to_with_diagnostics",
     ),
     // Detached menubar session relaunch clears env (no Vault env) and redirects
     // `lpm`'s own outer stdout/stderr to an owner-only `0o600` log file; the
@@ -181,7 +176,7 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
     // Toolchain version probe with piped stdout and timeout, no Vault env.
     (
         "crates/lpm-cli-install/src/rebuild/build_cache.rs",
-        "run_bounded_toolchain_probe",
+        "run_bounded_toolchain_probe_with_timeout",
     ),
     // Policy extension subprocess (piped stdio), no Vault env.
     (
@@ -244,6 +239,21 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
     (
         "crates/lpm-cli-infra/src/cron/tick.rs",
         "spawn_detached_runner",
+    ),
+    // Detached cron dispatcher self-resync (`lpm cron sync`, null stdio), no Vault env.
+    (
+        "crates/lpm-cli-infra/src/cron/tick.rs",
+        "spawn_detached_dispatcher_resync",
+    ),
+    // macOS `launchctl print` probe (`stdout(null)`, `stderr(null)`), no Vault env.
+    (
+        "crates/lpm-cli-infra/src/proxy/proxy_platform.rs",
+        "macos_launch_agent_loaded",
+    ),
+    // Cancellable `git` release-plan subprocess (`stdin(null)`, piped stdout/stderr), no Vault env.
+    (
+        "crates/lpm-cli-core/src/release_plan/version_git.rs",
+        "run_git_command_cancellable",
     ),
     // Hardened `git cat-file --batch` blob streamer (piped stdio), no Vault env.
     (

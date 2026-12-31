@@ -5943,7 +5943,23 @@ async fn start_lan_frontends(
                     ip,
                     child_target.port,
                     child_owner_pid,
-                );
+                ) || {
+                    #[cfg(target_os = "linux")]
+                    {
+                        ip.is_ipv4()
+                            && error.kind() == std::io::ErrorKind::AddrInUse
+                            && child_owner_pid.is_some_and(|pid| {
+                                lpm_runner::ports::linux_dual_stack_ipv6_wildcard_owned_by_pid(
+                                    child_target.port,
+                                    pid,
+                                )
+                            })
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        false
+                    }
+                };
                 let reachable = tokio::time::timeout(
                     std::time::Duration::from_millis(300),
                     tokio::net::TcpStream::connect((ip, child_target.port)),
@@ -9539,11 +9555,11 @@ mod tests {
         let on_disk = fs::read_to_string(p.join(".lpm").join("install-hash"))
             .expect("install-hash must exist after auto_install_if_stale");
         let lines: Vec<&str> = on_disk.lines().collect();
-        let expected_lines = if cfg!(any(unix, windows)) { 20 } else { 19 };
+        let expected_lines = if cfg!(any(unix, windows)) { 23 } else { 22 };
         assert_eq!(
             lines.len(),
             expected_lines,
-            "install-hash MUST contain {expected_lines} lines (hash + m: + l: + i: + p: + a: + e: + n: + s: + k: + r: + w: + y: + h: + vs: + u: + optional t: + q: + v: + o:), got:\n{on_disk}\n\
+            "install-hash MUST contain {expected_lines} lines (hash + m: + l: + i: + p: + a: + e: + n: + s: + k: + r: + w: + y: + h: + im: + vs: + u: + d: + om: + optional t: + q: + v: + o:), got:\n{on_disk}\n\
              A bare-hash overwrite anywhere in the dev path would fail here."
         );
         assert_eq!(
@@ -9561,20 +9577,35 @@ mod tests {
             lines[13]
         );
         assert!(
-            lines[14].starts_with("vs:"),
-            "line 15 must record virtual store identity, got {:?}",
+            lines[14].starts_with("im:"),
+            "line 15 must record install mode, got {:?}",
             lines[14]
         );
         assert!(
-            lines[15].starts_with("u:"),
-            "line 16 must record unshared packages, got {:?}",
+            lines[15].starts_with("vs:"),
+            "line 16 must record virtual store identity, got {:?}",
             lines[15]
+        );
+        assert!(
+            lines[16].starts_with("u:"),
+            "line 17 must record unshared packages, got {:?}",
+            lines[16]
+        );
+        assert!(
+            lines[17].starts_with("d:"),
+            "line 18 must record directory stamps, got {:?}",
+            lines[17]
+        );
+        assert!(
+            lines[18].starts_with("om:"),
+            "line 19 must record ownership manifest stamp, got {:?}",
+            lines[18]
         );
         if cfg!(any(unix, windows)) {
             assert!(
-                lines[16].starts_with("t:"),
-                "line 17 must record verified descriptor stamps, got {:?}",
-                lines[16]
+                lines[19].starts_with("t:"),
+                "line 20 must record verified descriptor stamps, got {:?}",
+                lines[19]
             );
         }
         assert_eq!(lines[0].len(), 64, "line 1 must be a SHA-256 hex hash");

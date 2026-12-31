@@ -1341,7 +1341,7 @@ fn tunnel_start_without_auth_under_json_emits_error_envelope_on_stdout() {
         panic!("--json tunnel <port> error path must emit JSON: {e}\n---\n{stdout}")
     });
     assert_eq!(envelope["success"], serde_json::json!(false));
-    assert_eq!(envelope["error_code"], serde_json::json!("tunnel"));
+    assert_eq!(envelope["error_code"], serde_json::json!("auth_required"));
 }
 
 #[test]
@@ -2292,7 +2292,7 @@ fn tunnel_claim_without_auth_under_json_emits_error_envelope_on_stdout() {
         panic!("--json tunnel claim error path must emit JSON: {e}\n---\n{stdout}")
     });
     assert_eq!(envelope["success"], serde_json::json!(false));
-    assert_eq!(envelope["error_code"], serde_json::json!("tunnel"));
+    assert_eq!(envelope["error_code"], serde_json::json!("auth_required"));
 }
 
 /// A registry whose tunnel domain endpoints answer `status` with `body`
@@ -2549,7 +2549,7 @@ fn tunnel_list_without_auth_under_json_emits_error_envelope_on_stdout() {
         panic!("--json tunnel list error path must emit JSON: {e}\n---\n{stdout}")
     });
     assert_eq!(envelope["success"], serde_json::json!(false));
-    assert_eq!(envelope["error_code"], serde_json::json!("tunnel"));
+    assert_eq!(envelope["error_code"], serde_json::json!("auth_required"));
 }
 
 #[test]

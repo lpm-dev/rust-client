@@ -1381,6 +1381,7 @@ pub struct AppliedPatch {
     pub files_modified: usize,
     pub files_added: usize,
     pub files_deleted: usize,
+    pub output_digests: Vec<crate::patch_state::PatchedOutputDigest>,
 }
 
 impl AppliedPatch {
@@ -1901,7 +1902,56 @@ where
         files_modified,
         files_added,
         files_deleted,
+        output_digests: output_digests_from_prepared(&prepared),
     })
+}
+
+/// Compute expected post-patch file digests for a patch against its pristine
+/// baseline without mutating any destination directory.
+pub fn expected_patch_output_digests(
+    baseline_dir: &Path,
+    patch_file: &Path,
+    patch_bytes: &[u8],
+    name: &str,
+    version: &str,
+) -> Result<Vec<crate::patch_state::PatchedOutputDigest>, LpmError> {
+    let prepared = prepare_patch_bytes(baseline_dir, patch_file, patch_bytes, name, version)?;
+    Ok(output_digests_from_prepared(&prepared))
+}
+
+fn output_digests_from_prepared(
+    prepared: &[PreparedPatchOp],
+) -> Vec<crate::patch_state::PatchedOutputDigest> {
+    let mut final_by_path: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for op in prepared {
+        match op {
+            PreparedPatchOp::Modify {
+                rel_path, bytes, ..
+            }
+            | PreparedPatchOp::Add { rel_path, bytes } => {
+                final_by_path.insert(
+                    rel_path.to_string_lossy().into_owned(),
+                    Some(crate::patch_fs::sha256_bytes(bytes)),
+                );
+            }
+            PreparedPatchOp::Delete { rel_path } => {
+                final_by_path.insert(rel_path.to_string_lossy().into_owned(), None);
+            }
+            PreparedPatchOp::Rename {
+                from, to, bytes, ..
+            } => {
+                final_by_path.insert(from.to_string_lossy().into_owned(), None);
+                final_by_path.insert(
+                    to.to_string_lossy().into_owned(),
+                    Some(crate::patch_fs::sha256_bytes(bytes)),
+                );
+            }
+        }
+    }
+    final_by_path
+        .into_iter()
+        .map(|(rel_path, sha256)| crate::patch_state::PatchedOutputDigest { rel_path, sha256 })
+        .collect()
 }
 
 /// Check that an authored artifact satisfies the same contract as installation.

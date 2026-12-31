@@ -578,7 +578,10 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                     .flatten()
                                 {
                                     if matches!(sdep.kind, DepKind::Registry)
-                                        && sdep.registry_root.is_none()
+                                        && sdep
+                                            .registry_root
+                                            .as_deref()
+                                            .is_none_or(|k| k.starts_with(LPM_LOCAL_ROOT_PREFIX))
                                         && sdep.auto_install
                                     {
                                         match sdep.role {
@@ -611,12 +614,20 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                         };
                                         if let Some(sdeps) = source_map.get_mut(source) {
                                             for sdep in sdeps.iter_mut() {
+                                                let existing_local_root = sdep
+                                                    .registry_root
+                                                    .as_deref()
+                                                    .filter(|k| {
+                                                        k.starts_with(LPM_LOCAL_ROOT_PREFIX)
+                                                    })
+                                                    .map(str::to_string);
                                                 if !matches!(sdep.kind, DepKind::Registry)
                                                     || !matches!(
                                                         sdep.role,
                                                         SourceDepRole::Dependency
                                                     )
-                                                    || sdep.registry_root.is_some()
+                                                    || (sdep.registry_root.is_some()
+                                                        && existing_local_root.is_none())
                                                 {
                                                     continue;
                                                 }
@@ -657,6 +668,26 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                                         )
                                                     });
                                                 if !parent_matches_path_override {
+                                                    if let Some(local_key) = existing_local_root
+                                                        && alias.is_none()
+                                                        && direct_registry_root_names
+                                                            .contains(&sdep.local_name)
+                                                        && (sdep.raw_spec.trim() == "*"
+                                                            || deps
+                                                                .get(&sdep.local_name)
+                                                                .map(String::as_str)
+                                                                == Some(sdep.raw_spec.as_str()))
+                                                    {
+                                                        deps.remove(&local_key);
+                                                        constrained_deps.remove(&local_key);
+                                                        sdep.registry_root = None;
+                                                    }
+                                                    continue;
+                                                }
+                                                if let Some(local_key) = existing_local_root {
+                                                    split_shared_names
+                                                        .insert(sdep.local_name.clone());
+                                                    synthetic_override_roots.insert(local_key);
                                                     continue;
                                                 }
                                                 let has_other_dep_consumer =
@@ -721,7 +752,9 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                     v2_source_deps_for_check.values().flatten().any(|sdep| {
                                         if !matches!(sdep.kind, DepKind::Registry)
                                             || !matches!(sdep.role, SourceDepRole::Dependency)
-                                            || sdep.registry_root.is_some()
+                                            || sdep.registry_root.as_deref().is_some_and(|k| {
+                                                !k.starts_with(LPM_LOCAL_ROOT_PREFIX)
+                                            })
                                         {
                                             return false;
                                         }
@@ -753,29 +786,46 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                         if direct_registry_root_names.contains(&shared_name) {
                                             continue;
                                         }
+                                        let mut has_surviving_local_root_dep = false;
                                         let mut surviving_dep_spec: Option<String> = None;
                                         let mut surviving_peer_spec: Option<String> = None;
                                         let mut scan_surviving = |sdeps: &[SourceDep]| {
                                             for sdep in sdeps {
-                                                if sdep.registry_root.is_none()
-                                                    && sdep.local_name == shared_name
+                                                if sdep.local_name == shared_name
                                                     && matches!(sdep.kind, DepKind::Registry)
                                                     && sdep.auto_install
                                                 {
-                                                    match sdep.role {
-                                                        SourceDepRole::Dependency
-                                                            if surviving_dep_spec.is_none() =>
+                                                    if let Some(root_key) =
+                                                        sdep.registry_root.as_deref()
+                                                    {
+                                                        if matches!(
+                                                            sdep.role,
+                                                            SourceDepRole::Dependency
+                                                        ) && !sdep.optional
+                                                            && !synthetic_override_roots
+                                                                .contains(root_key)
+                                                            && constrained_deps
+                                                                .contains_key(root_key)
                                                         {
-                                                            surviving_dep_spec =
-                                                                Some(sdep.raw_spec.clone());
+                                                            has_surviving_local_root_dep = true;
                                                         }
-                                                        SourceDepRole::Peer
-                                                            if surviving_peer_spec.is_none() =>
-                                                        {
-                                                            surviving_peer_spec =
-                                                                Some(sdep.raw_spec.clone());
+                                                    } else {
+                                                        match sdep.role {
+                                                            SourceDepRole::Dependency
+                                                                if surviving_dep_spec.is_none() =>
+                                                            {
+                                                                surviving_dep_spec =
+                                                                    Some(sdep.raw_spec.clone());
+                                                            }
+                                                            SourceDepRole::Peer
+                                                                if surviving_peer_spec
+                                                                    .is_none() =>
+                                                            {
+                                                                surviving_peer_spec =
+                                                                    Some(sdep.raw_spec.clone());
+                                                            }
+                                                            _ => {}
                                                         }
-                                                        _ => {}
                                                     }
                                                 }
                                             }
@@ -792,9 +842,14 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                                 scan_surviving(sdeps);
                                             }
                                         }
-                                        if let Some(surviving_spec) =
-                                            surviving_dep_spec.or(surviving_peer_spec)
-                                        {
+                                        let surviving_spec = if surviving_dep_spec.is_some() {
+                                            surviving_dep_spec
+                                        } else if has_surviving_local_root_dep {
+                                            None
+                                        } else {
+                                            surviving_peer_spec
+                                        };
+                                        if let Some(surviving_spec) = surviving_spec {
                                             deps.insert(
                                                 shared_name.clone(),
                                                 surviving_spec.clone(),
@@ -964,12 +1019,31 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                 .map(|(source, sdeps)| (source.as_str(), sdeps.as_slice()))
                                 .collect();
                         sorted_source_deps.sort_by_key(|(source, _)| *source);
+                        let mut non_overridden_source_dep_names: HashSet<&str> = HashSet::new();
+                        for (_, sdeps) in &sorted_source_deps {
+                            for sdep in *sdeps {
+                                if matches!(sdep.kind, DepKind::Registry)
+                                    && matches!(sdep.role, SourceDepRole::Dependency)
+                                    && !sdep.optional
+                                    && sdep.auto_install
+                                    && sdep.registry_root.as_deref().is_some_and(|key| {
+                                        !synthetic_override_roots.contains(key)
+                                            && constrained_deps.contains_key(key)
+                                    })
+                                {
+                                    non_overridden_source_dep_names
+                                        .insert(sdep.local_name.as_str());
+                                }
+                            }
+                        }
                         for (_, sdeps) in sorted_source_deps {
                             for sdep in sdeps {
                                 if matches!(sdep.kind, DepKind::Registry)
                                     && matches!(sdep.role, SourceDepRole::Peer)
                                     && !sdep.optional
                                     && !constrained_deps.contains_key(&sdep.local_name)
+                                    && !non_overridden_source_dep_names
+                                        .contains(sdep.local_name.as_str())
                                 {
                                     let ranges =
                                         own_peers.entry(sdep.local_name.clone()).or_default();

@@ -3081,6 +3081,7 @@ struct LayerLoadOptions<'a> {
     vault_env: Option<&'a [String]>,
     apply_strict_closure: bool,
     allow_missing_env_override: Option<bool>,
+    allow_missing_configured_files: bool,
     shell_precedence: bool,
     validate_raw_var_names: bool,
     requested_label: Option<&'a str>,
@@ -3093,6 +3094,7 @@ impl Default for LayerLoadOptions<'_> {
             vault_env: None,
             apply_strict_closure: true,
             allow_missing_env_override: None,
+            allow_missing_configured_files: false,
             shell_precedence: true,
             validate_raw_var_names: false,
             requested_label: None,
@@ -3156,6 +3158,8 @@ pub(crate) fn load_project_env_layers_for_inspect(
         LayerLoadOptions {
             vault_env,
             requested_label,
+            allow_missing_env_override: Some(true),
+            allow_missing_configured_files: true,
             ..LayerLoadOptions::default()
         },
         &mut cache,
@@ -3296,18 +3300,37 @@ fn load_project_env_layers_with_options(
     let diff_env_label = options
         .validate_raw_var_names
         .then_some(env_name.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT));
-    let mut loaded = load_project_env_files_with_config_cached_inner(
+    let mut deferred_missing_alias_file = None;
+    let mut loaded = match load_project_env_files_with_config_cached_inner(
         project_dir,
         env_name,
         configured_file_path,
         options.requested_label,
         lpm_config,
-        true,
+        !options.allow_missing_configured_files,
         &outer_injected_set,
         options.shell_precedence,
         diff_env_label,
         cache,
-    )?;
+    ) {
+        Ok(loaded) => loaded,
+        Err(err) if is_missing_env_alias_file_error(&err) => {
+            deferred_missing_alias_file = Some(err);
+            load_project_env_files_with_config_cached_inner(
+                project_dir,
+                env_name,
+                configured_file_path,
+                options.requested_label,
+                lpm_config,
+                false,
+                &outer_injected_set,
+                options.shell_precedence,
+                diff_env_label,
+                cache,
+            )?
+        }
+        Err(err) => return Err(err),
+    };
 
     if !loaded.is_empty() {
         tracing::debug!(
@@ -3345,16 +3368,26 @@ fn load_project_env_layers_with_options(
     })
     .map_err(vault_error(LpmError::EnvValidation))?;
 
+    let has_brokered_for_env = env_name.is_some_and(|requested_name| {
+        matches!(
+            &read.brokered,
+            lpm_vault::EffectiveBrokered::Mirror(mirror)
+                if mirror.0.get(requested_name).is_some_and(|entries| !entries.is_empty())
+        )
+    });
+    if let Some(missing_alias_err) = deferred_missing_alias_file
+        && read.values.is_empty()
+        && read.overrides.is_empty()
+        && !has_brokered_for_env
+    {
+        return Err(missing_alias_err);
+    }
+
     if let Some(requested_name) = env_name {
         let effective_allow_missing = options.allow_missing_env_override.unwrap_or_else(|| {
             allow_missing_env() || is_workspace_missing_env_allowed(project_dir, requested_name)
         });
         if !effective_allow_missing {
-            let has_brokered_for_env = matches!(
-                &read.brokered,
-                lpm_vault::EffectiveBrokered::Mirror(mirror)
-                    if mirror.0.get(requested_name).is_some_and(|entries| !entries.is_empty())
-            );
             let matched_in_vault_read = (read.values_environment == requested_name
                 && !read.values.is_empty())
                 || !read.overrides.is_empty()
@@ -3992,8 +4025,9 @@ pub fn prevalidate_resolved_environment(
             ));
         }
     }
-    // Always enforce configured file existence (even when --allow-missing-env is set).
-    let _ = load_project_env_files_with_config_cached_inner(
+    // Always enforce configured file existence (even when --allow-missing-env is set),
+    // except when an `env.<alias>` mapping serves an existing Vault environment.
+    if let Err(err) = load_project_env_files_with_config_cached_inner(
         project_dir,
         mode,
         configured_path,
@@ -4004,7 +4038,21 @@ pub fn prevalidate_resolved_environment(
         false,
         None,
         cache,
-    )?;
+    ) {
+        let served_by_vault = is_missing_env_alias_file_error(&err)
+            && mode.is_some_and(|canonical| {
+                lpm_vault::list_stored_environment_names_for_env(project_dir, canonical)
+                    .ok()
+                    .is_some_and(|names| {
+                        names
+                            .iter()
+                            .any(|n| n == canonical || n == lpm_env::DEFAULT_ENVIRONMENT)
+                    })
+            });
+        if !served_by_vault {
+            return Err(err);
+        }
+    }
     if let Some(canonical) = mode {
         let effective_allow_missing = allow_missing_env_override.unwrap_or_else(|| {
             allow_missing_env() || is_workspace_missing_env_allowed(project_dir, canonical)
@@ -4270,6 +4318,15 @@ fn closest_env_name(requested: &str, available: &[String]) -> Option<String> {
         })
         .min_by(|(d1, c1), (d2, c2)| d1.cmp(d2).then_with(|| c1.cmp(c2)))
         .map(|(_, candidate)| candidate.clone())
+}
+
+fn is_missing_env_alias_file_error(err: &LpmError) -> bool {
+    matches!(
+        err,
+        LpmError::EnvNotFound(ctx)
+            if ctx.missing_file.is_some()
+                && ctx.config_key.as_deref().is_some_and(|k| k.starts_with("env."))
+    )
 }
 
 fn missing_configured_file_error(

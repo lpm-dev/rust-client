@@ -211,10 +211,6 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "syncs an exclusively created sibling NamedTempFile, publishes with persist_noclobber, and guards rollback so existing or concurrent manifests are preserved",
     ),
     (
-        "crates/lpm-cli-install/src/rebuild/build_cache/toolchain_snapshot.rs::write_snapshot",
-        "NamedTempFile exclusively creates a randomized sibling before persist",
-    ),
-    (
         "crates/lpm-common/src/atomic_write.rs::rename_without_replacing",
         "renames an entry to a name only when nothing is there, with renameat2 RENAME_NOREPLACE, renamex_np RENAME_EXCL or MoveFileExW without MOVEFILE_REPLACE_EXISTING, so it can never replace a newer file",
     ),
@@ -433,6 +429,10 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
     (
         "crates/lpm-cli-infra/src/cron/ops.rs::migrate_job_history_and_logs",
         "moves existing cron run-history and per-job log directory to the new derived job ID when --cwd changes a job's scope under the cron ops lock without rewriting file contents",
+    ),
+    (
+        "crates/lpm-cli-core/src/commands/store.rs::retire_store_generation_for_clean",
+        "renames an entire store generation directory aside to a randomized temporary retirement path under the exclusive store lock before recursive removal without writing file contents",
     ),
 ];
 

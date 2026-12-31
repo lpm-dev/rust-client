@@ -963,10 +963,10 @@ fs.writeFileSync('dist/o', '1');
         .output()
         .unwrap();
     assert!(streamed.status.success(), "{}", output_debug(&streamed));
-    let streamed_err = String::from_utf8_lossy(&streamed.stderr);
+    let streamed_out = String::from_utf8_lossy(&streamed.stdout);
     assert!(
-        streamed_err.contains("\x1b[31mred\x1b[0m a\tb"),
-        "--stream output must preserve ANSI color and tab:\n{streamed_err:?}"
+        streamed_out.contains("\x1b[31mred\x1b[0m a\tb"),
+        "--stream output must preserve ANSI color and tab:\n{streamed_out:?}"
     );
 
     let no_color = lpm(&project)

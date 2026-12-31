@@ -5391,6 +5391,50 @@ fn list_listening_ports_linux_for_pids(
     Some(scan)
 }
 
+/// Returns `true` on Linux when `/proc/net/tcp` was read cleanly and has no
+/// IPv4 listening socket on `port`, and every IPv6 wildcard (`::`) listening
+/// socket in `/proc/net/tcp6` on `port` belongs to `owner_pid`.
+///
+/// When binding an IPv4 LAN address fails with `EADDRINUSE` and `/proc/net/tcp`
+/// has no IPv4 listener on that port, only a dual-stack IPv6 wildcard socket
+/// can occupy that IPv4 port; proving `owner_pid` is the sole `::` listener on
+/// `port` proves the child owns the endpoint.
+#[cfg(target_os = "linux")]
+pub fn linux_dual_stack_ipv6_wildcard_owned_by_pid(port: u16, owner_pid: u32) -> bool {
+    let Some(ipv4_ports) = linux_listening_ports_from(&[("/proc/net/tcp", false)]) else {
+        return false;
+    };
+    if ipv4_ports.contains(&port) {
+        return false;
+    }
+    let Some(ipv6_by_inode) = linux_listening_socket_index_from(&[("/proc/net/tcp6", true)]) else {
+        return false;
+    };
+    let wildcard_inodes: HashSet<u64> = ipv6_by_inode
+        .iter()
+        .filter_map(|(&inode, entries)| {
+            entries
+                .iter()
+                .any(|entry| {
+                    entry.port == port
+                        && entry.address.as_deref().is_none_or(|addr| {
+                            addr.parse::<IpAddr>()
+                                .is_ok_and(|parsed| parsed.is_unspecified())
+                        })
+                })
+                .then_some(inode)
+        })
+        .collect();
+    if wildcard_inodes.is_empty() {
+        return false;
+    }
+    let proc_pid_dir = PathBuf::from(format!("/proc/{owner_pid}"));
+    let mut matched_inodes = HashSet::new();
+    let (_, read_in_full) =
+        linux_socket_matches_for_pid(&proc_pid_dir, &ipv6_by_inode, &mut matched_inodes);
+    read_in_full && wildcard_inodes.is_subset(&matched_inodes)
+}
+
 #[cfg(target_os = "linux")]
 const LINUX_TCP_TABLES: [(&str, bool); 2] = [("/proc/net/tcp", false), ("/proc/net/tcp6", true)];
 

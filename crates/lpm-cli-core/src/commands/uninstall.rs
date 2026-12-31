@@ -3100,15 +3100,6 @@ pub async fn run(
         )?;
     }
 
-    for manifest in &targets.member_manifests {
-        if !manifest.is_file() {
-            return Err(LpmError::NotFound(format!(
-                "no package.json at {}",
-                manifest.display()
-            )));
-        }
-    }
-
     let uninstall_start = Instant::now();
     if !json_output {
         uninstall_ui::phase_resolving_graph(packages.len());
@@ -3134,6 +3125,15 @@ pub async fn run(
         swift_projects,
         reported_manifests,
     } = partitioned;
+
+    for manifest in &js_manifests {
+        if !manifest.is_file() {
+            return Err(LpmError::NotFound(format!(
+                "no package.json at {}",
+                manifest.display()
+            )));
+        }
+    }
     let install_hash_paths = js_roots
         .iter()
         .map(|root| root.join(".lpm").join("install-hash"))
@@ -5094,6 +5094,7 @@ mod tests {
                 files_modified: 1,
                 files_added: 0,
                 files_deleted: 0,
+                output_digests: Vec::new(),
             },
             lpm_cli_install::patch_state::AppliedPatchHit {
                 raw_key: "keep@1.0.0".into(),
@@ -5105,6 +5106,7 @@ mod tests {
                 files_modified: 1,
                 files_added: 0,
                 files_deleted: 0,
+                output_digests: Vec::new(),
             },
         ]);
         lpm_cli_install::patch_state::write_state(project_dir, &initial_state).unwrap();

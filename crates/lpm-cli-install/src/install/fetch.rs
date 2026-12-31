@@ -61,6 +61,12 @@ impl LptExtractAdmission {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    #[tracing::instrument(
+        target = "lpm_install_timeline",
+        level = "debug",
+        name = "ready_file_admission",
+        skip_all
+    )]
     async fn acquire(
         self: &Arc<Self>,
         priority_bytes: u64,
@@ -2727,10 +2733,19 @@ pub(super) async fn run_online_fetch_phase(
         {
             let classification_start = timing_detail_start(fetch_detail_timing_enabled);
             if install_package_is_registry_source(p) {
+                let manifest_name_fallback;
+                let manifest_name = match ready.manifest_identity.manifest_name.as_deref() {
+                    Some(name) => Some(name),
+                    None => {
+                        manifest_name_fallback =
+                            read_manifest_name_from_dir(&ready.materialized.destination);
+                        manifest_name_fallback.as_deref()
+                    }
+                };
                 check_registry_tarball_name_mismatch(
                     &p.name,
                     &p.version,
-                    ready.manifest_identity.manifest_name.as_deref(),
+                    manifest_name,
                     &mut seen_name_mismatches,
                     &mut structured_warnings,
                     json_output,
@@ -2791,10 +2806,29 @@ pub(super) async fn run_online_fetch_phase(
         {
             let classification_start = timing_detail_start(fetch_detail_timing_enabled);
             if install_package_is_registry_source(p) {
+                let manifest_name_fallback;
+                let manifest_name = match reusable_object.manifest_name.as_deref() {
+                    Some(name) => Some(name),
+                    None => {
+                        let pkg_dir = if reusable_object.path.is_dir() {
+                            reusable_object.path.clone()
+                        } else if let (Some(store_v2), Some(sri)) =
+                            (store_v2_handle.as_deref(), stored_sri)
+                        {
+                            store_v2
+                                .resolved_object_dir(sri)
+                                .unwrap_or_else(|_| reusable_object.path.clone())
+                        } else {
+                            reusable_object.path.clone()
+                        };
+                        manifest_name_fallback = read_manifest_name_from_dir(&pkg_dir);
+                        manifest_name_fallback.as_deref()
+                    }
+                };
                 check_registry_tarball_name_mismatch(
                     &p.name,
                     &p.version,
-                    reusable_object.manifest_name.as_deref(),
+                    manifest_name,
                     &mut seen_name_mismatches,
                     &mut structured_warnings,
                     json_output,

@@ -186,6 +186,12 @@ async fn release_age_layers_merge_for_install_without_cross_persistence() {
         std::fs::read(global_trust_path(&project)).unwrap(),
         global_trust_before
     );
+    assert_eq!(
+        project.read_file("lpm.lock"),
+        "lockfile-before-policy-commands\n",
+        "policy config/trust commands must not touch lpm.lock"
+    );
+    std::fs::remove_file(project.path().join("lpm.lock")).unwrap();
 
     let mock = MockRegistry::start().await;
     mount_recent_packages(&mock, &[PROJECT_EXCLUDED, USER_EXCLUDED, CLI_EXCLUDED]).await;

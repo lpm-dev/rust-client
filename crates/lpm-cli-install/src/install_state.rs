@@ -4436,9 +4436,7 @@ pub(crate) fn probe_ownership_manifest_meta(
 }
 
 fn read_and_hash_ownership_manifest_nofollow(path: &Path) -> Option<OwnershipManifestStamp> {
-    use std::io::Read as _;
-
-    let file = lpm_common::open_nofollow(path).ok()?;
+    let mut file = lpm_common::open_nofollow(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || lpm_common::is_symlink_or_junction(&meta) {
         return None;
@@ -4449,11 +4447,7 @@ fn read_and_hash_ownership_manifest_nofollow(path: &Path) -> Option<OwnershipMan
         return None;
     }
     let mtime_ns = mtime_ns_from_metadata(&meta)?;
-    let cap = usize::try_from(size).ok()?;
-    let mut bytes = Vec::with_capacity(cap);
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .ok()?;
+    let bytes = lpm_common::read_opened_file_capped(&mut file, path, max_bytes, size).ok()?;
     if bytes.len() as u64 != size {
         return None;
     }

@@ -3451,6 +3451,9 @@ pub(super) async fn run_offline_install_phase(
     if !store_version.uses_virtual_store() {
         leave_out_missing_optional_link_folders(&mut locked, project_dir)?;
     }
+    if strict_integrity {
+        enforce_registry_integrity_policy(&locked, true, json_output)?;
+    }
     for package in &locked {
         if package.integrity.is_none() && install_package_is_registry_source(package) {
             return Err(LpmError::Lockfile(format!(
@@ -3462,9 +3465,6 @@ pub(super) async fn run_offline_install_phase(
                 lpm_lockfile::LOCKFILE_NAME,
             )));
         }
-    }
-    if strict_integrity {
-        enforce_registry_integrity_policy(&locked, true, json_output)?;
     }
     let _platform_skipped = filter_platform_packages_for_install_with_force(
         &mut locked,

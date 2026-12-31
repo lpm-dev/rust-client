@@ -896,10 +896,12 @@ fn uninstall_w_and_filter_together_is_rejected() {
     );
 }
 
+type CustomVersionSpec<'a> = (&'a str, serde_json::Value, &'a [(&'a str, &'a [u8])]);
+
 async fn publish_versions(
     registry: &MockRegistry,
     name: &str,
-    versions: &[(&str, serde_json::Value, &[(&str, &[u8])])],
+    versions: &[CustomVersionSpec<'_>],
 ) -> Vec<String> {
     let mut versions_map = serde_json::Map::new();
     let mut tarballs = Vec::with_capacity(versions.len());

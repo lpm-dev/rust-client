@@ -126,6 +126,8 @@ async fn native_lifecycle_output_is_restored_after_pristine_rematerialization() 
     let second_rebuild = lpm_with_registry(&project, &registry.url())
         .args(["--json", "rebuild", "--all", "--strict-sandbox"])
         .env("LPM_STORE_VERSION", "v2")
+        .env_remove("SSL_CERT_FILE")
+        .env_remove("SSL_CERT_DIR")
         .output()
         .expect("cached native rebuild");
     assert!(

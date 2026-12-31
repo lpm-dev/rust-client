@@ -5467,15 +5467,8 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides_and_peer_wa
         (String, String, String, lpm_common::PackageInstanceId),
     > = HashMap::new();
     let mut source_instance_by_wrapper = HashMap::new();
-    let internal_source_roots: HashSet<&str> = source_deps
-        .values()
-        .flatten()
-        .filter_map(|spec| spec.registry_root.as_deref())
-        .collect();
-    let is_synthetic_root = |name: &str| {
-        synthetic_override_roots.is_some_and(|roots| roots.contains(name))
-            || internal_source_roots.contains(name)
-    };
+    let is_synthetic_root =
+        |name: &str| synthetic_override_roots.is_some_and(|roots| roots.contains(name));
     for p in packages.iter() {
         if let Ok(s) = p.source_kind() {
             let instance_id = p
@@ -5715,6 +5708,14 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides_and_peer_wa
                                                     && (hit.via_parent.is_none()
                                                         || hit.via_parent.as_deref()
                                                             == Some(p.name.as_str()))
+                                            }) || overrides.is_some_and(|set| {
+                                                set.find_match_with_parent_version(
+                                                    lookup_name,
+                                                    None,
+                                                    Some(&p.name),
+                                                    parent_ver.as_ref(),
+                                                )
+                                                .is_some_and(|e| !e.target.is_remove())
                                             });
                                         if !allowed_by_override {
                                             if spec.optional {

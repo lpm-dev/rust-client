@@ -1915,10 +1915,12 @@ fn ts_loader_resolves_tsconfig_baseurl_modules_sharing_node_builtin_names() {
     );
 }
 
+type CustomPackageVersion<'a> = (&'a str, serde_json::Value, &'a [(&'a str, &'a [u8])]);
+
 async fn publish_custom_package_versions(
     registry: &support::mock_registry::MockRegistry,
     name: &str,
-    versions: &[(&str, serde_json::Value, &[(&str, &[u8])])],
+    versions: &[CustomPackageVersion<'_>],
 ) -> Vec<String> {
     let mut versions_obj = serde_json::Map::new();
     let mut tarballs: Vec<(&str, Vec<u8>)> = Vec::with_capacity(versions.len());

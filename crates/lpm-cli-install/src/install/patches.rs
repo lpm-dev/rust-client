@@ -29,6 +29,7 @@ pub(super) fn applied_patch_to_state_hit(
         files_modified: a.files_modified,
         files_added: a.files_added,
         files_deleted: a.files_deleted,
+        output_digests: a.output_digests.clone(),
     }
 }
 
@@ -91,11 +92,16 @@ pub(super) fn persist_patch_state(
                     .iter()
                     .map(|a| {
                         let key = (a.selector.as_str(), a.name.as_str(), a.version.as_str());
-                        prior_by_key
-                            .get(&key)
-                            .copied()
-                            .cloned()
-                            .unwrap_or_else(|| applied_patch_to_state_hit(a, project_dir))
+                        let mut fresh = applied_patch_to_state_hit(a, project_dir);
+                        if let Some(prior) = prior_by_key.get(&key) {
+                            fresh.files_modified = prior.files_modified;
+                            fresh.files_added = prior.files_added;
+                            fresh.files_deleted = prior.files_deleted;
+                            if fresh.output_digests.is_empty() {
+                                fresh.output_digests = prior.output_digests.clone();
+                            }
+                        }
+                        fresh
                     })
                     .collect()
             };
@@ -1112,6 +1118,14 @@ pub(super) fn apply_patches_for_install(
 
         let patch_file = base_dir.join(&artifact.relative_path);
         let mut applied = if unsealed_locations.is_empty() {
+            let output_digests = patch_engine::expected_patch_output_digests(
+                &baseline.pristine_dir,
+                &patch_file,
+                &artifact.bytes,
+                name,
+                version,
+            )
+            .unwrap_or_default();
             patch_engine::AppliedPatch {
                 selector: key.to_string(),
                 name: name.to_string(),
@@ -1122,6 +1136,7 @@ pub(super) fn apply_patches_for_install(
                 files_modified: 0,
                 files_added: 0,
                 files_deleted: 0,
+                output_digests,
             }
         } else {
             // Hold per-link write locks across the v2 patch application so

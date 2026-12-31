@@ -2029,10 +2029,8 @@ async fn standalone_deleted_virtual_store_entry_and_direct_symlink_invalidate_ve
 // Windows workspace member links are absolute NTFS junctions that cannot survive directory renames.
 #[tokio::test]
 async fn moved_workspace_remains_fresh_for_lpm_verify_and_lpm_run() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("lpm-home");
-    std::fs::create_dir_all(&home).unwrap();
-    let ws_orig = tmp.path().join("ws-orig");
+    let project = TempProject::without_package_json();
+    let ws_orig = project.path().join("ws-orig");
     std::fs::create_dir_all(ws_orig.join("packages/lib")).unwrap();
     std::fs::create_dir_all(ws_orig.join("packages/app")).unwrap();
     std::fs::write(
@@ -2057,9 +2055,8 @@ async fn moved_workspace_remains_fresh_for_lpm_verify_and_lpm_run() {
     .unwrap();
 
     let run_lpm = |dir: &std::path::Path, args: &[&str]| {
-        let mut cmd = assert_cmd::Command::new(support::lpm_binary());
+        let mut cmd = support::lpm(&project);
         cmd.current_dir(dir)
-            .env("LPM_HOME", &home)
             .env("LPM_KEY_STORAGE", "file")
             .env("LPM_NO_TELEMETRY", "1")
             .env("NO_COLOR", "1")
@@ -2079,7 +2076,7 @@ async fn moved_workspace_remains_fresh_for_lpm_verify_and_lpm_run() {
     let verify_before = run_lpm(&ws_orig, &["verify", "--json"]);
     assert!(verify_before.status.success());
 
-    let ws_moved = tmp.path().join("ws-moved");
+    let ws_moved = project.path().join("ws-moved");
     std::fs::rename(&ws_orig, &ws_moved).unwrap();
 
     let verify_after = run_lpm(&ws_moved, &["verify", "--json"]);

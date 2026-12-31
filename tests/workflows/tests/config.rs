@@ -1168,8 +1168,9 @@ fn generic_config_set_rejects_non_boolean_auto_build_and_security_summary_values
             "`{key} = ture` must be rejected"
         );
         assert!(
-            String::from_utf8_lossy(&rejected.stderr)
-                .contains(&format!("invalid value for configuration key `{key}`")),
+            String::from_utf8_lossy(&rejected.stderr).contains(&format!(
+                "invalid value `ture` for configuration key `{key}`"
+            )),
             "{}",
             String::from_utf8_lossy(&rejected.stderr)
         );

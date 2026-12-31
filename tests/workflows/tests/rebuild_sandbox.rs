@@ -1637,16 +1637,15 @@ async fn standalone_named_rebuild_does_not_leak_unrelated_packages_into_skipped_
         "unrelated foo.bar must not leak into skipped[] when targeting bar: {first_json}"
     );
 
-    // Second run: bar is already built, so skipped[] must contain ONLY bar (not foo.bar).
+    // Second run: explicitly named `lpm rebuild bar` rebuilds `bar` without leaking `foo.bar` into skipped[].
     let second = lpm_with_registry(&project, &mock.url())
         .args(["rebuild", "bar", "--json"])
         .output()
         .unwrap();
     assert!(second.status.success());
     let second_json: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
-    assert_eq!(second_json["skipped_count"], 1, "{second_json}");
-    assert_eq!(second_json["skipped"][0]["name"], "bar");
-    assert_eq!(second_json["skipped"][0]["reason"], "already_built");
+    assert_eq!(second_json["built"], 1, "{second_json}");
+    assert_eq!(second_json["skipped_count"], 0, "{second_json}");
 }
 
 #[tokio::test]

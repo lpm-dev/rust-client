@@ -168,11 +168,12 @@ fn run_git_command_cancellable(
     mut command: Command,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Output, LpmError> {
-    use std::io::Read as _;
     use std::process::Stdio;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
     use std::time::Instant;
+
+    const MAX_GIT_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 
     let Some(flag) = cancelled else {
         return command.output().map_err(LpmError::Io);
@@ -190,17 +191,15 @@ fn run_git_command_cancellable(
     let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
     let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
     let _stdout_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
+        let buf = stdout_pipe
+            .and_then(|pipe| lpm_common::read_stream_capped(pipe, MAX_GIT_OUTPUT_BYTES).ok())
+            .unwrap_or_default();
         let _ = stdout_tx.send(buf);
     });
     let _stderr_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
+        let buf = stderr_pipe
+            .and_then(|pipe| lpm_common::read_stream_capped(pipe, MAX_GIT_OUTPUT_BYTES).ok())
+            .unwrap_or_default();
         let _ = stderr_tx.send(buf);
     });
     const BACKOFF_MICROS: [u64; 6] = [250, 500, 1_000, 2_000, 5_000, 10_000];

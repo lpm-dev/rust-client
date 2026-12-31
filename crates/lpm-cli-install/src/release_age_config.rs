@@ -882,45 +882,50 @@ impl ReleaseAgeResolver {
     }
 }
 
-pub async fn hydrate_missing_publish_times(
-    client: &lpm_registry::RegistryClient,
-    route_table: &lpm_registry::RouteTable,
-    packages: &std::collections::BTreeMap<String, Option<String>>,
-) -> Result<
-    std::collections::HashMap<String, std::sync::Arc<lpm_registry::ReleaseTimeMetadata>>,
-    LpmError,
+pub fn hydrate_missing_publish_times<'a>(
+    client: &'a lpm_registry::RegistryClient,
+    route_table: &'a lpm_registry::RouteTable,
+    packages: &'a std::collections::BTreeMap<String, Option<String>>,
+) -> lpm_common::BoxFuture<
+    'a,
+    Result<
+        std::collections::HashMap<String, std::sync::Arc<lpm_registry::ReleaseTimeMetadata>>,
+        LpmError,
+    >,
 > {
-    use futures::StreamExt as _;
-    use futures::TryStreamExt as _;
+    Box::pin(async move {
+        use futures::StreamExt as _;
+        use futures::TryStreamExt as _;
 
-    if packages.is_empty() {
-        return Ok(std::collections::HashMap::new());
-    }
-    const HYDRATION_CONCURRENCY: usize = 16;
-    let items: Vec<(String, Option<String>)> = packages
-        .iter()
-        .map(|(name, expected_modified)| (name.clone(), expected_modified.clone()))
-        .collect();
-    let fetched: Vec<(String, std::sync::Arc<lpm_registry::ReleaseTimeMetadata>)> =
-        futures::stream::iter(items)
-            .map(|(name, expected_modified)| {
-                let route = route_table.route_for_package(&name);
-                async move {
-                    let rt = client
-                        .get_npm_release_times_routed_full_with_hint(
-                            &name,
-                            route,
-                            expected_modified.as_deref(),
-                            None,
-                        )
-                        .await?;
-                    Ok::<_, LpmError>((name, rt))
-                }
-            })
-            .buffer_unordered(HYDRATION_CONCURRENCY)
-            .try_collect()
-            .await?;
-    Ok(fetched.into_iter().collect())
+        if packages.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        const HYDRATION_CONCURRENCY: usize = 16;
+        let items: Vec<(String, Option<String>)> = packages
+            .iter()
+            .map(|(name, expected_modified)| (name.clone(), expected_modified.clone()))
+            .collect();
+        let fetched: Vec<(String, std::sync::Arc<lpm_registry::ReleaseTimeMetadata>)> =
+            futures::stream::iter(items)
+                .map(|(name, expected_modified)| {
+                    let route = route_table.route_for_package(&name);
+                    async move {
+                        let rt = client
+                            .get_npm_release_times_routed_full_with_hint(
+                                &name,
+                                route,
+                                expected_modified.as_deref(),
+                                None,
+                            )
+                            .await?;
+                        Ok::<_, LpmError>((name, rt))
+                    }
+                })
+                .buffer_unordered(HYDRATION_CONCURRENCY)
+                .try_collect()
+                .await?;
+        Ok(fetched.into_iter().collect())
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -8368,16 +8368,12 @@ async fn install_failure_rolls_back_lockfile_and_invalidates_install_hash() {
         );
     }
 
-    // 6. Assert .lpm/install-hash was invalidated. The fast-exit check
-    //    in `is_install_up_to_date` requires this file; without it, the
-    //    next install re-runs the full pipeline and converges any drift
-    //    between the rolled-back lockfile and the still-mutated
-    //    node_modules/ tree (which the transaction guard does not snapshot).
+    // 6. A pre-mutation resolution failure (HTTP 404 before any disk write)
+    //    leaves package.json, lpm.lock, node_modules/, and .lpm/install-hash
+    //    untouched so the cached install state stays valid.
     assert!(
-        !install_hash_path.exists(),
-        "rollback must delete .lpm/install-hash so the next install \
-         re-resolves; otherwise the fast-exit check would fire on a \
-         project whose node_modules/ no longer matches its lockfile"
+        install_hash_path.exists(),
+        "pre-mutation 404 failure must leave .lpm/install-hash intact when nothing on disk changed"
     );
 
     // 7. Defensive: re-parse the post-rollback manifest and confirm the

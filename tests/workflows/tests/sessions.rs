@@ -285,7 +285,7 @@ fn a_session_published_on_every_address_is_listed_as_localhost() {
     let checkout = project.path().join("shop");
     write_dev_project(&checkout, "storefront", "{}");
     let port = free_port();
-    let _dev = start_dev_with(&project, &checkout, port, &["--host", "0.0.0.0"]);
+    let _dev = start_dev_with(&project, &checkout, port, &["--network"]);
 
     let listed = wait_for_ready_sessions(&project, 1);
 
@@ -429,7 +429,7 @@ fn sessions_open_opens_a_session_published_on_every_address_as_localhost() {
     write_dev_project(&checkout, "wildcard-app", "{}");
     std::fs::write(checkout.join("server.js"), DUAL_STACK_SERVER_JS).unwrap();
     let port = free_port();
-    let _dev = start_dev_with(&project, &checkout, port, &["--host", "0.0.0.0"]);
+    let _dev = start_dev_with(&project, &checkout, port, &["--network"]);
     let listed = wait_for_ready_sessions(&project, 1);
     let id = listed["sessions"][0]["id"].as_str().unwrap().to_owned();
     let (browser, opened) = recording_browser(&project);

@@ -2042,14 +2042,6 @@ fn run_with_options_with_discovery_bypasses<'fut>(
                     },
                 )
                 .await?;
-                boxed_future(|| {
-                    member_closure::install_workspace_dependency_members(
-                        client,
-                        project_dir,
-                        closure_options.clone(),
-                    )
-                })
-                .await?;
                 let had_unpublished_staged_manifest = caller_context
                     .as_ref()
                     .and_then(|ctx| ctx.manifest_finalizer.as_ref())
@@ -2061,6 +2053,16 @@ fn run_with_options_with_discovery_bypasses<'fut>(
                     .as_ref()
                     .and_then(|ctx| ctx.manifest_finalizer.as_ref())
                     .map(|fin| fin.finalized);
+                if !had_unpublished_staged_manifest {
+                    boxed_future(|| {
+                        member_closure::install_workspace_dependency_members(
+                            client,
+                            project_dir,
+                            closure_options.clone(),
+                        )
+                    })
+                    .await?;
+                }
                 let pipeline = workspace_lockfile::scope_standalone_repaired(boxed_future(|| {
                     run_install_pipeline(
                         client,
