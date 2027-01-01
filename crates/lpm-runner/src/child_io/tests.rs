@@ -267,7 +267,11 @@ mod unix_tests {
             &mut cmd,
             &patterns,
             &signals,
-            ChildIoOptions { arg0: None, timers },
+            ChildIoOptions {
+                arg0: None,
+                timers,
+                null_stdin: false,
+            },
             TestOuterFds {
                 stdin: in_r.as_raw_fd(),
                 stdout: out_w.as_raw_fd(),
@@ -805,6 +809,7 @@ mod unix_tests {
                     ChildIoOptions {
                         arg0: Some(std::ffi::OsStr::new("lpm-custom-arg0")),
                         timers: InterposerTimers::default(),
+                        null_stdin: false,
                     },
                 )
                 .expect("arg0 run");
@@ -1933,7 +1938,11 @@ mod unix_tests {
                 &mut cmd,
                 &patterns,
                 &signals,
-                ChildIoOptions { arg0: None, timers },
+                ChildIoOptions {
+                    arg0: None,
+                    timers,
+                    null_stdin: false,
+                },
                 TestOuterFds {
                     stdin: in_r.as_raw_fd(),
                     stdout: out_w.as_raw_fd(),
@@ -2198,7 +2207,11 @@ mod unix_tests {
             &mut cmd,
             &patterns,
             &signals,
-            ChildIoOptions { arg0: None, timers },
+            ChildIoOptions {
+                arg0: None,
+                timers,
+                null_stdin: false,
+            },
             TestOuterFds {
                 stdin: in_r.as_raw_fd(),
                 stdout: out_w.as_raw_fd(),
@@ -2249,7 +2262,11 @@ mod unix_tests {
             &mut cmd,
             &patterns,
             &signals,
-            ChildIoOptions { arg0: None, timers },
+            ChildIoOptions {
+                arg0: None,
+                timers,
+                null_stdin: false,
+            },
             TestOuterFds {
                 stdin: in_r.as_raw_fd(),
                 stdout: out_w.as_raw_fd(),
@@ -2739,7 +2756,11 @@ mod unix_tests {
             &mut cmd,
             &patterns,
             &signals,
-            ChildIoOptions { arg0: None, timers },
+            ChildIoOptions {
+                arg0: None,
+                timers,
+                null_stdin: false,
+            },
             TestOuterFds {
                 stdin: in_r.as_raw_fd(),
                 stdout: out_w.as_raw_fd(),
@@ -3560,6 +3581,47 @@ mod unix_tests {
         assert!(
             stdout.contains("PLAIN_SURVIVED"),
             "subsequent plain child lost SIG_IGN on SIGHUP: {stdout:?}"
+        );
+    }
+
+    #[test]
+    fn null_stdin_option_forces_non_tty_eof_stdin_even_with_active_mask_patterns() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "if [ -t 0 ]; then exit 2; fi; read -r line && exit 3 || exit 0",
+        ]);
+        let signals = ExecutionSignals::new().expect("signals");
+        let patterns = vec![PatternSet::build(&[SecretInput::value(
+            "SECRET",
+            "SECRET_VALUE",
+        )])];
+        let (out_r, out_w) = open_pipe_cloexec().expect("out pipe");
+        let (err_r, err_w) = open_pipe_cloexec().expect("err pipe");
+        let (in_r, _in_w) = open_pipe_cloexec().expect("in pipe");
+        let status = unix::run_with_test_fds(
+            &mut cmd,
+            &patterns,
+            &signals,
+            ChildIoOptions {
+                arg0: None,
+                timers: InterposerTimers::default(),
+                null_stdin: true,
+            },
+            unix::TestOuterFds {
+                stdin: in_r.as_raw_fd(),
+                stdout: out_w.as_raw_fd(),
+                stderr: err_w.as_raw_fd(),
+            },
+        )
+        .expect("run_with_test_fds");
+        drop(out_w);
+        drop(err_w);
+        let _ = read_fd_to_end(out_r);
+        let _ = read_fd_to_end(err_r);
+        assert!(
+            status.success(),
+            "null_stdin must give child non-TTY EOF stdin even when outer stdin pipe stays open: {status:?}"
         );
     }
 }

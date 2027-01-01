@@ -1,6 +1,6 @@
 mod process;
 use lpm_common::LpmError;
-pub(super) use process::{run, run_sync, write_json};
+pub(super) use process::{run, run_streaming_tee, run_streaming_tee_sync, run_sync, write_json};
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::process::{Command, Stdio};

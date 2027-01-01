@@ -325,7 +325,16 @@ impl ExecutionSignals {
         command: &mut Command,
         arg0: Option<&std::ffi::OsStr>,
     ) -> Result<ExitStatus, LpmError> {
-        let res = crate::child_io::run_with_signals(command, self, arg0);
+        self.run_with_arg0_and_stdin(command, arg0, false)
+    }
+
+    pub fn run_with_arg0_and_stdin(
+        &self,
+        command: &mut Command,
+        arg0: Option<&std::ffi::OsStr>,
+        null_stdin: bool,
+    ) -> Result<ExitStatus, LpmError> {
+        let res = crate::child_io::run_with_signals_with_stdin(command, self, arg0, null_stdin);
         crate::lpm_json::clear_workspace_env_contract_cache();
         res
     }

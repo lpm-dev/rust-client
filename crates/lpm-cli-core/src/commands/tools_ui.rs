@@ -68,8 +68,19 @@ pub fn done_fmt_check(elapsed: Duration) {
     done_passed("fmt check", elapsed);
 }
 
-pub fn done_lint(elapsed: Duration) {
-    done_passed("lint", elapsed);
+pub fn done_lint_with_warnings(elapsed: Duration, warnings: usize) {
+    if warnings == 0 {
+        done_passed("lint", elapsed);
+        return;
+    }
+    let duration = install_ui::format_duration(elapsed);
+    let word = if warnings == 1 { "warning" } else { "warnings" };
+    install_ui::done_line(crate::install_ui::terminal_line!(
+        "lint passed with {} {} in {}",
+        install_ui::yellow(&warnings.to_string()),
+        word,
+        install_ui::green(&duration)
+    ));
 }
 
 pub fn done_typecheck(elapsed: Duration) {

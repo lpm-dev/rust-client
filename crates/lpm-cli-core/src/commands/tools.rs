@@ -94,7 +94,10 @@ enum RunnerInvocation {
         name: &'static str,
         base_args: Vec<String>,
     },
-    PackageScript(String),
+    PackageScript {
+        name: String,
+        command: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -125,45 +128,853 @@ fn lint_args_need_tsgolint(args: &[String]) -> bool {
     type_aware || type_check || type_check_only
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum OxlintNodeRequirement {
+    JsPlugins(String),
+    JsConfig(String),
+    UnreadableConfig(String),
+}
+
 struct OxlintConfigInspection {
     type_aware: bool,
     has_extends: bool,
+    node_requirement: Option<OxlintNodeRequirement>,
 }
 
-fn inspect_oxlint_config(dir: &Path) -> Option<OxlintConfigInspection> {
-    let mut found_config = false;
-    let mut type_aware = false;
-    let mut has_extends = false;
-    for name in [".oxlintrc.json", ".oxlintrc.jsonc"] {
-        let path = dir.join(name);
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        found_config = true;
-        if meta.len() > 256 * 1024 {
-            continue;
-        }
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-            if compact.contains("\"typeAware\":true") || compact.contains("\"typeCheck\":true") {
-                type_aware = true;
+const OXLINT_JS_CONFIG_FILES: &[&str] = &[
+    "oxlint.config.ts",
+    "oxlint.config.mts",
+    "oxlint.config.cts",
+    "oxlint.config.js",
+    "oxlint.config.mjs",
+    "oxlint.config.cjs",
+];
+
+const ESLINT_CONFIG_FILES: &[&str] = &[
+    "eslint.config.js",
+    "eslint.config.mjs",
+    "eslint.config.cjs",
+    "eslint.config.ts",
+    "eslint.config.mts",
+    "eslint.config.cts",
+    ".eslintrc",
+    ".eslintrc.js",
+    ".eslintrc.cjs",
+    ".eslintrc.mjs",
+    ".eslintrc.json",
+    ".eslintrc.yml",
+    ".eslintrc.yaml",
+];
+
+fn is_oxlint_js_config_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("js")
+            || e.eq_ignore_ascii_case("mjs")
+            || e.eq_ignore_ascii_case("cjs")
+            || e.eq_ignore_ascii_case("ts")
+            || e.eq_ignore_ascii_case("mts")
+            || e.eq_ignore_ascii_case("cts")
+    })
+}
+
+fn oxlint_json_has_non_empty_js_plugins(val: &serde_json::Value) -> bool {
+    let has_direct = val
+        .get("jsPlugins")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    if has_direct {
+        return true;
+    }
+    val.get("overrides")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|overrides| {
+            overrides.iter().any(|ov| {
+                ov.get("jsPlugins")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty())
+            })
+        })
+}
+
+fn strip_jsonc_comments_simple(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(ch) = chars.next() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
             }
-            if compact.contains("\"extends\":[") || compact.contains("\"extends\":\"") {
-                has_extends = true;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+        } else if ch == '/' && chars.peek() == Some(&'/') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    out.push('\n');
+                    break;
+                }
+            }
+        } else if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(next) = chars.next() {
+                if next == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
+                if next == '\n' {
+                    out.push('\n');
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn compact_json_has_non_empty_js_plugins_key(compact: &str) -> bool {
+    let needle = "\"jsPlugins\":[";
+    let mut rest = compact;
+    while let Some(idx) = rest.find(needle) {
+        let after = &rest[idx + needle.len()..];
+        if !after.starts_with(']') {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+#[cfg(test)]
+fn raw_json_has_non_empty_js_plugins_key(raw: &str) -> bool {
+    let stripped = strip_jsonc_comments_simple(raw);
+    let compact: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
+    compact_json_has_non_empty_js_plugins_key(&compact)
+}
+
+fn oxlint_json_extends_entries(val: &serde_json::Value) -> Vec<String> {
+    match val.get("extends") {
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => vec![s.clone()],
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn display_config_label(base: &Path, path: &Path) -> String {
+    path.strip_prefix(base)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+const MAX_OXLINT_CONFIG_INSPECT_BYTES: u64 = lpm_common::CONFIG_FILE_SIZE_CAP_BYTES;
+const MAX_OXLINT_EXTENDS_DEPTH: usize = 16;
+
+fn inspect_oxlint_file_recursive(
+    path: &Path,
+    display_base: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+) -> Option<OxlintConfigInspection> {
+    if depth > MAX_OXLINT_EXTENDS_DEPTH {
+        return None;
+    }
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(key) {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if is_oxlint_js_config_path(path) {
+        return Some(OxlintConfigInspection {
+            type_aware: false,
+            has_extends: false,
+            node_requirement: Some(OxlintNodeRequirement::JsConfig(display_config_label(
+                display_base,
+                path,
+            ))),
+        });
+    }
+    let raw = match lpm_common::read_text_file_capped(path, MAX_OXLINT_CONFIG_INSPECT_BYTES) {
+        Ok(text) => text,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => return None,
+        // Fail closed on oversized or unreadable JSON configs without allocating
+        // unbounded memory so `jsPlugins` cannot be bypassed via huge files.
+        Err(_) => {
+            return Some(OxlintConfigInspection {
+                type_aware: false,
+                has_extends: false,
+                node_requirement: Some(OxlintNodeRequirement::UnreadableConfig(
+                    display_config_label(display_base, path),
+                )),
+            });
+        }
+    };
+    let (mut type_aware, has_extends, mut node_requirement, extends_list) = if let Some(parsed) =
+        lpm_ast::parse_jsonc(&raw)
+    {
+        let ta = parsed
+            .get("options")
+            .and_then(|o| o.get("typeAware"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+            || parsed
+                .get("typeAware")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            || parsed
+                .get("typeCheck")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+        let extends = oxlint_json_extends_entries(&parsed);
+        let req = oxlint_json_has_non_empty_js_plugins(&parsed)
+            .then(|| OxlintNodeRequirement::JsPlugins(display_config_label(display_base, path)));
+        (ta, !extends.is_empty(), req, extends)
+    } else {
+        let stripped = strip_jsonc_comments_simple(&raw);
+        let compact: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
+        let ta = compact.contains("\"typeAware\":true") || compact.contains("\"typeCheck\":true");
+        let ext = compact.contains("\"extends\":[") || compact.contains("\"extends\":\"");
+        let req = compact_json_has_non_empty_js_plugins_key(&compact)
+            .then(|| OxlintNodeRequirement::JsPlugins(display_config_label(display_base, path)));
+        (ta, ext, req, Vec::new())
+    };
+
+    if let Some(parent) = path.parent() {
+        for ext_rel in extends_list {
+            let ext_path = parent.join(&ext_rel);
+            if let Some(child) =
+                inspect_oxlint_file_recursive(&ext_path, display_base, depth + 1, visited)
+            {
+                type_aware |= child.type_aware;
+                if node_requirement.is_none() {
+                    node_requirement = child.node_requirement;
+                }
             }
         }
     }
-    found_config.then_some(OxlintConfigInspection {
+
+    Some(OxlintConfigInspection {
         type_aware,
         has_extends,
+        node_requirement,
     })
+}
+
+fn inspect_oxlint_config_in_dir(dir: &Path, display_base: &Path) -> Option<OxlintConfigInspection> {
+    let mut found = false;
+    let mut type_aware = false;
+    let mut has_extends = false;
+    let mut node_requirement: Option<OxlintNodeRequirement> = None;
+    let mut visited = HashSet::new();
+
+    for name in [".oxlintrc.json", ".oxlintrc.jsonc"] {
+        let path = dir.join(name);
+        if let Some(cfg) = inspect_oxlint_file_recursive(&path, display_base, 0, &mut visited) {
+            found = true;
+            type_aware |= cfg.type_aware;
+            has_extends |= cfg.has_extends;
+            if node_requirement.is_none() {
+                node_requirement = cfg.node_requirement;
+            }
+        }
+    }
+    for name in OXLINT_JS_CONFIG_FILES {
+        let path = dir.join(name);
+        if path.is_file() {
+            found = true;
+            if node_requirement.is_none() {
+                node_requirement = Some(OxlintNodeRequirement::JsConfig(display_config_label(
+                    display_base,
+                    &path,
+                )));
+            }
+        }
+    }
+
+    found.then_some(OxlintConfigInspection {
+        type_aware,
+        has_extends,
+        node_requirement,
+    })
+}
+
+fn inspect_oxlint_config(dir: &Path) -> Option<OxlintConfigInspection> {
+    inspect_oxlint_config_in_dir(dir, dir)
+}
+
+fn oxlint_args_skip_config_checks(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg.as_str(),
+            "--help" | "-h" | "--version" | "-V" | "--lsp" | "--rules" | "--init"
+        ) {
+            return true;
+        }
+        if OXLINT_VALUE_FLAGS.contains(&arg.as_str()) {
+            let _ = iter.next();
+        }
+    }
+    false
+}
+
+fn oxlint_args_disable_nested_config(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--disable-nested-config" {
+            return true;
+        }
+        if OXLINT_VALUE_FLAGS.contains(&arg.as_str()) {
+            let _ = iter.next();
+        }
+    }
+    false
+}
+
+fn oxlint_args_use_machine_format(args: &[String]) -> bool {
+    let mut last_format: Option<String> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg.as_str(), "-f" | "--format") {
+            if let Some(val) = iter.next() {
+                last_format = Some(val.trim().to_ascii_lowercase());
+            }
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--format=") {
+            last_format = Some(val.trim().to_ascii_lowercase());
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-f=") {
+            last_format = Some(val.trim().to_ascii_lowercase());
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-f").filter(|v| !v.is_empty()) {
+            last_format = Some(val.trim().to_ascii_lowercase());
+            continue;
+        }
+        if OXLINT_VALUE_FLAGS.contains(&arg.as_str()) {
+            let _ = iter.next();
+        }
+    }
+    matches!(
+        last_format.as_deref(),
+        Some("json" | "sarif" | "checkstyle" | "junit" | "gitlab" | "rdjson")
+    )
+}
+
+/// Extract the effective explicit `-c` / `--config` argument from Oxlint CLI
+/// arguments, matching all 5 flag forms (`-c X`, `-c=X`, `-cX`, `--config X`,
+/// `--config=X`), skipping values of other value-taking flags, with last-wins
+/// precedence matching Oxlint's CLI parser.
+fn oxlint_explicit_config_arg(args: &[String]) -> Option<String> {
+    let mut last: Option<String> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg.as_str(), "-c" | "--config") {
+            if let Some(val) = iter.next() {
+                last = Some(val.clone());
+            }
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--config=") {
+            last = Some(val.to_string());
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-c=") {
+            last = Some(val.to_string());
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-c").filter(|v| !v.is_empty()) {
+            last = Some(val.to_string());
+            continue;
+        }
+        if OXLINT_VALUE_FLAGS.contains(&arg.as_str()) {
+            let _ = iter.next();
+        }
+    }
+    last
+}
+
+fn scan_nested_oxlint_node_requirement(
+    project_dir: &Path,
+    args: &[String],
+) -> Option<OxlintNodeRequirement> {
+    const MAX_DIRS: usize = 128;
+    const MAX_DEPTH: usize = 8;
+
+    if oxlint_args_disable_nested_config(args) {
+        return None;
+    }
+
+    let canonical_project = canonical_or_normalized_dir(project_dir);
+    let positionals = collect_positional_paths_skipping_value_flags(args, OXLINT_VALUE_FLAGS);
+    let mut walk_roots: Vec<PathBuf> = Vec::new();
+    let mut ancestor_seen = HashSet::new();
+
+    if positionals.is_empty() {
+        walk_roots.push(canonical_project.clone());
+    } else {
+        for p in positionals {
+            let joined = project_dir.join(p);
+            let is_dir = joined.is_dir();
+            let start_dir = if is_dir {
+                canonical_or_normalized_dir(&joined)
+            } else {
+                joined
+                    .parent()
+                    .map_or_else(|| canonical_project.clone(), canonical_or_normalized_dir)
+            };
+            // Inspect intermediate ancestors between the target and `project_dir`
+            // so targeting `src/deep/file.ts` sees `src/.oxlintrc.json` without
+            // scanning unrelated sibling directories.
+            for ancestor in start_dir.ancestors() {
+                if ancestor == canonical_project {
+                    break;
+                }
+                if !ancestor_seen.insert(ancestor.to_path_buf()) {
+                    // This ancestor and its chain up to a clean config or project root
+                    // were already verified without a Node requirement.
+                    break;
+                }
+                if let Some(cfg) = inspect_oxlint_config_in_dir(ancestor, &canonical_project) {
+                    if let Some(req) = cfg.node_requirement {
+                        return Some(req);
+                    }
+                    // Nearest nested Oxlint config overrides outer nested configs.
+                    break;
+                }
+                if !ancestor.starts_with(&canonical_project) {
+                    break;
+                }
+            }
+            if is_dir {
+                walk_roots.push(start_dir);
+            }
+        }
+    }
+
+    if walk_roots.is_empty() {
+        return None;
+    }
+
+    let mut stack: Vec<(PathBuf, usize)> = Vec::new();
+    let mut seen_dirs = HashSet::new();
+    for root in walk_roots {
+        if seen_dirs.insert(root.clone()) {
+            stack.push((root, 0));
+        }
+    }
+
+    let mut dirs_visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if dirs_visited >= MAX_DIRS {
+            break;
+        }
+        dirs_visited += 1;
+        if dir != canonical_project
+            && let Some(cfg) = inspect_oxlint_config_in_dir(&dir, &canonical_project)
+            && let Some(req) = cfg.node_requirement
+        {
+            return Some(req);
+        }
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if name.starts_with('.')
+                || matches!(
+                    name,
+                    "node_modules" | "dist" | "build" | "target" | "coverage" | "vendor"
+                )
+            {
+                continue;
+            }
+            subdirs.push(entry.path());
+        }
+        subdirs.sort();
+        for sub in subdirs.into_iter().rev() {
+            let key = canonical_or_normalized_dir(&sub);
+            if seen_dirs.insert(key) {
+                stack.push((sub, depth + 1));
+            }
+        }
+    }
+    None
+}
+
+fn inspect_oxlint_node_requirement_for_dir(
+    dir: &Path,
+    boundary: &Path,
+    args: &[String],
+) -> Option<OxlintNodeRequirement> {
+    if oxlint_args_skip_config_checks(args) {
+        return None;
+    }
+    if let Some(explicit) = oxlint_explicit_config_arg(args) {
+        let cfg_path = dir.join(&explicit);
+        if is_oxlint_js_config_path(&cfg_path) {
+            return Some(OxlintNodeRequirement::JsConfig(explicit));
+        }
+        let mut visited = HashSet::new();
+        if let Some(cfg) = inspect_oxlint_file_recursive(&cfg_path, dir, 0, &mut visited) {
+            return cfg.node_requirement;
+        }
+        return None;
+    }
+
+    // Check `dir` and ancestors up to `boundary`, stopping at the nearest
+    // Oxlint config (`extends` chains are already followed recursively).
+    let canonical_dir = canonical_or_normalized_dir(dir);
+    let stop_root = fmt_config_search_root(&canonical_dir, &canonical_or_normalized_dir(boundary));
+    let mut cur = Some(canonical_dir.as_path());
+    while let Some(ancestor) = cur {
+        if let Some(cfg) = inspect_oxlint_config_in_dir(ancestor, &canonical_dir) {
+            if let Some(req) = cfg.node_requirement {
+                return Some(req);
+            }
+            break;
+        }
+        if ancestor == stop_root {
+            break;
+        }
+        cur = ancestor.parent();
+    }
+
+    scan_nested_oxlint_node_requirement(dir, args)
+}
+
+fn detect_eslint_config_in_dir(dir: &Path) -> Option<String> {
+    for name in ESLINT_CONFIG_FILES {
+        if dir.join(name).is_file() {
+            return Some((*name).to_string());
+        }
+    }
+    if let Ok(raw) = lpm_common::read_text_file_capped(
+        &dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) && let Ok(val) =
+        serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&raw))
+        && val
+            .get("eslintConfig")
+            .is_some_and(|value| !value.is_null())
+    {
+        return Some("package.json#eslintConfig".to_string());
+    }
+    None
+}
+
+fn detect_ignored_eslint_config_resolved(dir: &Path, args: &[String]) -> Option<(PathBuf, String)> {
+    if oxlint_args_skip_config_checks(args) || oxlint_explicit_config_arg(args).is_some() {
+        return None;
+    }
+    let canonical_dir = canonical_or_normalized_dir(dir);
+    let boundary = super::tool_runtime::boundary(dir).map_or_else(
+        |_| canonical_dir.clone(),
+        |b| canonical_or_normalized_dir(&b),
+    );
+    let stop_root = fmt_config_search_root(&canonical_dir, &boundary);
+    let mut found_eslint: Option<(PathBuf, String)> = None;
+    for ancestor in canonical_dir.ancestors() {
+        if inspect_oxlint_config(ancestor).is_some() {
+            return None;
+        }
+        if found_eslint.is_none()
+            && let Some(eslint) = detect_eslint_config_in_dir(ancestor)
+        {
+            found_eslint = Some((ancestor.to_path_buf(), eslint));
+        }
+        if ancestor == stop_root {
+            break;
+        }
+    }
+    found_eslint.map(|(found_dir, name)| {
+        let raw_key = found_dir.join(&name);
+        let resolved_key = std::fs::canonicalize(&raw_key).unwrap_or(raw_key);
+        let label = if let Ok(rel) = canonical_dir.strip_prefix(&found_dir) {
+            let depth = rel.components().count();
+            if depth > 0 {
+                format!("{}{name}", "../".repeat(depth))
+            } else {
+                name
+            }
+        } else {
+            name
+        };
+        (resolved_key, label)
+    })
+}
+
+fn detect_ignored_eslint_config(dir: &Path, args: &[String]) -> Option<String> {
+    detect_ignored_eslint_config_resolved(dir, args).map(|(_, label)| label)
+}
+
+fn format_workspace_relative_config_label(workspace_root: &Path, resolved_path: &Path) -> String {
+    let canonical_root = canonical_or_normalized_dir(workspace_root);
+    if let Ok(rel) = resolved_path.strip_prefix(&canonical_root) {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    if let Some(parent) = resolved_path.parent()
+        && let Some(file_name) = resolved_path.file_name().and_then(|n| n.to_str())
+        && let Ok(rel_up) = canonical_root.strip_prefix(parent)
+    {
+        let depth = rel_up.components().count();
+        if depth > 0 {
+            return format!("{}{file_name}", "../".repeat(depth));
+        }
+    }
+    resolved_path.to_string_lossy().replace('\\', "/")
+}
+
+fn strip_ansi_sequences(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct OxlintWarningCounter {
+    summary_warnings: Option<usize>,
+    line_warnings: usize,
+}
+
+impl OxlintWarningCounter {
+    fn observe_line(&mut self, raw_line: &str) {
+        let clean = strip_ansi_sequences(raw_line);
+        let trimmed = clean.trim();
+        // Default Oxlint summary: `Found N warning(s) and M error(s).`
+        if let Some(rest) = trimmed.strip_prefix("Found ") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(num_str), Some(unit)) = (parts.next(), parts.next())
+                && unit.starts_with("warning")
+                && let Ok(count) = num_str.parse::<usize>()
+            {
+                self.summary_warnings = Some(count);
+                return;
+            }
+        }
+        // Stylish summary: `✖ N problems (E errors, W warnings)`
+        if (trimmed.contains(" problem (") || trimmed.contains(" problems ("))
+            && let Some(paren_start) = trimmed.find('(')
+            && let Some(paren_end) = trimmed[paren_start + 1..].find(')')
+        {
+            let inside = &trimmed[paren_start + 1..paren_start + 1 + paren_end];
+            for part in inside.split(',') {
+                let mut words = part.split_whitespace();
+                if let (Some(num_str), Some(unit)) = (words.next(), words.next())
+                    && unit.starts_with("warning")
+                    && let Ok(count) = num_str.parse::<usize>()
+                {
+                    self.summary_warnings = Some(count);
+                    return;
+                }
+            }
+        }
+        // Per-diagnostic fallback lines across default, unix, and github formats.
+        if clean.contains(": warning ")
+            || clean.contains("[Warning/")
+            || trimmed.starts_with("::warning ")
+            || (trimmed.starts_with('!') && trimmed.contains("warning"))
+        {
+            self.line_warnings += 1;
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.summary_warnings.unwrap_or(self.line_warnings)
+    }
+}
+
+#[cfg(test)]
+fn count_oxlint_warnings(stdout: &str, stderr: &str) -> usize {
+    let mut counter = OxlintWarningCounter::default();
+    for stream in [stdout, stderr] {
+        for line in stream.lines() {
+            counter.observe_line(line);
+        }
+    }
+    counter.total()
+}
+
+fn should_force_oxlint_color(json_output: bool, args: &[String]) -> bool {
+    if json_output || !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        return false;
+    }
+    if args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| matches!(arg.as_str(), "--no-color" | "--color=never"))
+    {
+        return false;
+    }
+    if std::env::var_os("TERM").is_some_and(|v| v.eq_ignore_ascii_case("dumb")) {
+        return false;
+    }
+    if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    // Preserve an already-set `FORCE_COLOR` (e.g. `2`/`3` or `0`) instead of overwriting it.
+    if std::env::var_os("FORCE_COLOR").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    for var in ["CLICOLOR", "CLICOLOR_FORCE"] {
+        if std::env::var_os(var).is_some_and(|v| v == "0") {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve_local_node_oxlint(project_dir: &Path) -> Option<PathBuf> {
+    let boundary = super::tool_runtime::boundary(project_dir).ok()?;
+    lpm_runner::script::resolve_local_bin_path_bounded(project_dir, &boundary, "oxlint").ok()
+}
+
+fn read_local_oxlint_version(local_bin: &Path) -> Option<String> {
+    let pkg_json = local_bin
+        .parent()?
+        .parent()?
+        .join("oxlint")
+        .join("package.json");
+    let raw = lpm_common::read_text_file_capped(&pkg_json, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+        .ok()?;
+    let val: serde_json::Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(&raw)).ok()?;
+    val.get("version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+fn fallback_oxlint_version_label(configured: Option<&str>) -> String {
+    if let Some(v) = configured {
+        return v.to_string();
+    }
+    lpm_plugin::registry::get_plugin("oxlint").map_or_else(
+        || "standalone".to_string(),
+        lpm_plugin::versions::get_latest_version_sync,
+    )
+}
+
+fn node_oxlint_unsupported_error(req: &OxlintNodeRequirement) -> LpmError {
+    match req {
+        OxlintNodeRequirement::JsPlugins(source_label) => LpmError::Config(format!(
+            "Oxlint config ({source_label}) uses JavaScript plugins (`jsPlugins`), which the standalone native Oxlint binary cannot execute. Install `oxlint` locally (`lpm install -D oxlint`) so Node can run JS plugins, or remove `jsPlugins`."
+        )),
+        OxlintNodeRequirement::JsConfig(source_label) => LpmError::Config(format!(
+            "Oxlint config ({source_label}) is a JavaScript/TypeScript config file, which the standalone native Oxlint binary cannot execute. Install `oxlint` locally (`lpm install -D oxlint`) so Node can load it, or use `.oxlintrc.json`."
+        )),
+        OxlintNodeRequirement::UnreadableConfig(source_label) => LpmError::Config(format!(
+            "Oxlint config ({source_label}) could not be inspected (unreadable, non-UTF-8, or exceeds size limit), so LPM cannot confirm it is safe for the standalone native binary. Install `oxlint` locally (`lpm install -D oxlint`) or fix the config file."
+        )),
+    }
 }
 
 fn oxlint_config_enables_type_aware(dir: &Path) -> bool {
     inspect_oxlint_config(dir).is_some_and(|cfg| cfg.type_aware)
+}
+
+fn oxlint_config_enables_type_aware_with_args(dir: &Path, args: &[String]) -> bool {
+    if let Some(explicit) = oxlint_explicit_config_arg(args) {
+        let path = dir.join(&explicit);
+        let mut visited = HashSet::new();
+        return inspect_oxlint_file_recursive(&path, dir, 0, &mut visited)
+            .is_some_and(|cfg| cfg.type_aware);
+    }
+    oxlint_config_enables_type_aware(dir)
+}
+
+fn should_enable_member_type_aware_with_args(
+    plugin: &str,
+    member_dir: &Path,
+    workspace_root: &Path,
+    args: &[String],
+    cli_type_aware: bool,
+    root_config_type_aware: bool,
+) -> bool {
+    if plugin == "oxlint" && !cli_type_aware && oxlint_explicit_config_arg(args).is_some() {
+        return oxlint_config_enables_type_aware_with_args(member_dir, args);
+    }
+    should_enable_member_type_aware(
+        plugin,
+        member_dir,
+        workspace_root,
+        cli_type_aware,
+        root_config_type_aware,
+    )
 }
 
 fn should_enable_member_type_aware(
@@ -212,14 +1023,15 @@ fn current_platform_has_bundled_tsgolint() -> bool {
 }
 
 fn needs_managed_tsgolint(dir: &Path, boundary: &Path, args: &[String]) -> bool {
-    (lint_args_need_tsgolint(args) || oxlint_config_enables_type_aware(dir))
+    (lint_args_need_tsgolint(args) || oxlint_config_enables_type_aware_with_args(dir, args))
         && !tsgolint_env_is_set()
         && current_platform_has_bundled_tsgolint()
         && !has_local_tsgolint(dir, boundary)
 }
 
 /// Synchronous fast path for single-package `lpm lint` when Oxlint is
-/// already cached locally. Returns `Ok(None)` when async download is needed.
+/// already cached locally. Returns `Ok(None)` when async download or managed
+/// Node runtime setup is needed.
 pub fn try_lint_sync(
     project_dir: &Path,
     args: &[String],
@@ -228,23 +1040,27 @@ pub fn try_lint_sync(
     check_lint_targets_within_focus(project_dir, args)?;
     let start = std::time::Instant::now();
     let version = effective_tool_version(project_dir, "oxlint")?;
+    let boundary = super::tool_runtime::boundary(project_dir)?;
+    if let Some(node_req) = inspect_oxlint_node_requirement_for_dir(project_dir, &boundary, args) {
+        if resolve_local_node_oxlint(project_dir).is_some() {
+            // Defer to async `lint()` so LPM's managed Node runtime is placed on PATH.
+            return Ok(None);
+        }
+        if !json_output {
+            let version_label = fallback_oxlint_version_label(version.as_deref());
+            tools_ui::using_tool("Oxlint", &version_label);
+        }
+        return Err(node_oxlint_unsupported_error(&node_req));
+    }
+
     let Some(bin) = lpm_plugin::try_cached_plugin_sync("oxlint", version.as_deref())? else {
         return Ok(None);
     };
-    let tsgolint_bin = if (lint_args_need_tsgolint(args)
-        || oxlint_config_enables_type_aware(project_dir))
-        && !tsgolint_env_is_set()
-        && current_platform_has_bundled_tsgolint()
-    {
-        let boundary = super::tool_runtime::boundary(project_dir)?;
-        if !has_local_tsgolint(project_dir, &boundary) {
-            let Some((_, path)) = lpm_plugin::try_cached_engine_sync("tsgolint", None)? else {
-                return Ok(None);
-            };
-            Some(path)
-        } else {
-            None
-        }
+    let tsgolint_bin = if needs_managed_tsgolint(project_dir, &boundary, args) {
+        let Some((_, path)) = lpm_plugin::try_cached_engine_sync("tsgolint", None)? else {
+            return Ok(None);
+        };
+        Some(path)
     } else {
         None
     };
@@ -252,84 +1068,178 @@ pub fn try_lint_sync(
     if !json_output {
         let version_label = tools_ui::plugin_version_label(&bin, version.as_deref());
         tools_ui::using_tool("Oxlint", &version_label);
+        if let Some(eslint_cfg) = detect_ignored_eslint_config(project_dir, args) {
+            crate::install_ui::warn_untrusted(&format!(
+                "Ignoring ESLint config ({eslint_cfg}) — `lpm lint` runs Oxlint with default rules when no Oxlint config is present."
+            ));
+        }
     }
 
-    let extra_env: Vec<(&str, &std::ffi::OsStr)> = tsgolint_bin
+    let mut extra_env: Vec<(&str, &std::ffi::OsStr)> = tsgolint_bin
         .as_deref()
         .map(|path| (OXLINT_TSGOLINT_PATH_ENV, path.as_os_str()))
         .into_iter()
         .collect();
     let signals = lpm_runner::execution::ExecutionSignals::new()?;
-    let stdio = if json_output {
-        StdioMode::Capture
-    } else {
-        StdioMode::Inherit
-    };
-    let outcome = run_tool_binary_sync(&bin, args, project_dir, &extra_env, stdio, &signals);
+    let passthrough = oxlint_args_skip_config_checks(args) || oxlint_args_use_machine_format(args);
+
     if json_output {
+        let outcome = run_tool_binary_sync(
+            &bin,
+            args,
+            project_dir,
+            &extra_env,
+            StdioMode::Capture,
+            &signals,
+        );
         finish_single_tool(project_dir, outcome, start.elapsed(), &signals)?;
         return Ok(Some(()));
     }
-    if outcome.success() {
-        tools_ui::done_lint(start.elapsed());
+
+    if passthrough {
+        let outcome = run_tool_binary_sync(
+            &bin,
+            args,
+            project_dir,
+            &extra_env,
+            StdioMode::Inherit,
+            &signals,
+        );
+        finish_tool_outcome("lint", outcome, false)?;
+        return Ok(Some(()));
     }
-    finish_tool_outcome("lint", outcome, json_output)?;
+
+    if should_force_oxlint_color(false, args) {
+        extra_env.push(("FORCE_COLOR", std::ffi::OsStr::new("1")));
+    }
+    let counter = Arc::new(std::sync::Mutex::new(OxlintWarningCounter::default()));
+    let counter_cb = Arc::clone(&counter);
+    let command = build_tool_binary_command(&bin, args, project_dir, &extra_env);
+    let outcome = process::run_streaming_tee_sync(command, &signals, move |line| {
+        if let Ok(mut guard) = counter_cb.lock() {
+            guard.observe_line(line);
+        }
+    });
+    signals.check()?;
+    if outcome.success() {
+        let warnings = counter.lock().map_or(0, |guard| guard.total());
+        tools_ui::done_lint_with_warnings(start.elapsed(), warnings);
+    }
+    finish_tool_outcome("lint", outcome, false)?;
     Ok(Some(()))
 }
 
-/// Run `lpm lint` — delegates to oxlint via plugin system.
+/// Run `lpm lint` — delegates to oxlint via plugin system (or local Node oxlint
+/// when `jsPlugins` or a JS/TS config file is used).
 pub async fn lint(project_dir: &Path, args: &[String], json_output: bool) -> Result<(), LpmError> {
     check_lint_targets_within_focus(project_dir, args)?;
     let start = std::time::Instant::now();
     let version = effective_tool_version(project_dir, "oxlint")?;
-    let need_tsgolint = if (lint_args_need_tsgolint(args)
-        || oxlint_config_enables_type_aware(project_dir))
-        && !tsgolint_env_is_set()
+    let boundary = super::tool_runtime::boundary(project_dir)?;
+
+    let need_tsgolint = needs_managed_tsgolint(project_dir, &boundary, args);
+    let (local_runtime_hint, managed_bin, version_label, tsgolint_bin) = if let Some(node_req) =
+        inspect_oxlint_node_requirement_for_dir(project_dir, &boundary, args)
     {
-        let boundary = super::tool_runtime::boundary(project_dir)?;
-        needs_managed_tsgolint(project_dir, &boundary, args)
+        match resolve_local_node_oxlint(project_dir) {
+            Some(local_bin) => {
+                let hint = super::run::ensure_runtime_bounded(project_dir, &boundary).await?;
+                let tsgolint_bin = if need_tsgolint {
+                    Some(lpm_plugin::ensure_engine("tsgolint", None, json_output).await?)
+                } else {
+                    None
+                };
+                let label =
+                    read_local_oxlint_version(&local_bin).unwrap_or_else(|| "local".to_string());
+                (Some(hint), None, label, tsgolint_bin)
+            }
+            None => {
+                if !json_output {
+                    let label = fallback_oxlint_version_label(version.as_deref());
+                    tools_ui::using_tool("Oxlint", &label);
+                }
+                return Err(node_oxlint_unsupported_error(&node_req));
+            }
+        }
     } else {
-        false
-    };
-    let bin = lpm_plugin::ensure_plugin("oxlint", version.as_deref(), json_output).await?;
-    let tsgolint_bin = if need_tsgolint {
-        Some(lpm_plugin::ensure_engine("tsgolint", None, json_output).await?)
-    } else {
-        None
+        let bin = lpm_plugin::ensure_plugin("oxlint", version.as_deref(), json_output).await?;
+        let tsgolint_bin = if need_tsgolint {
+            Some(lpm_plugin::ensure_engine("tsgolint", None, json_output).await?)
+        } else {
+            None
+        };
+        let label = tools_ui::plugin_version_label(&bin, version.as_deref());
+        (None, Some(bin), label, tsgolint_bin)
     };
 
     if !json_output {
-        let version_label = tools_ui::plugin_version_label(&bin, version.as_deref());
         tools_ui::using_tool("Oxlint", &version_label);
+        if let Some(eslint_cfg) = detect_ignored_eslint_config(project_dir, args) {
+            crate::install_ui::warn_untrusted(&format!(
+                "Ignoring ESLint config ({eslint_cfg}) — `lpm lint` runs Oxlint with default rules when no Oxlint config is present."
+            ));
+        }
     }
 
-    let extra_env: Vec<(&str, &std::ffi::OsStr)> = tsgolint_bin
+    let mut extra_env: Vec<(&str, &std::ffi::OsStr)> = tsgolint_bin
         .as_deref()
         .map(|path| (OXLINT_TSGOLINT_PATH_ENV, path.as_os_str()))
         .into_iter()
         .collect();
     let signals = Arc::new(lpm_runner::execution::ExecutionSignals::new()?);
-    let stdio = if json_output {
-        StdioMode::Capture
-    } else {
-        StdioMode::Inherit
+    let passthrough = oxlint_args_skip_config_checks(args) || oxlint_args_use_machine_format(args);
+
+    let build_lint_cmd = |env: &[(&str, &std::ffi::OsStr)]| -> Result<Command, LpmError> {
+        if let Some(hint) = local_runtime_hint.as_ref() {
+            let mut cmd = lpm_runner::script::build_local_tool_command_bounded(
+                project_dir,
+                &boundary,
+                "oxlint",
+                args,
+                hint,
+            )?;
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+            Ok(cmd)
+        } else {
+            let bin = managed_bin
+                .as_deref()
+                .ok_or_else(|| LpmError::Internal("managed oxlint binary missing".into()))?;
+            Ok(build_tool_binary_command(bin, args, project_dir, env))
+        }
     };
-    let outcome = run_tool_binary(
-        &bin,
-        args,
-        project_dir,
-        &extra_env,
-        stdio,
-        Arc::clone(&signals),
-    )
-    .await?;
+
     if json_output {
+        let command = build_lint_cmd(&extra_env)?;
+        let outcome = process::run(command, StdioMode::Capture, Arc::clone(&signals)).await;
         return finish_single_tool(project_dir, outcome, start.elapsed(), &signals);
     }
-    if outcome.success() && !json_output {
-        tools_ui::done_lint(start.elapsed());
+
+    if passthrough {
+        let command = build_lint_cmd(&extra_env)?;
+        let outcome = process::run(command, StdioMode::Inherit, Arc::clone(&signals)).await;
+        return finish_tool_outcome("lint", outcome, false);
     }
-    finish_tool_outcome("lint", outcome, json_output)
+
+    if should_force_oxlint_color(false, args) {
+        extra_env.push(("FORCE_COLOR", std::ffi::OsStr::new("1")));
+    }
+    let counter = Arc::new(std::sync::Mutex::new(OxlintWarningCounter::default()));
+    let counter_cb = Arc::clone(&counter);
+    let command = build_lint_cmd(&extra_env)?;
+    let outcome = process::run_streaming_tee(command, Arc::clone(&signals), move |line| {
+        if let Ok(mut guard) = counter_cb.lock() {
+            guard.observe_line(line);
+        }
+    })
+    .await;
+    signals.check()?;
+    if outcome.success() {
+        let warnings = counter.lock().map_or(0, |guard| guard.total());
+        tools_ui::done_lint_with_warnings(start.elapsed(), warnings);
+    }
+    finish_tool_outcome("lint", outcome, false)
 }
 
 fn collect_positional_paths_skipping_value_flags(
@@ -371,8 +1281,12 @@ const OXLINT_VALUE_FLAGS: &[&str] = &[
     "--format",
     "--threads",
     "--max-warnings",
-    "--import-plugin",
-    "--js-plugins",
+    "-A",
+    "--allow",
+    "-W",
+    "--warn",
+    "-D",
+    "--deny",
 ];
 
 fn check_fmt_targets_within_focus(project_dir: &Path, args: &[String]) -> Result<(), LpmError> {
@@ -965,7 +1879,7 @@ fn detect_bench_runner(project_dir: &Path) -> Result<DetectedRunner, LpmError> {
     let pkg = lpm_workspace::read_package_json(&pkg_json_path)
         .map_err(|e| LpmError::Workspace(format!("{e}")))?;
 
-    detect_bench_runner_from_package(&pkg)
+    detect_bench_runner_for_project(project_dir, &pkg)
 }
 
 /// Synchronous fast path for single-package `lpm test` / `lpm bench`.
@@ -1009,11 +1923,17 @@ pub fn try_single_test_or_bench_sync(
     let boundary = runner_boundary(&project_dir)?;
     let runner = match tool {
         RunnerTool::Test => detect_test_runner_for_project(&project_dir, &boundary, &package),
-        RunnerTool::Bench => detect_bench_runner_from_package(&package),
+        RunnerTool::Bench => detect_bench_runner_for_project(&project_dir, &package),
     }?;
-    if json_output && runner_implies_watch(&runner, args) {
+    if json_output
+        && runner_implies_watch_for_context(
+            &runner,
+            args,
+            runner_uses_legacy_vitest(&runner, &project_dir, &boundary),
+        )
+    {
         let message = format!(
-            "--watch cannot be combined with --json for lpm {}",
+            "--watch cannot be combined with --json for lpm {} (if a package script starts Vitest in watch mode, pass `-- --run`, use `vitest run`, or set `CI=1`)",
             tool.label()
         );
         return Err(LpmError::Usage {
@@ -1120,13 +2040,19 @@ async fn run_single_runner(
     let boundary = runner_boundary(project_dir)?;
     let runner = match tool {
         RunnerTool::Test => detect_test_runner_for_project(project_dir, &boundary, &package),
-        RunnerTool::Bench => detect_bench_runner_from_package(&package),
+        RunnerTool::Bench => detect_bench_runner_for_project(project_dir, &package),
     }?;
     // A watcher never finishes, and `--json` output only comes once the run
     // does, so the command would sit silent until interrupted.
-    if json_output && runner_implies_watch(&runner, args) {
+    if json_output
+        && runner_implies_watch_for_context(
+            &runner,
+            args,
+            runner_uses_legacy_vitest(&runner, project_dir, &boundary),
+        )
+    {
         let message = format!(
-            "--watch cannot be combined with --json for lpm {}",
+            "--watch cannot be combined with --json for lpm {} (if a package script starts Vitest in watch mode, pass `-- --run`, use `vitest run`, or set `CI=1`)",
             tool.label()
         );
         return Err(LpmError::Usage {
@@ -1261,12 +2187,548 @@ fn detect_test_runner_for_project(
     detect_test_runner_for_project_with_root_hint(project_dir, boundary, package, None)
 }
 
+const LPM_TEST_SCRIPT_ACTIVE_ENV: &str = "LPM_INTERNAL_TEST_SCRIPT_ACTIVE";
+const LPM_BENCH_SCRIPT_ACTIVE_ENV: &str = "LPM_INTERNAL_BENCH_SCRIPT_ACTIVE";
+
+fn script_recursion_env_var(script_name: &str) -> Option<&'static str> {
+    match script_name {
+        "test" => Some(LPM_TEST_SCRIPT_ACTIVE_ENV),
+        "bench" => Some(LPM_BENCH_SCRIPT_ACTIVE_ENV),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for pair in pairs {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+fn parse_script_recursion_dirs(raw: &std::ffi::OsStr) -> Vec<PathBuf> {
+    if let Some(text) = raw.to_str() {
+        #[cfg(unix)]
+        if let Some(hex_json) = text.strip_prefix("hex:")
+            && let Ok(entries) = serde_json::from_str::<Vec<String>>(hex_json)
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            return entries
+                .into_iter()
+                .filter_map(|hex| decode_hex_bytes(&hex))
+                .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+                .collect();
+        }
+        #[cfg(windows)]
+        if let Some(wide_json) = text.strip_prefix("wide:")
+            && let Ok(entries) = serde_json::from_str::<Vec<Vec<u16>>>(wide_json)
+        {
+            use std::os::windows::ffi::OsStringExt as _;
+            return entries
+                .into_iter()
+                .map(|units| PathBuf::from(std::ffi::OsString::from_wide(&units)))
+                .collect();
+        }
+        if let Ok(entries) = serde_json::from_str::<Vec<String>>(text) {
+            return entries.into_iter().map(PathBuf::from).collect();
+        }
+    }
+    std::env::split_paths(raw).collect()
+}
+
+fn script_recursion_active_for_dir(project_dir: &Path, subcommand: &str) -> bool {
+    let Some(var) = script_recursion_env_var(subcommand) else {
+        return false;
+    };
+    let Some(raw) = std::env::var_os(var) else {
+        return false;
+    };
+    let target = canonical_or_normalized_dir(project_dir);
+    parse_script_recursion_dirs(&raw)
+        .into_iter()
+        .any(|entry| canonical_or_normalized_dir(&entry) == target)
+}
+
+fn append_script_recursion_env_value(project_dir: &Path, var: &str) -> Option<std::ffi::OsString> {
+    let canonical = canonical_or_normalized_dir(project_dir);
+    let mut paths: Vec<PathBuf> = std::env::var_os(var)
+        .map(|raw| parse_script_recursion_dirs(&raw))
+        .unwrap_or_default();
+    if !paths.iter().any(|p| p == &canonical) {
+        paths.push(canonical);
+    }
+    // Raw-unit JSON encoding is lossless for paths containing `:`, `;`, or
+    // non-UTF-8 bytes (Unix) / unpaired UTF-16 surrogates (Windows).
+    #[cfg(unix)]
+    {
+        use std::fmt::Write as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        let encoded: Vec<String> = paths
+            .into_iter()
+            .map(|p| {
+                let bytes = p.as_os_str().as_bytes();
+                let mut hex = String::with_capacity(bytes.len() * 2);
+                for b in bytes {
+                    let _ = write!(&mut hex, "{b:02x}");
+                }
+                hex
+            })
+            .collect();
+        serde_json::to_string(&encoded)
+            .ok()
+            .map(|json| std::ffi::OsString::from(format!("hex:{json}")))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        let encoded: Vec<Vec<u16>> = paths
+            .into_iter()
+            .map(|p| p.as_os_str().encode_wide().collect())
+            .collect();
+        serde_json::to_string(&encoded)
+            .ok()
+            .map(|json| std::ffi::OsString::from(format!("wide:{json}")))
+    }
+}
+
+/// Split a shell command string into top-level command segments separated by
+/// unquoted `&&`, `||`, `;`, or `|`, preserving basic quote/escape grouping.
+fn split_script_segments(command: &str) -> Vec<Vec<String>> {
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut cur_seg: Vec<String> = Vec::new();
+    let mut cur_tok = String::new();
+    let mut chars = command.chars().peekable();
+    let mut quote: Option<char> = None;
+
+    let flush_tok = |seg: &mut Vec<String>, tok: &mut String| {
+        if !tok.is_empty() {
+            seg.push(std::mem::take(tok));
+        }
+    };
+    let flush_seg = |segs: &mut Vec<Vec<String>>, seg: &mut Vec<String>, tok: &mut String| {
+        flush_tok(seg, tok);
+        if !seg.is_empty() {
+            segs.push(std::mem::take(seg));
+        }
+    };
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == '\\' && q == '"' {
+                if let Some(next) = chars.next() {
+                    cur_tok.push(next);
+                }
+            } else if ch == q {
+                quote = None;
+            } else {
+                cur_tok.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    cur_tok.push(next);
+                }
+            }
+            ';' => flush_seg(&mut segments, &mut cur_seg, &mut cur_tok),
+            '&' if chars.peek() == Some(&'&') => {
+                chars.next();
+                flush_seg(&mut segments, &mut cur_seg, &mut cur_tok);
+            }
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                flush_seg(&mut segments, &mut cur_seg, &mut cur_tok);
+            }
+            c if c.is_whitespace() => flush_tok(&mut cur_seg, &mut cur_tok),
+            other => cur_tok.push(other),
+        }
+    }
+    flush_seg(&mut segments, &mut cur_seg, &mut cur_tok);
+    segments
+}
+
+fn is_env_assignment_token(tok: &str) -> bool {
+    let Some((name, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !name.as_bytes()[0].is_ascii_digit()
+}
+
+fn unwrap_segment_command(tokens: &[String]) -> (bool, Option<(&str, &[String])>) {
+    let mut idx = 0usize;
+    let mut sets_ci = false;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if is_env_assignment_token(tok) {
+            if let Some((k, v)) = tok.split_once('=')
+                && k == "CI"
+                && !matches!(v, "" | "0" | "false")
+            {
+                sets_ci = true;
+            }
+            idx += 1;
+            continue;
+        }
+        let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+        let lower = base.to_ascii_lowercase();
+        match lower.as_str() {
+            "cross-env" | "cross-env.cmd" | "env" => {
+                idx += 1;
+                while idx < tokens.len() && is_env_assignment_token(&tokens[idx]) {
+                    if let Some((k, v)) = tokens[idx].split_once('=')
+                        && k == "CI"
+                        && !matches!(v, "" | "0" | "false")
+                    {
+                        sets_ci = true;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+            "npx" | "pnpx" | "bunx" | "exec" | "time" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    idx += 1;
+                }
+                continue;
+            }
+            _ => return (sets_ci, Some((base, &tokens[idx + 1..]))),
+        }
+    }
+    (sets_ci, None)
+}
+
+/// Statically detect ONLY trivial bare self-recursion like `"test": "lpm test"`
+/// (or `"lpm --verbose test"`) targeting the same package. Monorepo workspace
+/// dispatch scripts (`"lpm test --all"`, `"lpm test --filter a"`,
+/// `"lpm test --affected"`, or `"cd packages/a && lpm test"`) are preserved,
+/// while indirect or compound loops are broken at runtime via
+/// `LPM_INTERNAL_TEST_SCRIPT_ACTIVE` / `LPM_INTERNAL_BENCH_SCRIPT_ACTIVE`.
+fn script_is_trivial_lpm_self_recursion(command: &str, subcommand: &str) -> bool {
+    let segments = split_script_segments(command);
+    if segments.len() != 1 {
+        return false;
+    }
+    let (_, Some((base, rest))) = unwrap_segment_command(&segments[0]) else {
+        return false;
+    };
+    let lower = base.to_ascii_lowercase();
+    if !matches!(lower.as_str(), "lpm" | "lpm-rs" | "lpm.exe" | "lpm-rs.exe") {
+        return false;
+    }
+    let mut rest_iter = rest.iter();
+    let mut found_subcommand = false;
+    for arg in rest_iter.by_ref() {
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        if arg == subcommand {
+            found_subcommand = true;
+            break;
+        }
+        return false;
+    }
+    if !found_subcommand {
+        return false;
+    }
+    // Workspace selection flags target members rather than recursing on self.
+    !rest_iter.any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--all" | "--affected" | "--filter" | "--filter-prod"
+        ) || arg.starts_with("--filter=")
+            || arg.starts_with("--filter-prod=")
+    })
+}
+
+fn is_ambient_ci_env() -> bool {
+    std::env::var("CI").is_ok_and(|v| {
+        let trimmed = v.trim();
+        !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+    })
+}
+
+const VITEST_VALUE_FLAGS: &[&str] = &[
+    "-c",
+    "--config",
+    "-r",
+    "--root",
+    "--dir",
+    "--project",
+    "--mode",
+    "--environment",
+    "--reporter",
+    "--outputFile",
+    "--pool",
+    "--sequence",
+    "--maxWorkers",
+    "--minWorkers",
+    "--testTimeout",
+    "--hookTimeout",
+    "--bail",
+    "--shard",
+    "--retry",
+    "--testNamePattern",
+    "-t",
+];
+
+fn vitest_first_positional(args: &[String]) -> Option<&str> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if VITEST_VALUE_FLAGS.contains(&arg.as_str()) {
+            let _ = iter.next();
+            continue;
+        }
+        if matches!(arg.as_str(), "--watch" | "-w") {
+            if let Some(next) = iter.clone().next()
+                && (next.eq_ignore_ascii_case("true") || next.eq_ignore_ascii_case("false"))
+            {
+                let _ = iter.next();
+            }
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return Some(arg.as_str());
+    }
+    None
+}
+
+/// Vitest versions before 3.1.2 ignore `stdin.isTTY` and watch unless `CI` is
+/// truthy or `--run`/`run` is passed. Vitest >= 3.1.2 checks `!isCI && process.stdin.isTTY`.
+fn vitest_installed_ignores_null_stdin(project_dir: &Path, boundary: &Path) -> bool {
+    let canonical_boundary = canonical_or_normalized_dir(boundary);
+    let canonical_dir = canonical_or_normalized_dir(project_dir);
+    for dir in canonical_dir.ancestors() {
+        let pkg_path = dir.join("node_modules/vitest/package.json");
+        if let Ok(raw) =
+            lpm_common::read_text_file_capped(&pkg_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+            && let Ok(val) =
+                serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&raw))
+            && let Some(ver) = val.get("version").and_then(serde_json::Value::as_str)
+            && let Some(core) = ver.split(['-', '+']).next()
+        {
+            let mut parts = core.split('.');
+            if let Some(major) = parts.next().and_then(|p| p.parse::<u64>().ok()) {
+                let minor = parts
+                    .next()
+                    .and_then(|p| p.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let patch = parts
+                    .next()
+                    .and_then(|p| p.parse::<u64>().ok())
+                    .unwrap_or(0);
+                return (major, minor, patch) < (3, 1, 2);
+            }
+        }
+        if dir == canonical_boundary {
+            break;
+        }
+    }
+    false
+}
+
+fn runner_uses_legacy_vitest(runner: &DetectedRunner, project_dir: &Path, boundary: &Path) -> bool {
+    let RunnerInvocation::PackageScript { command, .. } = &runner.invocation else {
+        return false;
+    };
+    command.to_ascii_lowercase().contains("vitest")
+        && vitest_installed_ignores_null_stdin(project_dir, boundary)
+}
+
+fn vitest_args_have_run_or_info(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| matches!(arg.as_str(), "--run" | "--version" | "-v" | "--help" | "-h"))
+}
+
+fn vitest_args_explicit_no_watch_or_info(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg.as_str(),
+            "--no-watch" | "--watch=false" | "-w=false" | "--version" | "-v" | "--help" | "-h"
+        ) {
+            return true;
+        }
+        if matches!(arg.as_str(), "--watch" | "-w")
+            && iter.clone().next().is_some_and(|next| next == "false")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn vitest_args_disable_watch(args: &[String]) -> bool {
+    vitest_args_explicit_no_watch_or_info(args) || vitest_args_have_run_or_info(args)
+}
+
+fn script_command_implies_watch_with_context(
+    command: &str,
+    forwarded_args: &[String],
+    interactive_stdin: bool,
+    ambient_ci: bool,
+) -> bool {
+    let segments = split_script_segments(command);
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        let (sets_ci, Some((base, seg_args))) = unwrap_segment_command(segment) else {
+            continue;
+        };
+        // Forwarded CLI arguments are appended by the shell only to the final command.
+        // Direct runners treat args after `--` as operands, whereas package managers
+        // (`npm run unit --`) consume `--` and forward subsequent flags to the script.
+        let is_last_segment = seg_idx + 1 == segments.len();
+        let seg_has_terminator = seg_args.iter().any(|arg| arg == "--");
+        let seg_forwarded: &[String] = if is_last_segment && !seg_has_terminator {
+            forwarded_args
+        } else {
+            &[]
+        };
+        let pm_forwarded: &[String] = if is_last_segment { forwarded_args } else { &[] };
+        let lower = base.to_ascii_lowercase();
+        let norm = lower
+            .strip_suffix(".cmd")
+            .or_else(|| lower.strip_suffix(".exe"))
+            .unwrap_or(&lower);
+        match norm {
+            "vitest" => {
+                // Forwarded positionals are Vitest subcommands only when the script
+                // segment itself has no positional; otherwise they are file filters.
+                let seg_subcmd = vitest_first_positional(seg_args);
+                let effective_subcmd =
+                    seg_subcmd.or_else(|| vitest_first_positional(seg_forwarded));
+                // Vitest's `run` action sets `options.run = !options.watch`, so
+                // `vitest run --watch` still watches even when `--run` is passed.
+                if matches!(effective_subcmd, Some("run"))
+                    && (vitest_implies_watch(seg_args) || vitest_implies_watch(seg_forwarded))
+                    && !vitest_args_explicit_no_watch_or_info(seg_forwarded)
+                {
+                    return true;
+                }
+                // `--run`, `--help`, and `--version` override `vitest watch`/`dev`
+                // and `--watch` alike.
+                if vitest_args_have_run_or_info(seg_forwarded) {
+                    continue;
+                }
+                if matches!(effective_subcmd, Some("watch" | "dev")) {
+                    if vitest_args_have_run_or_info(seg_args) {
+                        continue;
+                    }
+                    return true;
+                }
+                if vitest_implies_watch(seg_forwarded) {
+                    return true;
+                }
+                if vitest_args_disable_watch(seg_forwarded) {
+                    continue;
+                }
+                if vitest_implies_watch(seg_args) && !vitest_args_have_run_or_info(seg_args) {
+                    return true;
+                }
+                let explicit_no_watch = vitest_args_disable_watch(seg_args);
+                let is_oneshot_subcmd =
+                    matches!(effective_subcmd, Some("run" | "typecheck" | "list"));
+                // Bare `vitest` (and `vitest bench` / `vitest related`) only watches
+                // when stdin is an interactive TTY (or legacy Vitest < 3.1.2) and CI is not active.
+                if interactive_stdin
+                    && !sets_ci
+                    && !ambient_ci
+                    && !explicit_no_watch
+                    && !is_oneshot_subcmd
+                {
+                    return true;
+                }
+            }
+            "jest" => {
+                // In Jest `-w` is `--maxWorkers`, NOT `--watch`.
+                if enabled_watch_option(seg_args, &["--watch", "--watchAll"])
+                    || enabled_watch_option(seg_forwarded, &["--watch", "--watchAll"])
+                {
+                    return true;
+                }
+            }
+            "node" => {
+                if node_test_implies_watch(seg_args) || node_test_implies_watch(seg_forwarded) {
+                    return true;
+                }
+            }
+            "mocha" => {
+                if args_imply_watch(seg_args) || args_imply_watch(seg_forwarded) {
+                    return true;
+                }
+            }
+            "npm" | "pnpm" | "yarn" | "lpm" | "lpm-rs" => {
+                // Package manager `-w` means workspace/root, never watch.
+                // Check both PM-level flags and script-forwarded flags after `--`
+                // (e.g. `npm run unit -- --watch`).
+                let after_sep: &[String] = seg_args
+                    .iter()
+                    .position(|a| a == "--")
+                    .map_or(&[], |idx| &seg_args[idx + 1..]);
+                if enabled_watch_option(seg_args, &["--watch", "--watchAll"])
+                    || enabled_watch_option(after_sep, &["--watch", "--watchAll"])
+                    || enabled_watch_option(pm_forwarded, &["--watch", "--watchAll"])
+                {
+                    return true;
+                }
+            }
+            _ => {
+                if enabled_watch_option(seg_args, &["--watch", "--watchAll"])
+                    || enabled_watch_option(seg_forwarded, &["--watch", "--watchAll"])
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn detect_test_runner_for_project_with_root_hint(
     project_dir: &Path,
     boundary: &Path,
     package: &lpm_workspace::PackageJson,
     root_bun_hint: Option<bool>,
 ) -> Result<DetectedRunner, LpmError> {
+    if let Some(script_cmd) = package.scripts.get("test")
+        && !script_cmd.trim().is_empty()
+        && !super::verify::is_npm_placeholder_test_script(script_cmd)
+        && !script_recursion_active_for_dir(project_dir, "test")
+        && !script_is_trivial_lpm_self_recursion(script_cmd, "test")
+    {
+        return Ok(DetectedRunner {
+            label: "scripts.test",
+            invocation: RunnerInvocation::PackageScript {
+                name: "test".into(),
+                command: script_cmd.clone(),
+            },
+        });
+    }
     for (name, base_args) in [
         ("vitest", vec!["run".to_string()]),
         ("jest", Vec::new()),
@@ -1278,12 +2740,6 @@ fn detect_test_runner_for_project_with_root_hint(
                 invocation: RunnerInvocation::LocalBin { name, base_args },
             });
         }
-    }
-    if package.scripts.contains_key("test") {
-        return Ok(DetectedRunner {
-            label: "scripts.test",
-            invocation: RunnerInvocation::PackageScript("test".into()),
-        });
     }
     // Check explicit `bun:test` / `node:test` imports before ambient runtime hints so
     // a `node:test` suite in a dual-runtime repo is never hijacked into `bun test`.
@@ -1589,9 +3045,23 @@ fn scan_builtin_test_imports(project_dir: &Path) -> Option<BuiltinTestImport> {
     saw_node_test.then_some(BuiltinTestImport::Node)
 }
 
-fn detect_bench_runner_from_package(
+fn detect_bench_runner_for_project(
+    project_dir: &Path,
     package: &lpm_workspace::PackageJson,
 ) -> Result<DetectedRunner, LpmError> {
+    if let Some(script_cmd) = package.scripts.get("bench")
+        && !script_cmd.trim().is_empty()
+        && !script_recursion_active_for_dir(project_dir, "bench")
+        && !script_is_trivial_lpm_self_recursion(script_cmd, "bench")
+    {
+        return Ok(DetectedRunner {
+            label: "scripts.bench",
+            invocation: RunnerInvocation::PackageScript {
+                name: "bench".into(),
+                command: script_cmd.clone(),
+            },
+        });
+    }
     if package.dependencies.contains_key("vitest")
         || package.dev_dependencies.contains_key("vitest")
     {
@@ -1601,12 +3071,6 @@ fn detect_bench_runner_from_package(
                 name: "vitest",
                 base_args: vec!["bench".to_string(), "--run".to_string()],
             },
-        });
-    }
-    if package.scripts.contains_key("bench") {
-        return Ok(DetectedRunner {
-            label: "scripts.bench",
-            invocation: RunnerInvocation::PackageScript("bench".into()),
         });
     }
     Err(LpmError::NotFound(
@@ -1739,6 +3203,31 @@ fn execute_runner(
     signals: &lpm_runner::execution::ExecutionSignals,
     stage: lpm_env::EnvStage,
 ) -> Result<ToolOutcome, LpmError> {
+    execute_runner_with_stdin(
+        project_dir,
+        boundary,
+        runner,
+        forwarded_args,
+        stdio,
+        false,
+        runtime_hint,
+        signals,
+        stage,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn execute_runner_with_stdin(
+    project_dir: &Path,
+    boundary: &Path,
+    runner: &DetectedRunner,
+    forwarded_args: &[String],
+    stdio: StdioMode,
+    null_stdin: bool,
+    runtime_hint: &lpm_runner::bin_path::ManagedRuntimeHint,
+    signals: &lpm_runner::execution::ExecutionSignals,
+    stage: lpm_env::EnvStage,
+) -> Result<ToolOutcome, LpmError> {
     signals.check().and_then(|()| match &runner.invocation {
         RunnerInvocation::LocalBin { name, base_args } => execute_local_runner(
             project_dir,
@@ -1747,6 +3236,7 @@ fn execute_runner(
             base_args,
             forwarded_args,
             stdio,
+            null_stdin,
             runtime_hint,
             signals,
             stage,
@@ -1758,16 +3248,18 @@ fn execute_runner(
             base_args,
             forwarded_args,
             stdio,
+            null_stdin,
             runtime_hint,
             signals,
             stage,
         ),
-        RunnerInvocation::PackageScript(script) => execute_package_script(
+        RunnerInvocation::PackageScript { name: script, .. } => execute_package_script(
             project_dir,
             boundary,
             script,
             forwarded_args,
             stdio,
+            null_stdin,
             runtime_hint,
             signals,
         ),
@@ -1782,6 +3274,7 @@ fn execute_runtime_runner(
     base_args: &[String],
     forwarded_args: &[String],
     stdio: StdioMode,
+    null_stdin: bool,
     runtime_hint: &lpm_runner::bin_path::ManagedRuntimeHint,
     signals: &lpm_runner::execution::ExecutionSignals,
     stage: lpm_env::EnvStage,
@@ -1807,7 +3300,7 @@ fn execute_runtime_runner(
     let mut outcome = ToolOutcome::default();
     match stdio {
         StdioMode::Inherit => {
-            let status = signals.run(&mut command)?;
+            let status = signals.run_with_arg0_and_stdin(&mut command, None, null_stdin)?;
             outcome.exit_code = Some(lpm_runner::shell::exit_code(&status));
         }
         StdioMode::Capture => {
@@ -1830,6 +3323,7 @@ fn execute_local_runner(
     base_args: &[String],
     forwarded_args: &[String],
     stdio: StdioMode,
+    null_stdin: bool,
     runtime_hint: &lpm_runner::bin_path::ManagedRuntimeHint,
     signals: &lpm_runner::execution::ExecutionSignals,
     stage: lpm_env::EnvStage,
@@ -1854,7 +3348,7 @@ fn execute_local_runner(
     let mut outcome = ToolOutcome::default();
     match stdio {
         StdioMode::Inherit => {
-            let status = signals.run(&mut command)?;
+            let status = signals.run_with_arg0_and_stdin(&mut command, None, null_stdin)?;
             outcome.exit_code = Some(lpm_runner::shell::exit_code(&status));
         }
         StdioMode::Capture => {
@@ -1882,16 +3376,25 @@ fn local_runner_args(name: &str, base_args: &[String], forwarded_args: &[String]
     args
 }
 
+#[expect(clippy::too_many_arguments)]
 fn execute_package_script(
     project_dir: &Path,
     boundary: &Path,
     script: &str,
     forwarded_args: &[String],
     stdio: StdioMode,
+    null_stdin: bool,
     runtime_hint: &lpm_runner::bin_path::ManagedRuntimeHint,
     signals: &lpm_runner::execution::ExecutionSignals,
 ) -> Result<ToolOutcome, LpmError> {
-    let output = lpm_runner::script::run_package_script_bounded(
+    let recursion_marker = script_recursion_env_var(script)
+        .and_then(|var| append_script_recursion_env_value(project_dir, var).map(|val| (var, val)));
+    let extra_env: Vec<(&str, &std::ffi::OsStr)> = recursion_marker
+        .as_ref()
+        .map(|(k, v)| (*k, v.as_os_str()))
+        .into_iter()
+        .collect();
+    let output = lpm_runner::script::run_package_script_bounded_with_env_and_stdin(
         project_dir,
         boundary,
         script,
@@ -1899,6 +3402,8 @@ fn execute_package_script(
         runtime_hint,
         signals,
         stdio == StdioMode::Capture,
+        null_stdin,
+        &extra_env,
     )?;
     Ok(ToolOutcome {
         exit_code: Some(0),
@@ -2014,12 +3519,28 @@ async fn run_tool_binary(
 
 /// Returns `true` if the forwarded args contain a watch-mode opt-in.
 fn enabled_watch_option(args: &[String], flags: &[&str]) -> bool {
-    args.iter()
-        .take_while(|arg| arg.as_str() != "--")
-        .any(|arg| {
-            let (key, value) = arg.split_once('=').unwrap_or((arg.as_str(), "true"));
-            flags.contains(&key) && value != "false"
-        })
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if let Some((key, value)) = arg.split_once('=') {
+            // CLI boolean parsers (cac/yargs/vitest) only treat exact lowercase
+            // `"false"` as falsy; `--watch=FALSE` still enables watch mode.
+            if flags.contains(&key) && value != "false" {
+                return true;
+            }
+            continue;
+        }
+        if flags.contains(&arg.as_str()) {
+            let next_is_false = iter.clone().next().is_some_and(|next| next == "false");
+            if !next_is_false {
+                return true;
+            }
+            let _ = iter.next();
+        }
+    }
+    false
 }
 
 fn args_imply_watch(args: &[String]) -> bool {
@@ -2035,7 +3556,13 @@ fn vitest_implies_watch(args: &[String]) -> bool {
                 let Some(short) = arg.strip_prefix('-').filter(|arg| !arg.starts_with('-')) else {
                     return false;
                 };
-                let (flags, value) = short.split_once('=').unwrap_or((short, "true"));
+                // Standalone `-w` (including `-w false`) is handled by `args_imply_watch`;
+                // here we only check bundled short flags (`-wp`) and `-w=<val>`.
+                let (flags, value) = match short.split_once('=') {
+                    Some(pair) => pair,
+                    None if short.len() > 1 => (short, "true"),
+                    None => return false,
+                };
                 flags.char_indices().any(|(index, flag)| {
                     flag == 'w' && (index + 1 < flags.len() || value != "false")
                 })
@@ -2052,16 +3579,33 @@ fn node_test_implies_watch(args: &[String]) -> bool {
         })
 }
 
-fn runner_implies_watch(runner: &DetectedRunner, args: &[String]) -> bool {
+fn runner_implies_watch_for_context(
+    runner: &DetectedRunner,
+    args: &[String],
+    interactive_stdin: bool,
+) -> bool {
     match &runner.invocation {
         RunnerInvocation::LocalBin { name: "vitest", .. } => vitest_implies_watch(args),
         RunnerInvocation::LocalBin { name: "jest", .. } => {
             enabled_watch_option(args, &["--watch", "--watchAll"])
         }
+        RunnerInvocation::LocalBin { .. } => args_imply_watch(args),
         RunnerInvocation::RuntimeBin { name: "node", .. } => node_test_implies_watch(args),
         RunnerInvocation::RuntimeBin { .. } => enabled_watch_option(args, &["--watch"]),
-        _ => args_imply_watch(args),
+        RunnerInvocation::PackageScript { command, .. } => {
+            script_command_implies_watch_with_context(
+                command,
+                args,
+                interactive_stdin,
+                is_ambient_ci_env(),
+            )
+        }
     }
+}
+
+#[cfg(test)]
+fn runner_implies_watch(runner: &DetectedRunner, args: &[String]) -> bool {
+    runner_implies_watch_for_context(runner, args, true)
 }
 
 /// Auto-detect the test runner from package.json and project configuration.
@@ -2293,6 +3837,14 @@ async fn member_tool_workspace(
     }
 
     if target_set.is_empty() {
+        if let MemberTool::Runner(runner_tool) = tool
+            && enabled_watch_option(args, &["--watch", "--watchAll"])
+        {
+            return Err(LpmError::NotFound(format!(
+                "no workspace member matched the selection — nothing to watch with `lpm {} --watch`.",
+                runner_tool.label()
+            )));
+        }
         // `--affected` with no filter is the common "nothing changed since the
         // base ref" case — keep its own message so it doesn't read like a
         // filter typo. With explicit `--filter` (with or without `--affected`)
@@ -2355,23 +3907,45 @@ async fn member_tool_workspace(
     }
 
     let prewarm = match tool {
-        MemberTool::Lint => Some(
-            prepare_member_plugins(
-                &ws_graph,
-                &workspace.root,
-                &target_set,
-                "oxlint",
-                lint_args_need_tsgolint(args),
-                json_output,
+        MemberTool::Lint => {
+            if !json_output {
+                let mut seen_eslint: HashSet<PathBuf> = HashSet::new();
+                let mut member_indices: Vec<usize> = target_set.iter().copied().collect();
+                member_indices.sort_unstable();
+                for idx in member_indices {
+                    if let Some(member) = workspace.members.get(idx)
+                        && let Some((resolved_path, _)) =
+                            detect_ignored_eslint_config_resolved(&member.path, args)
+                        && seen_eslint.insert(resolved_path.clone())
+                    {
+                        let label =
+                            format_workspace_relative_config_label(&workspace.root, &resolved_path);
+                        crate::install_ui::warn_untrusted(&format!(
+                            "Ignoring ESLint config ({label}) — `lpm lint` runs Oxlint with default rules when no Oxlint config is present."
+                        ));
+                    }
+                }
+            }
+            Some(
+                prepare_member_plugins(
+                    &ws_graph,
+                    &workspace.root,
+                    &target_set,
+                    "oxlint",
+                    args,
+                    lint_args_need_tsgolint(args),
+                    json_output,
+                )
+                .await,
             )
-            .await,
-        ),
+        }
         MemberTool::Fmt => Some(
             prepare_member_plugins(
                 &ws_graph,
                 &workspace.root,
                 &target_set,
                 "oxfmt",
+                args,
                 false,
                 json_output,
             )
@@ -2415,28 +3989,20 @@ async fn member_tool_workspace(
     };
 
     let runner_preparations = if let MemberTool::Runner(runner_tool) = tool {
-        let boundary = Arc::new(workspace.root.clone());
-        let root_hint =
-            super::run::ensure_runtime_bounded(&workspace.root, &workspace.root).await?;
-        let root_dev_engine_constraints =
-            lpm_runtime::detect::detect_dev_engine_runtime_constraints(&workspace.root, None)?;
-        let mut cached_locked_runtimes = None;
-        let mut cached_root_selectors = None;
-        let mut node_versions = crate::engine_check::path_node_versions();
-        let mut bun_versions = lpm_runtime::effective::PathBunVersionCache::default();
         let root_bun_hint =
             (runner_tool == RunnerTool::Test).then(|| dir_declares_bun_runtime(&workspace.root));
-        let mut tasks = Vec::with_capacity(workspace.members.len());
+        let mut detected_runners: Vec<Option<Result<DetectedRunner, PreparationFailure>>> =
+            Vec::with_capacity(workspace.members.len());
+        let mut any_watching = false;
+        // Multi-member runs pass null stdin to package scripts so bare `vitest`
+        // runs once instead of watching; only single-member interactive runs
+        // keep a TTY stdin.
+        let interactive_stdin = !json_output
+            && target_set.len() == 1
+            && std::io::IsTerminal::is_terminal(&std::io::stdin());
         for (index, member) in workspace.members.iter().enumerate() {
             if !target_set.contains(&index) {
-                tasks.push((
-                    runner_tool.env_stage(),
-                    Arc::clone(&boundary),
-                    Err(PreparationFailure::from(LpmError::Internal(
-                        "unselected workspace member".into(),
-                    ))),
-                    Ok(lpm_runner::bin_path::ManagedRuntimeHint::Absent),
-                ));
+                detected_runners.push(None);
                 continue;
             }
             let runner = match runner_tool {
@@ -2446,9 +4012,65 @@ async fn member_tool_workspace(
                     &member.package,
                     root_bun_hint,
                 ),
-                RunnerTool::Bench => detect_bench_runner_from_package(&member.package),
+                RunnerTool::Bench => detect_bench_runner_for_project(&member.path, &member.package),
             }
             .map_err(PreparationFailure::from);
+            if runner.as_ref().map_or_else(
+                |_| args_imply_watch(args),
+                |r| {
+                    let member_interactive = interactive_stdin
+                        || runner_uses_legacy_vitest(r, &member.path, &workspace.root);
+                    runner_implies_watch_for_context(r, args, member_interactive)
+                },
+            ) {
+                any_watching = true;
+            }
+            detected_runners.push(Some(runner));
+        }
+        if any_watching {
+            match target_set.len() {
+                1 => {
+                    let idx = *target_set.iter().next().expect("len == 1");
+                    let member_dir = ws_graph.members[idx].path.clone();
+                    return run_single_runner(runner_tool, &member_dir, args, json_output).await;
+                }
+                n => {
+                    return Err(LpmError::Workspace(format!(
+                        "--watch is not supported when the selection resolves to {n} members for `lpm {}` \
+                     (would start one watcher per member). Narrow the selection so it resolves to exactly \
+                     one member, e.g. `lpm {} --filter <single-name> --watch`, or run from the member's \
+                     directory with `cd <member> && lpm {} --watch` (or pass `-- --run` / set `CI=1` if a \
+                     member's script runs Vitest in watch mode).",
+                        runner_tool.label(),
+                        runner_tool.label(),
+                        runner_tool.label()
+                    )));
+                }
+            }
+        }
+
+        let boundary = Arc::new(workspace.root.clone());
+        let root_hint =
+            super::run::ensure_runtime_bounded(&workspace.root, &workspace.root).await?;
+        let root_dev_engine_constraints =
+            lpm_runtime::detect::detect_dev_engine_runtime_constraints(&workspace.root, None)?;
+        let mut cached_locked_runtimes = None;
+        let mut cached_root_selectors = None;
+        let mut node_versions = crate::engine_check::path_node_versions();
+        let mut bun_versions = lpm_runtime::effective::PathBunVersionCache::default();
+        let mut tasks = Vec::with_capacity(workspace.members.len());
+        for (member, runner_opt) in workspace.members.iter().zip(detected_runners) {
+            let Some(runner) = runner_opt else {
+                tasks.push((
+                    runner_tool.env_stage(),
+                    Arc::clone(&boundary),
+                    Err(PreparationFailure::from(LpmError::Internal(
+                        "unselected workspace member".into(),
+                    ))),
+                    Ok(lpm_runner::bin_path::ManagedRuntimeHint::Absent),
+                ));
+                continue;
+            };
             let runtime_hint = if runner.is_ok() {
                 prepare_runner_runtime(
                     &member.path,
@@ -2479,6 +4101,7 @@ async fn member_tool_workspace(
     };
     // Created once every runtime is ready, so Ctrl+C still ends a download.
     let signals = Arc::new(lpm_runner::execution::ExecutionSignals::new()?);
+    let multi_member_null_stdin = target_set.len() > 1;
     let runner_tasks = runner_preparations.map(|tasks| {
         tasks
             .into_iter()
@@ -2488,6 +4111,7 @@ async fn member_tool_workspace(
                 runner,
                 runtime_hint,
                 signals: Arc::clone(&signals),
+                null_stdin: multi_member_null_stdin,
             })
             .collect::<Vec<_>>()
     });
@@ -2547,6 +4171,7 @@ async fn prepare_member_plugins(
     root: &Path,
     targets: &HashSet<usize>,
     plugin: &str,
+    args: &[String],
     cli_type_aware: bool,
     quiet: bool,
 ) -> Result<Vec<Option<PreparedPlugin>>, LpmError> {
@@ -2561,6 +4186,61 @@ async fn prepare_member_plugins(
             members.push(None);
             continue;
         }
+        if is_oxlint
+            && let Some(node_req) =
+                inspect_oxlint_node_requirement_for_dir(&member.path, root, args)
+        {
+            match lpm_runner::script::resolve_local_bin_path_bounded(&member.path, root, "oxlint") {
+                Ok(local_bin) => {
+                    let hint = super::run::ensure_runtime_bounded(&member.path, root)
+                        .await
+                        .map_err(PreparationFailure::from);
+                    let type_aware = should_enable_member_type_aware_with_args(
+                        plugin,
+                        &member.path,
+                        root,
+                        args,
+                        cli_type_aware,
+                        root_config_type_aware,
+                    );
+                    let member_needs_tsgolint = type_aware
+                        && !tsgolint_env_is_set()
+                        && current_platform_has_bundled_tsgolint()
+                        && !has_local_tsgolint(&member.path, root);
+                    let tsgolint_res = if member_needs_tsgolint {
+                        let tsgolint = match &managed_tsgolint {
+                            Some(existing) => existing.clone(),
+                            None => {
+                                let res = lpm_plugin::ensure_engine("tsgolint", None, quiet)
+                                    .await
+                                    .map_err(PreparationFailure::from);
+                                managed_tsgolint = Some(res.clone());
+                                res
+                            }
+                        };
+                        tsgolint.map(Some)
+                    } else {
+                        Ok(None)
+                    };
+                    let prepared = hint.and_then(|runtime_hint| {
+                        tsgolint_res.map(|tsgolint_bin| PreparedTool {
+                            bin: local_bin,
+                            tsgolint_bin,
+                            local_runtime_hint: Some(runtime_hint),
+                            type_aware,
+                        })
+                    });
+                    members.push(Some(prepared));
+                }
+                Err(_) => {
+                    members.push(Some(Err(PreparationFailure::from(
+                        node_oxlint_unsupported_error(&node_req),
+                    ))));
+                }
+            }
+            continue;
+        }
+
         let version = match read_tool_version(&member.path, plugin) {
             Ok(version) => version.or_else(|| root_version.clone()),
             Err(error) => {
@@ -2576,10 +4256,11 @@ async fn prepare_member_plugins(
         }
         let prepared = match resolved[&version].clone() {
             Ok(bin) => {
-                let type_aware = should_enable_member_type_aware(
+                let type_aware = should_enable_member_type_aware_with_args(
                     plugin,
                     &member.path,
                     root,
+                    args,
                     cli_type_aware,
                     root_config_type_aware,
                 );
@@ -2601,12 +4282,14 @@ async fn prepare_member_plugins(
                     tsgolint.map(|tsgolint_bin| PreparedTool {
                         bin,
                         tsgolint_bin: Some(tsgolint_bin),
+                        local_runtime_hint: None,
                         type_aware,
                     })
                 } else {
                     Ok(PreparedTool {
                         bin,
                         tsgolint_bin: None,
+                        local_runtime_hint: None,
                         type_aware,
                     })
                 }
@@ -2622,6 +4305,7 @@ async fn prepare_member_plugins(
 struct PreparedTool {
     bin: PathBuf,
     tsgolint_bin: Option<PathBuf>,
+    local_runtime_hint: Option<lpm_runner::bin_path::ManagedRuntimeHint>,
     type_aware: bool,
 }
 
@@ -2662,6 +4346,7 @@ struct RunnerTask {
     runner: Result<DetectedRunner, PreparationFailure>,
     runtime_hint: Result<lpm_runner::bin_path::ManagedRuntimeHint, PreparationFailure>,
     signals: Arc<lpm_runner::execution::ExecutionSignals>,
+    null_stdin: bool,
 }
 
 fn lint_args_mutate_files(args: &[String]) -> bool {
@@ -2936,15 +4621,49 @@ async fn run_one_member(
                         .map(|path| (OXLINT_TSGOLINT_PATH_ENV, path.as_os_str()))
                         .into_iter()
                         .collect();
-                    run_tool_binary(
-                        &prepared.bin,
-                        &tool_args,
-                        tool_cwd,
-                        &extra_env,
-                        stdio,
-                        signals,
-                    )
-                    .await
+                    if let Some(runtime_hint) = prepared.local_runtime_hint.as_ref() {
+                        let tool_cwd_owned = tool_cwd.to_path_buf();
+                        let ws_root_owned = workspace_root.to_path_buf();
+                        let hint_owned = runtime_hint.clone();
+                        let extra_env_owned: Vec<(String, std::ffi::OsString)> = extra_env
+                            .iter()
+                            .map(|(k, v)| ((*k).to_string(), (*v).to_os_string()))
+                            .collect();
+                        let outcome = lpm_common::own_thread::run_on_own_thread(
+                            "lpm-tool",
+                            Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
+                            move || match lpm_runner::script::build_local_tool_command_bounded(
+                                &tool_cwd_owned,
+                                &ws_root_owned,
+                                "oxlint",
+                                &tool_args,
+                                &hint_owned,
+                            ) {
+                                Ok(mut cmd) => {
+                                    for (k, v) in &extra_env_owned {
+                                        cmd.env(k, v);
+                                    }
+                                    process::run_sync(cmd, stdio, &signals)
+                                }
+                                Err(err) => ToolOutcome::failed(&err),
+                            },
+                        )
+                        .await
+                        .unwrap_or_else(|error| {
+                            ToolOutcome::failed(&LpmError::Internal(format!("tool task: {error}")))
+                        });
+                        Ok(outcome)
+                    } else {
+                        run_tool_binary(
+                            &prepared.bin,
+                            &tool_args,
+                            tool_cwd,
+                            &extra_env,
+                            stdio,
+                            signals,
+                        )
+                        .await
+                    }
                 }
                 Err(failure) => Ok(failure.outcome()),
             }
@@ -2984,12 +4703,13 @@ async fn run_runner_member(
         "lpm-tool",
         Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
         move || match (task.runner, task.runtime_hint) {
-            (Ok(runner), Ok(runtime_hint)) => execute_runner(
+            (Ok(runner), Ok(runtime_hint)) => execute_runner_with_stdin(
                 &member_dir,
                 &task.boundary,
                 &runner,
                 &args,
                 stdio,
+                task.null_stdin,
                 &runtime_hint,
                 &task.signals,
                 task.stage,
@@ -3036,80 +4756,11 @@ pub async fn dispatch_test_or_bench(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let tool = RunnerTool::from_label(tool)?;
-    let label = tool.label();
     let workspace_mode = all || affected || !filters.is_empty() || !filter_prod.is_empty();
     debug_assert!(
         workspace_concurrency.is_none() || workspace_mode,
         "the parser requires a workspace selection for `--workspace-concurrency`"
     );
-
-    // Resolve workspace target selection up-front when watch is requested,
-    // so we can hand off to single-package mode for the one-member case
-    // before paying the orchestrator setup cost.
-    if workspace_mode
-        && (enabled_watch_option(args, &["--watch", "-w", "--watchAll"])
-            || vitest_implies_watch(args))
-    {
-        let workspace = lpm_workspace::discover_workspace(project_dir)
-            .map_err(|e| LpmError::Workspace(e.to_string()))?
-            .ok_or_else(|| {
-                LpmError::Workspace(
-                    "no workspace found. --all/--filter/--affected require a monorepo".into(),
-                )
-            })?;
-        let ws_graph = lpm_task::graph::WorkspaceGraph::from_workspace(&workspace);
-        let affected_ref_for_select = if affected { Some(base_ref) } else { None };
-        let target_set = crate::workspace_select::select_workspace_target_set(
-            &ws_graph,
-            &workspace.root,
-            filters,
-            filter_prod,
-            changed_files_ignore_pattern,
-            test_pattern,
-            affected,
-            affected_ref_for_select.unwrap_or("main"),
-        )?;
-
-        let watching = (target_set.is_empty()
-            && enabled_watch_option(args, &["--watch", "--watchAll"]))
-            || target_set.iter().any(|index| {
-                let member = &workspace.members[*index];
-                let runner = match tool {
-                    RunnerTool::Test => detect_test_runner_for_project(
-                        &member.path,
-                        &workspace.root,
-                        &member.package,
-                    ),
-                    RunnerTool::Bench => detect_bench_runner_from_package(&member.package),
-                };
-                runner.map_or_else(
-                    |_| args_imply_watch(args),
-                    |runner| runner_implies_watch(&runner, args),
-                )
-            });
-        if watching {
-            match target_set.len() {
-                0 => {
-                    return Err(LpmError::NotFound(format!(
-                        "no workspace member matched the selection — nothing to watch with `lpm {label} --watch`."
-                    )));
-                }
-                1 => {
-                    let idx = *target_set.iter().next().expect("len == 1");
-                    let member_dir = ws_graph.members[idx].path.clone();
-                    return run_single_runner(tool, &member_dir, args, json_output).await;
-                }
-                n => {
-                    return Err(LpmError::Workspace(format!(
-                        "--watch is not supported when the selection resolves to {n} members for `lpm {label}` \
-                     (would start one watcher per member). Narrow the selection so it resolves to exactly \
-                     one member, e.g. `lpm {label} --filter <single-name> --watch`, or run from the member's \
-                     directory with `cd <member> && lpm {label} --watch`."
-                    )));
-                }
-            }
-        }
-    }
 
     if workspace_mode {
         let affected_ref = if affected { Some(base_ref) } else { None };
@@ -3499,7 +5150,10 @@ mod tests {
         assert_eq!(runner.label, "scripts.test");
         assert_eq!(
             runner.invocation,
-            RunnerInvocation::PackageScript("test".into())
+            RunnerInvocation::PackageScript {
+                name: "test".into(),
+                command: "node test.js".into(),
+            }
         );
     }
 
@@ -3531,16 +5185,30 @@ mod tests {
     // --- bench detection ---
 
     #[test]
-    fn detect_bench_runner_vitest_priority() {
+    fn detect_bench_runner_prefers_package_script_and_falls_back_to_vitest() {
         let dir = tempfile::tempdir().unwrap();
         write_package_json(
             dir.path(),
             r#"{"name":"bench","devDependencies":{"vitest":"^1.0"},"scripts":{"bench":"node bench.js"}}"#,
         );
         let runner = detect_bench_runner(dir.path()).unwrap();
-        assert_eq!(runner.label, "vitest");
+        assert_eq!(runner.label, "scripts.bench");
         assert_eq!(
             runner.invocation,
+            RunnerInvocation::PackageScript {
+                name: "bench".into(),
+                command: "node bench.js".into(),
+            }
+        );
+
+        write_package_json(
+            dir.path(),
+            r#"{"name":"bench","devDependencies":{"vitest":"^1.0"}}"#,
+        );
+        let vitest_runner = detect_bench_runner(dir.path()).unwrap();
+        assert_eq!(vitest_runner.label, "vitest");
+        assert_eq!(
+            vitest_runner.invocation,
             RunnerInvocation::LocalBin {
                 name: "vitest",
                 base_args: vec!["bench".into(), "--run".into()]
@@ -3559,7 +5227,10 @@ mod tests {
         assert_eq!(runner.label, "scripts.bench");
         assert_eq!(
             runner.invocation,
-            RunnerInvocation::PackageScript("bench".into())
+            RunnerInvocation::PackageScript {
+                name: "bench".into(),
+                command: "node bench.js".into(),
+            }
         );
     }
 
@@ -4002,11 +5673,19 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.path().join("package.json"),
-            r#"{"name":"p","devDependencies":{"jest":"^29.0.0","@types/bun":"latest"},"scripts":{"test":"custom"}}"#,
+            r#"{"name":"p","devDependencies":{"jest":"^29.0.0","@types/bun":"latest"}}"#,
         )
         .unwrap();
         let runner = detect_test_runner(dir.path()).unwrap();
         assert_eq!(runner.label, "jest");
+
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"p","devDependencies":{"jest":"^29.0.0","@types/bun":"latest"},"scripts":{"test":"TZ=America/New_York jest"}}"#,
+        )
+        .unwrap();
+        let runner = detect_test_runner(dir.path()).unwrap();
+        assert_eq!(runner.label, "scripts.test");
 
         std::fs::write(
             dir.path().join("package.json"),
@@ -4550,5 +6229,490 @@ mod tests {
             std::fs::read_to_string(dir.path().join("index.js")).unwrap(),
             "const a = 'x'\n"
         );
+    }
+
+    #[test]
+    fn detect_test_runner_prefers_script_and_skips_npm_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        write_package_json(
+            dir.path(),
+            r#"{"name":"app","devDependencies":{"vitest":"^2.0.0"},"scripts":{"test":"TZ=America/New_York vitest run"}}"#,
+        );
+        let script_runner = detect_test_runner(dir.path()).unwrap();
+        assert_eq!(script_runner.label, "scripts.test");
+
+        write_package_json(
+            dir.path(),
+            r#"{"name":"app","devDependencies":{"vitest":"^2.0.0"},"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
+        );
+        let placeholder_fallback = detect_test_runner(dir.path()).unwrap();
+        assert_eq!(placeholder_fallback.label, "vitest");
+    }
+
+    #[test]
+    fn detect_test_runner_breaks_trivial_self_recursion_while_preserving_workspace_dispatch_scripts()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        write_package_json(
+            dir.path(),
+            r#"{"name":"app","devDependencies":{"jest":"^29.0.0"},"scripts":{"test":"lpm test"}}"#,
+        );
+        assert_eq!(detect_test_runner(dir.path()).unwrap().label, "jest");
+
+        write_package_json(
+            dir.path(),
+            r#"{"name":"app","devDependencies":{"jest":"^29.0.0"},"scripts":{"test":"lpm --verbose test"}}"#,
+        );
+        assert_eq!(detect_test_runner(dir.path()).unwrap().label, "jest");
+
+        // Workspace delegation scripts must remain runnable via scripts.test.
+        write_package_json(
+            dir.path(),
+            r#"{"name":"mono","devDependencies":{"jest":"^29.0.0"},"scripts":{"test":"lpm test --all"}}"#,
+        );
+        assert_eq!(
+            detect_test_runner(dir.path()).unwrap().label,
+            "scripts.test"
+        );
+    }
+
+    #[test]
+    fn script_watch_detection_is_runner_aware_for_jest_workers_vitest_and_pm_flags() {
+        let script = |cmd: &str| DetectedRunner {
+            label: "scripts.test",
+            invocation: RunnerInvocation::PackageScript {
+                name: "test".into(),
+                command: cmd.into(),
+            },
+        };
+        assert!(runner_implies_watch(&script("jest --watch"), &[]));
+        // Bare `vitest` watches in an interactive TTY without CI, but runs once
+        // under CI, non-TTY / multi-member stdin, `--no-watch`, `--watch false`,
+        // or flag-prefixed `vitest --config x.ts run`.
+        assert!(script_command_implies_watch_with_context(
+            "vitest",
+            &[],
+            true,
+            false
+        ));
+        assert!(!script_command_implies_watch_with_context(
+            "vitest",
+            &[],
+            false,
+            false
+        ));
+        assert!(!script_command_implies_watch_with_context(
+            "vitest",
+            &[],
+            true,
+            true
+        ));
+        assert!(!script_command_implies_watch_with_context(
+            "vitest --config vitest.config.ts run",
+            &[],
+            true,
+            false
+        ));
+        assert!(!script_command_implies_watch_with_context(
+            "vitest --no-watch",
+            &[],
+            true,
+            false
+        ));
+        assert!(!script_command_implies_watch_with_context(
+            "vitest --watch false",
+            &[],
+            true,
+            false
+        ));
+        assert!(script_command_implies_watch_with_context(
+            "vitest watch",
+            &[],
+            false,
+            true
+        ));
+        assert!(script_command_implies_watch_with_context(
+            "vitest bench",
+            &[],
+            true,
+            false
+        ));
+        assert!(!script_command_implies_watch_with_context(
+            "vitest bench --run",
+            &[],
+            true,
+            false
+        ));
+        assert!(!runner_implies_watch(&script("vitest run"), &[]));
+        assert!(!runner_implies_watch(&script("CI=true vitest"), &[]));
+        assert!(!runner_implies_watch(&script("jest -w 2"), &[]));
+        assert!(!runner_implies_watch(&script("npm -w pkg test"), &[]));
+        assert!(runner_implies_watch(&script("mocha -w"), &[]));
+        assert!(runner_implies_watch(&script("node --test --watch"), &[]));
+    }
+
+    #[test]
+    fn recursion_marker_roundtrips_paths_containing_colons() {
+        let dir = Path::new("/tmp/a:b:c/project");
+        let encoded = append_script_recursion_env_value(dir, "LPM_TEST_UNUSED_VAR_NONEXISTENT")
+            .expect("JSON recursion encoding must succeed for paths with colons");
+        let decoded = parse_script_recursion_dirs(&encoded);
+        assert!(
+            decoded
+                .iter()
+                .any(|p| p == &canonical_or_normalized_dir(dir)),
+            "decoded paths must preserve directory containing colons: {decoded:?}"
+        );
+    }
+
+    #[test]
+    fn oxlint_node_requirement_detects_js_plugins_extends_nested_configs_and_explicit_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join(".oxlintrc.json"),
+            r#"{"jsPlugins":["./plugin.cjs"],"rules":{"house/rule":"error"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_oxlint_node_requirement_for_dir(root, root, &[]),
+            Some(OxlintNodeRequirement::JsPlugins(".oxlintrc.json".into()))
+        );
+
+        // Info/LSP flags skip config checks.
+        assert_eq!(
+            inspect_oxlint_node_requirement_for_dir(root, root, &["--help".into()]),
+            None
+        );
+
+        // Empty jsPlugins array does not require Node oxlint.
+        std::fs::write(root.join(".oxlintrc.json"), r#"{"jsPlugins":[]}"#).unwrap();
+        assert_eq!(
+            inspect_oxlint_node_requirement_for_dir(root, root, &[]),
+            None
+        );
+
+        // Extends chain pointing to a config with jsPlugins is detected.
+        std::fs::write(root.join("base.json"), r#"{"jsPlugins":["./plugin.cjs"]}"#).unwrap();
+        std::fs::write(
+            root.join(".oxlintrc.json"),
+            r#"{"extends":["./base.json"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_oxlint_node_requirement_for_dir(root, root, &[]),
+            Some(OxlintNodeRequirement::JsPlugins("base.json".into()))
+        );
+        std::fs::remove_file(root.join(".oxlintrc.json")).unwrap();
+
+        // Explicit `-c=base.json` and `-cbase.json` with last-wins precedence.
+        std::fs::write(root.join("clean.json"), r#"{}"#).unwrap();
+        assert_eq!(
+            inspect_oxlint_node_requirement_for_dir(root, root, &["-c=base.json".into()]),
+            Some(OxlintNodeRequirement::JsPlugins("base.json".into()))
+        );
+        assert_eq!(
+            inspect_oxlint_node_requirement_for_dir(
+                root,
+                root,
+                &["-cbase.json".into(), "--config=clean.json".into()]
+            ),
+            None
+        );
+
+        // Nested subdir `.oxlintrc.json` with jsPlugins is detected on full walk,
+        // skipped under `--disable-nested-config`, and skipped when targeting an
+        // unrelated file outside `sub/`.
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(root.join("other/index.js"), "export const x = 1;\n").unwrap();
+        std::fs::write(
+            root.join("sub/.oxlintrc.json"),
+            r#"{"jsPlugins":["./p.cjs"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_oxlint_node_requirement_for_dir(root, root, &[]),
+            Some(OxlintNodeRequirement::JsPlugins(
+                "sub/.oxlintrc.json".into()
+            ))
+        );
+        assert_eq!(
+            inspect_oxlint_node_requirement_for_dir(
+                root,
+                root,
+                &["--disable-nested-config".into()]
+            ),
+            None
+        );
+        assert_eq!(
+            inspect_oxlint_node_requirement_for_dir(root, root, &["other/index.js".into()]),
+            None
+        );
+        std::fs::remove_dir_all(root.join("sub")).unwrap();
+        std::fs::remove_dir_all(root.join("other")).unwrap();
+
+        // Commented-out jsPlugins in JSONC must not trigger false positives.
+        assert!(!raw_json_has_non_empty_js_plugins_key(
+            "{\n  // \"jsPlugins\": [\"./p.cjs\"]\n  \"rules\": {}\n}"
+        ));
+
+        // Machine format flag honors last-wins precedence.
+        assert!(!oxlint_args_use_machine_format(&[
+            "-f".into(),
+            "json".into(),
+            "-f".into(),
+            "default".into(),
+        ]));
+        assert!(oxlint_args_use_machine_format(&[
+            "-f".into(),
+            "default".into(),
+            "--format=sarif".into(),
+        ]));
+
+        // JS/TS config file yields JsConfig variant.
+        std::fs::write(root.join("oxlint.config.ts"), "export default {};\n").unwrap();
+        assert_eq!(
+            inspect_oxlint_node_requirement_for_dir(root, root, &[]),
+            Some(OxlintNodeRequirement::JsConfig("oxlint.config.ts".into()))
+        );
+    }
+
+    #[test]
+    fn ignored_eslint_config_walks_ancestors_and_warning_counter_handles_all_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".eslintrc.cjs"),
+            "module.exports = { root: true };\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_ignored_eslint_config(dir.path(), &[]),
+            Some(".eslintrc.cjs".to_string())
+        );
+        assert_eq!(
+            detect_ignored_eslint_config(dir.path(), &["--version".into()]),
+            None
+        );
+
+        let non_tty = "a.js:1:7: warning eslint(no-unused-vars): Variable 'a'\na.js:2:7: warning eslint(no-unused-vars): Variable 'b'\n";
+        assert_eq!(count_oxlint_warnings(non_tty, ""), 2);
+        let tty_summary = "  ! eslint(no-unused-vars)\nFound 3 warnings and 0 errors.\n";
+        assert_eq!(count_oxlint_warnings(tty_summary, ""), 3);
+        let stylish_summary =
+            "a.js\n  1:7  warning  'a' is unused\n✖ 2 problems (0 errors, 2 warnings)\n";
+        assert_eq!(count_oxlint_warnings(stylish_summary, ""), 2);
+        // Source-snippet lines containing "(0 warnings)" must not corrupt warning count.
+        let snippet_with_parens = "a.js:1:7: warning eslint(no-unused-vars): unused\n  1 | console.log('(0 warnings)');\n";
+        assert_eq!(count_oxlint_warnings(snippet_with_parens, ""), 1);
+        // Ancestor ESLint config displays `../` relative prefix up to the repo root.
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let child_dir = dir.path().join("packages/app");
+        std::fs::create_dir_all(&child_dir).unwrap();
+        assert_eq!(
+            detect_ignored_eslint_config(&child_dir, &[]),
+            Some("../../.eslintrc.cjs".to_string())
+        );
+        let unix_lines = "a.js:1:7: 'a' is unused [Warning/no-unused-vars]\n";
+        assert_eq!(count_oxlint_warnings(unix_lines, ""), 1);
+        let github_lines = "::warning file=a.js,line=1::'a' is unused\n";
+        assert_eq!(count_oxlint_warnings(github_lines, ""), 1);
+        assert_eq!(count_oxlint_warnings("", ""), 0);
+    }
+
+    #[test]
+    fn vitest_watch_detection_handles_dev_short_false_uppercase_false_and_cli_overrides() {
+        // `vitest dev` aliases `watch` and must be treated as watch even with non-TTY stdin.
+        assert!(script_command_implies_watch_with_context(
+            "vitest dev",
+            &[],
+            false,
+            true
+        ));
+        // Standalone `-w false` disables watch; `--watch=FALSE` stays watch (JS boolean parsing).
+        assert!(!vitest_implies_watch(&["-w".into(), "false".into()]));
+        assert!(vitest_implies_watch(&["--watch=FALSE".into()]));
+        assert!(vitest_implies_watch(&["-w=FALSE".into()]));
+        assert!(!script_command_implies_watch_with_context(
+            "vitest -w false",
+            &[],
+            true,
+            false
+        ));
+        // CLI `--run` overrides `vitest watch`/`dev` and `vitest --watch`; `--no-watch`
+        // overrides `--watch` flags but NOT the `vitest watch`/`dev` subcommand actions.
+        assert!(!script_command_implies_watch_with_context(
+            "vitest --watch",
+            &["--run".into()],
+            true,
+            false
+        ));
+        assert!(!script_command_implies_watch_with_context(
+            "vitest --watch",
+            &["--no-watch".into()],
+            true,
+            false
+        ));
+        assert!(!script_command_implies_watch_with_context(
+            "vitest watch",
+            &["--run".into()],
+            true,
+            false
+        ));
+        assert!(script_command_implies_watch_with_context(
+            "vitest watch",
+            &["--no-watch".into()],
+            true,
+            false
+        ));
+        // Forwarded positionals are file filters when the script already sets a subcommand.
+        assert!(!script_command_implies_watch_with_context(
+            "vitest run",
+            &["dev".into()],
+            false,
+            true
+        ));
+        assert!(script_command_implies_watch_with_context(
+            "vitest watch",
+            &["list".into()],
+            false,
+            true
+        ));
+        assert!(script_command_implies_watch_with_context(
+            "vitest --watch",
+            &["run".into()],
+            false,
+            true
+        ));
+        // Script's own `--run` overrides its own `--watch`.
+        assert!(!script_command_implies_watch_with_context(
+            "vitest --watch --run",
+            &[],
+            true,
+            false
+        ));
+        // Forwarded `--run` only applies to the last shell segment, never earlier ones,
+        // and does not override when the script segment already ended with `--`.
+        assert!(script_command_implies_watch_with_context(
+            "vitest --watch && echo done",
+            &["--run".into()],
+            false,
+            true
+        ));
+        assert!(script_command_implies_watch_with_context(
+            "vitest watch --",
+            &["--run".into()],
+            false,
+            true
+        ));
+        assert!(script_command_implies_watch_with_context(
+            "vitest run --watch",
+            &["--run".into()],
+            false,
+            true
+        ));
+        assert!(!script_command_implies_watch_with_context(
+            "tsc --noEmit && vitest",
+            &["--watch".into(), "--run".into()],
+            false,
+            true
+        ));
+        assert!(script_command_implies_watch_with_context(
+            "npm run unit --",
+            &["--watch".into()],
+            false,
+            true
+        ));
+        assert!(script_command_implies_watch_with_context(
+            "npm run unit -- --watch",
+            &[],
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn vitest_legacy_stdin_cutoff_is_strictly_below_3_1_2() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg_dir = root.join("node_modules/vitest");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        for (ver, expected) in [
+            ("2.1.9", true),
+            ("3.0.0", true),
+            ("3.1.1", true),
+            ("3.1.2", false),
+            ("3.2.4", false),
+            ("4.0.0", false),
+        ] {
+            std::fs::write(
+                pkg_dir.join("package.json"),
+                format!(r#"{{"name":"vitest","version":"{ver}"}}"#),
+            )
+            .unwrap();
+            assert_eq!(
+                vitest_installed_ignores_null_stdin(root, root),
+                expected,
+                "vitest {ver} legacy null-stdin classification"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_oxlint_config_without_js_plugins_overrides_outer_nested_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        std::fs::write(
+            root.join("src/.oxlintrc.json"),
+            r#"{"jsPlugins":["./p.cjs"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("src/deep/.oxlintrc.json"), r#"{"rules":{}}"#).unwrap();
+        std::fs::write(root.join("src/deep/file.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(root.join("src/deep/other.ts"), "export const y = 2;\n").unwrap();
+        assert_eq!(
+            inspect_oxlint_node_requirement_for_dir(
+                root,
+                root,
+                &["src/deep/file.ts".into(), "src/deep/other.ts".into()]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn workspace_relative_eslint_label_normalizes_root_and_member_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let app = root.join("packages/app");
+        let deep = root.join("packages/nested/sub");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join("eslint.config.mjs"), "export default [];\n").unwrap();
+
+        let (resolved_app, _) = detect_ignored_eslint_config_resolved(&app, &[]).unwrap();
+        let (resolved_deep, _) = detect_ignored_eslint_config_resolved(&deep, &[]).unwrap();
+        assert_eq!(
+            resolved_app, resolved_deep,
+            "members inheriting the same root ESLint config must deduplicate to one resolved path"
+        );
+        assert_eq!(
+            format_workspace_relative_config_label(root, &resolved_app),
+            "eslint.config.mjs"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recursion_marker_roundtrips_colons_and_non_utf8_unix_paths_losslessly() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let raw_dir = dir.path().join(std::ffi::OsStr::from_bytes(b"proj:a\xffb"));
+        let encoded =
+            append_script_recursion_env_value(&raw_dir, "LPM_TEST_MARKER_NONEXISTENT_VAR").unwrap();
+        let decoded = parse_script_recursion_dirs(&encoded);
+        assert_eq!(decoded, vec![canonical_or_normalized_dir(&raw_dir)]);
     }
 }

@@ -294,7 +294,7 @@ pub(super) fn run(
     // stdin and `setsid()` avoids an unused PTY, fails fast on `/dev/tty`
     // reads (`ENXIO`), blocks `$(tty)` / `>&0`, and prevents background `&`
     // jobs from stealing shell input.
-    if !stdout_tty && !stderr_tty && !allow_raw_stdin {
+    if options.null_stdin || (!stdout_tty && !stderr_tty && !allow_raw_stdin) {
         return run_pipe_mode(command, patterns, stop, options, outer, stdin_tty, on_spawn);
     }
 
@@ -1066,7 +1066,8 @@ fn run_pipe_mode(
         (Some(r), Some(w))
     };
 
-    if stdin_tty
+    if options.null_stdin
+        || stdin_tty
         || may_share_open_file(outer.stdin, outer.stdout)
         || may_share_open_file(outer.stdin, outer.stderr)
     {

@@ -31,7 +31,7 @@ pub(super) fn run(
     command: &mut Command,
     patterns: Arc<PatternSet>,
     stop: StopControl<'_>,
-    _options: ChildIoOptions<'_>,
+    options: ChildIoOptions<'_>,
     on_spawn: Option<&mut dyn FnMut(u32, bool)>,
 ) -> Result<ExitStatus, LpmError> {
     if stop.is_stopped() {
@@ -44,8 +44,13 @@ pub(super) fn run(
         StopControl::Flag(_) => None,
     };
 
+    let stdin = if options.null_stdin {
+        Stdio::null()
+    } else {
+        Stdio::inherit()
+    };
     command
-        .stdin(Stdio::inherit())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 

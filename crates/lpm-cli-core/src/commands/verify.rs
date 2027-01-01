@@ -2807,7 +2807,7 @@ fn extract_error_output(err: &LpmError) -> (Option<i32>, String, String) {
     }
 }
 
-fn is_npm_placeholder_test_script(cmd: &str) -> bool {
+pub(crate) fn is_npm_placeholder_test_script(cmd: &str) -> bool {
     let normalized: String = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
     let lowered = normalized.to_ascii_lowercase();
     matches!(
