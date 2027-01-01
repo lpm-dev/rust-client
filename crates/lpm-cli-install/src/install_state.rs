@@ -5688,10 +5688,17 @@ pub(crate) fn cleanup_stale_self_link_on_up_to_date(
 pub const INSTALL_LAYOUT_EPOCH: &str = "2";
 
 fn layout_epoch_current(install_hash: &str) -> bool {
-    install_hash
-        .lines()
-        .find_map(|line| line.strip_prefix("y:"))
-        .is_some_and(|epoch| epoch == INSTALL_LAYOUT_EPOCH)
+    let recorded = |field| {
+        install_hash
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+    };
+    match recorded("y:") {
+        Some(INSTALL_LAYOUT_EPOCH) => true,
+        // The one before differs only in what its hidden fallback offers.
+        Some("1") => matches!(recorded("h:"), Some("flat" | "strict")),
+        _ => false,
+    }
 }
 
 fn strict_hoist_and_virtual_store_current(
@@ -9860,6 +9867,27 @@ mod tests {
             assert!(!check_install_state_with_content(p, pkg).up_to_date);
             assert!(!check_install_state(p).up_to_date);
         }
+    }
+
+    #[test]
+    fn an_earlier_layout_is_out_of_date_only_where_it_had_a_hidden_fallback() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path();
+        let _home = scoped_home_for(p);
+        for (earlier, hoist, is_current) in [
+            ("1", "fallback", false),
+            ("1", "strict", true),
+            ("1", "flat", true),
+            ("0", "flat", false),
+        ] {
+            let record = format!("abc\ny:{earlier}\nh:{hoist}\n");
+            assert_eq!(
+                layout_epoch_current(&record),
+                is_current,
+                "epoch {earlier}, {hoist}"
+            );
+        }
+        assert!(!layout_epoch_current("abc\nh:flat\n"));
     }
 
     #[test]

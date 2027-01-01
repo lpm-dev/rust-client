@@ -6374,9 +6374,12 @@ async fn a_project_linked_with_packages_missing_from_the_hidden_fallback_is_link
 
             // What an earlier release left behind: a fallback without the
             // package, under the install records of that release.
-            let link = project
-                .path()
-                .join("node_modules/.lpm/node_modules/undeclared-dep");
+            let fallback = if mode == "global" && folder != "." {
+                SHARED_FALLBACK
+            } else {
+                "node_modules/.lpm/node_modules"
+            };
+            let link = project.path().join(fallback).join("undeclared-dep");
             assert!(link.exists(), "{mode} {folder:?}");
             if cfg!(windows) {
                 std::fs::remove_dir(&link).unwrap();
