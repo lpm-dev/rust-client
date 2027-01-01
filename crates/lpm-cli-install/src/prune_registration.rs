@@ -17,6 +17,45 @@ pub fn register_before_linking(project_dir: &Path) -> Result<(), LpmError> {
     if registered.contains(project_dir) {
         return Ok(());
     }
+    let importers = workspace_around(project_dir);
+    let dirs: Vec<&Path> = importers.iter().map(PathBuf::as_path).collect();
+    required(known_projects::register_many(
+        &LpmRoot::from_env()?.known_projects(),
+        &dirs,
+    ))?;
+    registered.extend(importers);
+    Ok(())
+}
+
+/// Record a project, and the workspace around it, before its installed packages
+/// are taken for granted, if any of them links into the global store. Only looks
+/// further when the project isn't recorded, as after it moved. Returns whether
+/// it was recorded just now: a prune that is running may have missed it, so what
+/// was checked before must be checked again once that is over.
+pub fn register_before_use(project_dir: &Path) -> Result<bool, LpmError> {
+    let registry_path = LpmRoot::from_env()?.known_projects();
+    if unknown(&registry_path, &[project_dir]).is_empty() {
+        return Ok(false);
+    }
+    let importers = workspace_around(project_dir);
+    if !importers
+        .iter()
+        .any(|dir| lpm_common::modules_yaml::installed_global_layout(dir).is_some())
+    {
+        return Ok(false);
+    }
+    let dirs: Vec<&Path> = importers.iter().map(PathBuf::as_path).collect();
+    required(known_projects::register_many(&registry_path, &dirs))?;
+    Ok(unknown(&registry_path, &[project_dir]).is_empty())
+}
+
+/// Wait until a `lpm cache prune` that is running is done.
+pub fn wait_for_running_prune() -> Result<(), LpmError> {
+    lpm_common::with_shared_lock_readonly_fallback(LpmRoot::from_env()?.store_lock(), || Ok(()))
+}
+
+/// The project, and every importer of the workspace it is in.
+fn workspace_around(project_dir: &Path) -> Vec<PathBuf> {
     let mut importers = vec![project_dir.to_path_buf()];
     if let Ok(Some(workspace)) = crate::workspace_discovery_cache::discover_workspace(project_dir) {
         importers.push(workspace.root.clone());
@@ -25,13 +64,7 @@ pub fn register_before_linking(project_dir: &Path) -> Result<(), LpmError> {
     importers.retain(|dir| dir.is_dir());
     importers.sort_unstable();
     importers.dedup();
-    let dirs: Vec<&Path> = importers.iter().map(PathBuf::as_path).collect();
-    required(known_projects::register_many(
-        &LpmRoot::from_env()?.known_projects(),
-        &dirs,
-    ))?;
-    registered.extend(importers);
-    Ok(())
+    importers
 }
 
 /// Record projects whose install is done or was up to date. A project with a
@@ -53,13 +86,19 @@ pub fn register_installed(lpm_root: &LpmRoot, project_dirs: &[&Path]) -> Result<
 }
 
 fn register_missing(registry_path: &Path, project_dirs: &[&Path]) -> Result<(), LpmError> {
+    let missing = unknown(registry_path, project_dirs);
+    known_projects::register_many(registry_path, &missing).map(|_| ())
+}
+
+/// The `project_dirs` that the registry doesn't have.
+fn unknown<'a>(registry_path: &Path, project_dirs: &[&'a Path]) -> Vec<&'a Path> {
     let registry = known_projects::try_load(registry_path).unwrap_or_default();
     let known: std::collections::HashSet<&Path> = registry
         .projects
         .iter()
         .map(|entry| entry.path.as_path())
         .collect();
-    let missing: Vec<&Path> = project_dirs
+    project_dirs
         .iter()
         .copied()
         .filter(|dir| {
@@ -69,8 +108,7 @@ fn register_missing(registry_path: &Path, project_dirs: &[&Path]) -> Result<(), 
                     .canonicalize()
                     .is_ok_and(|canonical| !known.contains(canonical.as_path()))
         })
-        .collect();
-    known_projects::register_many(registry_path, &missing).map(|_| ())
+        .collect()
 }
 
 fn required<T>(registered: Result<T, LpmError>) -> Result<(), LpmError> {

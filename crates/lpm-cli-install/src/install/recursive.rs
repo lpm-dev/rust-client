@@ -1215,7 +1215,7 @@ async fn run_selected_workspace_install(
             }
         }
         let lpm_root = lpm_common::LpmRoot::from_env()?;
-        let undoable_install = hold_off_cache_prune(&workspace_root, &lpm_root).await?;
+        let undoable_install = hold_off_cache_prune(&workspace_root, &workspace.members, &lpm_root).await?;
         let locked_integrities = &workspace_lockfile_coordinator.locked_integrities;
         let options = Arc::new(options);
         let target_has_scripts: HashMap<PathBuf, bool> = targets
@@ -4975,10 +4975,13 @@ fn capture_pre_install_workspace_root_strict_hoist(workspace_root: &Path) -> boo
 /// go back to.
 async fn hold_off_cache_prune(
     workspace_root: &Path,
+    members: &[lpm_workspace::WorkspaceMember],
     lpm_root: &lpm_common::LpmRoot,
 ) -> Result<Option<lpm_common::SingleFileSharedLockHandle>, LpmError> {
-    if lpm_common::modules_yaml::read_lpm_modules_yaml(&workspace_root.join("node_modules"))
-        .is_none()
+    crate::prune_registration::register_before_use(workspace_root)?;
+    if !std::iter::once(workspace_root)
+        .chain(members.iter().map(|member| member.path.as_path()))
+        .any(|dir| lpm_common::modules_yaml::installed_global_layout(dir).is_some())
     {
         return Ok(None);
     }

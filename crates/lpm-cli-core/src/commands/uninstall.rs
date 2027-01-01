@@ -149,6 +149,9 @@ fn uninstall_known_to_cache_prune<T>(
     roots: &[PathBuf],
     uninstall: impl FnOnce() -> Result<T, LpmError>,
 ) -> Result<T, LpmError> {
+    for root in roots {
+        lpm_cli_install::prune_registration::register_before_use(root)?;
+    }
     let global: Vec<&Path> = roots
         .iter()
         .map(PathBuf::as_path)

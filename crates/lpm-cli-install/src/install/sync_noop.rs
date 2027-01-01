@@ -126,8 +126,9 @@ pub fn is_up_to_date(
         false,
     )
     .map_err(LpmError::Config)?;
-    crate::linker_config::ProjectLayout::of_root(linker, Some(&package), &global, project_dir)
-        .map_err(LpmError::Config)?;
+    let layout =
+        crate::linker_config::ProjectLayout::of_root(linker, Some(&package), &global, project_dir)
+            .map_err(LpmError::Config)?;
     let integrity = lpm_cli_config::resolve_object_integrity_policy(&global)?;
     let package_import_method = crate::linker_config::resolve_effective_package_import_method(
         project_dir,
@@ -563,6 +564,10 @@ pub fn is_up_to_date(
     }
     crate::install_state::cleanup_stale_self_link_on_up_to_date(project_dir, &package);
     suppression_warnings.flush(json_output);
+    if layout.is_global() && crate::prune_registration::register_before_use(project_dir)? {
+        crate::prune_registration::wait_for_running_prune()?;
+        return is_up_to_date(project_dir, package_json, mode);
+    }
     Ok(true)
 }
 
@@ -4154,6 +4159,15 @@ pub fn try_workspace_up_to_date(
         }
     }
 
+    if state
+        .targets
+        .iter()
+        .any(|target| target.virtual_store == lpm_linker::VirtualStoreMode::Global)
+        && crate::prune_registration::register_before_use(workspace_root)?
+    {
+        crate::prune_registration::wait_for_running_prune()?;
+        return try_workspace_up_to_date(workspace_root, pkg_content_opt, mode);
+    }
     if root_lifecycle.has_scripts() {
         let Some(runtime_hint) = crate::commands::run::try_prepare_root_lifecycle_runtime_sync(
             workspace_root,

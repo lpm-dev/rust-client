@@ -1396,11 +1396,15 @@ fn collect_bundled_slots_for_targets(
 /// root, what members that link into the global store keep there stays: the id
 /// their own packages are stored under, and the hidden fallback they share.
 pub fn remove_root_virtual_store(project_dir: &Path, local_lpm: &Path) -> Result<(), LpmError> {
-    // What a link leads to isn't LPM's: only the link goes.
-    let is_real_dir = local_lpm
-        .symlink_metadata()
-        .is_ok_and(|meta| meta.is_dir() && !is_symlink_or_junction(&meta));
-    if !is_real_dir
+    // What a link leads to isn't LPM's: only the link goes, and nothing below it.
+    let is_real_dir = |dir: &Path| {
+        dir.symlink_metadata()
+            .is_ok_and(|meta| meta.is_dir() && !is_symlink_or_junction(&meta))
+    };
+    if !is_real_dir(&project_dir.join("node_modules")) {
+        return Ok(());
+    }
+    if !is_real_dir(local_lpm)
         || (!super::project_store::workspace_global_fallback_store(project_dir).is_dir()
             && !has_global_members(project_dir))
     {

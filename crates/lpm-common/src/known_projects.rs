@@ -279,6 +279,19 @@ pub fn register_many(path: &Path, project_dirs: &[&Path]) -> Result<Vec<Entry>, 
     })
 }
 
+/// Forget those of `paths` that are still missing. What was registered since
+/// they were found to be stays.
+pub fn forget_missing(path: &Path, paths: &[PathBuf]) -> Result<(), LpmError> {
+    crate::with_exclusive_lock(path.with_extension("lock"), || {
+        let mut registry =
+            try_load(path).map_err(|error| LpmError::Store(format!("known-projects: {error}")))?;
+        registry
+            .projects
+            .retain(|entry| entry.path.exists() || !paths.contains(&entry.path));
+        write(path, &registry)
+    })
+}
+
 /// Drop entries whose `path` no longer exists on disk. Returns the
 /// number of dropped entries. Used by `lpm cache prune` during the
 /// registry-sweep step: if the path doesn't exist on disk, silently
@@ -395,6 +408,26 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
         assert_eq!(entries, vec!["known-projects.json".to_string()]);
+    }
+
+    #[test]
+    fn forgetting_a_missing_project_keeps_what_was_registered_meanwhile() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("known-projects.json");
+        let [gone, back, new] = ["gone", "back", "new"].map(|name| dir.path().join(name));
+        for project in [&gone, &back] {
+            std::fs::create_dir_all(project).unwrap();
+            register(&path, project).unwrap();
+        }
+        let missing: Vec<PathBuf> = load(&path).projects.into_iter().map(|e| e.path).collect();
+        std::fs::remove_dir(&gone).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        let new = register(&path, &new).unwrap().path;
+
+        forget_missing(&path, &missing).unwrap();
+
+        let left: Vec<PathBuf> = load(&path).projects.into_iter().map(|e| e.path).collect();
+        assert_eq!(left, [back.canonicalize().unwrap(), new]);
     }
 
     #[test]

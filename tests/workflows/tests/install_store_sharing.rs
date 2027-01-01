@@ -5294,3 +5294,274 @@ async fn a_root_that_turns_strict_or_loses_its_members_leaves_no_dangling_fallba
     lpm_in(&ws, ".", &registry, &["install"]);
     assert!(own.symlink_metadata().is_err());
 }
+
+const PRUNE_ONCE: &str = "const fs = require('fs');\n\
+    if (fs.existsSync('go')) require('child_process').execFileSync(process.env.PRUNING_LPM, ['cache', 'prune', '--apply']);\n";
+
+#[tokio::test]
+async fn an_up_to_date_workspace_is_known_to_cache_prune_before_its_scripts_run() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    neighbours.write(
+        "ws",
+        "package.json",
+        r#"{"name":"ws","private":true,"workspaces":["packages/*"],"scripts":{"postinstall":"node prune.cjs"},"lpm":{"virtualStore":"global"}}"#,
+    );
+    neighbours.write("ws", "prune.cjs", PRUNE_ONCE);
+    neighbours.write(
+        "ws",
+        "packages/a/package.json",
+        r#"{"name":"a","version":"1.0.0","dependencies":{"honest-parent":"1.0.0"}}"#,
+    );
+    neighbours.write(
+        "other",
+        "package.json",
+        r#"{"name":"other","version":"1.0.0","dependencies":{"undeclared-dep":"1.0.0"}}"#,
+    );
+    run_lpm(&neighbours, "ws", &registry, &["install"]);
+    std::fs::remove_file(neighbours.holder.home().join(".lpm/known-projects.json")).unwrap();
+    run_lpm(&neighbours, "other", &registry, &["install"]);
+    neighbours.write("ws", "go", "");
+
+    // `--registry` would keep the quick check of an installed workspace out.
+    let output = support::lpm(&neighbours.holder)
+        .current_dir(neighbours.dir("ws"))
+        .env("PRUNING_LPM", support::lpm_binary())
+        .arg("install")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        loads(&neighbours.dir("ws").join("packages/a"), "honest-parent"),
+        "1"
+    );
+}
+
+#[tokio::test]
+async fn cache_prune_waits_for_an_undoable_install_of_a_root_without_modules_yaml() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    for lost in ["node_modules/.modules.yaml", "node_modules"] {
+        let ws = workspace(
+            GLOBAL,
+            &[("a", r#"{"honest-parent":"1.0.0"}"#), ("b", "{}")],
+        );
+        lpm_in(&ws, ".", &registry, &["install"]);
+        let lost_path = ws.path().join(lost);
+        if lost_path.is_dir() {
+            std::fs::remove_dir_all(&lost_path).unwrap();
+        } else {
+            std::fs::remove_file(&lost_path).unwrap();
+        }
+        ws.write_file(
+            "packages/a/package.json",
+            r#"{"name":"a","version":"1.0.0","dependencies":{"sloppy":"1.0.0"}}"#,
+        );
+        ws.write_file(
+            "packages/b/package.json",
+            r#"{"name":"b","version":"1.0.0","scripts":{"preinstall":"node prune-then-fail.cjs"},"dependencies":{"undeclared-dep":"1.0.0"}}"#,
+        );
+        // The prune can only finish after this install gives up, so it isn't
+        // waited for.
+        ws.write_file(
+            "packages/b/prune-then-fail.cjs",
+            "const { spawn } = require('child_process');\n\
+             const prune = spawn(process.env.PRUNING_LPM, ['cache', 'prune', '--apply'], { stdio: 'ignore' });\n\
+             prune.on('exit', () => process.exit(1));\n\
+             setTimeout(() => { prune.kill(); process.exit(1); }, 2000);\n",
+        );
+        let output = lpm_with_registry(&ws, &registry.url())
+            .env("PRUNING_LPM", support::lpm_binary())
+            .args(["install", "--workspace-concurrency=1"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{lost}: {output:?}");
+        assert_eq!(
+            loads(&ws.path().join("packages/a"), "honest-parent"),
+            "1",
+            "{lost}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cache_prune_keeps_the_packages_of_a_moved_project_without_modules_yaml() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    neighbours.write(
+        "before",
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","lpm":{"virtualStore":"global"},"dependencies":{"honest-parent":"1.0.0","sloppy":"1.0.0"}}"#,
+    );
+    run_lpm(&neighbours, "before", &registry, &["install"]);
+    std::fs::rename(neighbours.dir("before"), neighbours.dir("after")).unwrap();
+    std::fs::remove_file(neighbours.dir("after").join("node_modules/.modules.yaml")).unwrap();
+    run_lpm(&neighbours, "after", &registry, &["uninstall", "sloppy"]);
+    run_lpm(
+        &neighbours,
+        "after",
+        &registry,
+        &["cache", "prune", "--apply"],
+    );
+    assert_eq!(loads(&neighbours.dir("after"), "honest-parent"), "1");
+}
+
+#[tokio::test]
+async fn cache_prune_keeps_global_members_of_a_moved_workspace_whose_root_alone_was_used() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    for command in [
+        &["install", "--no-recursive"][..],
+        &["uninstall", "-w", "undeclared-dep"],
+    ] {
+        let neighbours = Neighbours::new();
+        neighbours.write(
+            "before",
+            "package.json",
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"],"lpm":{"linker":"hoisted"},"dependencies":{"undeclared-dep":"1.0.0"}}"#,
+        );
+        neighbours.write(
+            "before",
+            "packages/a/package.json",
+            r#"{"name":"a","version":"1.0.0","lpm":{"linker":"linked","virtualStore":"global"},"dependencies":{"honest-parent":"1.0.0"}}"#,
+        );
+        run_lpm(&neighbours, "before", &registry, &["install"]);
+        std::fs::rename(neighbours.dir("before"), neighbours.dir("after")).unwrap();
+        run_lpm(&neighbours, "after", &registry, command);
+        run_lpm(
+            &neighbours,
+            "after",
+            &registry,
+            &["cache", "prune", "--apply"],
+        );
+        assert_eq!(
+            loads(&neighbours.dir("after").join("packages/a"), "honest-parent"),
+            "1",
+            "{command:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cache_prune_keeps_global_tools_the_registry_does_not_know() {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "tool", "version": "1.0.0", "bin": { "tool": "cli.js" } }),
+            &[("cli.js", b"#!/usr/bin/env node\nconsole.log('works');\n")],
+        )
+        .await;
+    mount_sloppy_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    neighbours.write(
+        "named",
+        "package.json",
+        r#"{"name":"named","version":"1.0.0","lpm":{"virtualStore":"global"},"dependencies":{"undeclared-dep":"1.0.0"}}"#,
+    );
+    let installed = lpm_with_registry(&neighbours.holder, &registry.url())
+        .env("LPM_VIRTUAL_STORE", "global")
+        .args(["install", "-g", "tool@1.0.0"])
+        .output()
+        .unwrap();
+    assert!(installed.status.success(), "{installed:?}");
+    let home = neighbours.holder.home().join(".lpm");
+    std::fs::remove_file(home.join("known-projects.json")).unwrap();
+    run_lpm(&neighbours, "named", &registry, &["install"]);
+
+    let report = run_lpm(
+        &neighbours,
+        "named",
+        &registry,
+        &["cache", "prune", "--project", ".", "--json"],
+    );
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(
+        report["global_tools_affected"].as_array().unwrap().len(),
+        1,
+        "{report}"
+    );
+    run_lpm(
+        &neighbours,
+        "named",
+        &registry,
+        &["cache", "prune", "--apply"],
+    );
+    assert!(
+        home.join("global/installs/tool@1.0.0/node_modules/tool/cli.js")
+            .is_file()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cache_prune_for_one_project_says_when_it_cannot_check_another() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    for (project, dependency) in [("named", "undeclared-dep"), ("closed/other", "sloppy")] {
+        neighbours.write(
+            project,
+            "package.json",
+            &format!(
+                r#"{{"name":"app","version":"1.0.0","lpm":{{"virtualStore":"global"}},"dependencies":{{"{dependency}":"1.0.0"}}}}"#
+            ),
+        );
+        run_lpm(&neighbours, project, &registry, &["install"]);
+    }
+    let closed = neighbours.dir("closed");
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&closed).is_ok();
+    let report = run_lpm(
+        &neighbours,
+        "named",
+        &registry,
+        &["cache", "prune", "--project", ".", "--json"],
+    );
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert!(
+        readable || report["other_projects_unknown"].is_string(),
+        "{report}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_root_cleanup_leaves_what_a_link_put_in_place_of_node_modules_leads_to() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(elsewhere.path().join(".lpm/.global-fallback")).unwrap();
+    std::fs::write(elsewhere.path().join(".lpm/keep.txt"), "keep").unwrap();
+    let ws = TempProject::empty(
+        r#"{"name":"ws","private":true,"workspaces":["packages/*"],"lpm":{"linker":"hoisted"}}"#,
+    );
+    let member = |scripts: &str| {
+        format!(
+            r#"{{"name":"a","version":"1.0.0",{scripts}"lpm":{{"linker":"linked","virtualStore":"global","strictHoist":true}},"dependencies":{{"honest-parent":"1.0.0"}}}}"#
+        )
+    };
+    ws.write_file("packages/a/package.json", &member(""));
+    lpm_in(&ws, ".", &registry, &["install"]);
+    ws.write_file(
+        "packages/a/package.json",
+        &member(r#""scripts":{"postinstall":"node swap.cjs"},"#),
+    );
+    ws.write_file(
+        "packages/a/swap.cjs",
+        &format!(
+            "const fs = require('fs');\nfs.renameSync('../../node_modules', '../../saved');\nfs.symlinkSync({:?}, '../../node_modules');\n",
+            elsewhere.path().to_str().unwrap()
+        ),
+    );
+    let _ = lpm_with_registry(&ws, &registry.url())
+        .args(["install", "--filter", "a", "--force"])
+        .output()
+        .unwrap();
+    assert!(ws.path().join("saved").is_dir());
+    assert!(elsewhere.path().join(".lpm/keep.txt").is_file());
+}

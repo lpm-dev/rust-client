@@ -212,7 +212,7 @@ struct PruneDiscovery {
     projects: Arc<[PathBuf]>,
     root_link_dirs: Vec<HashSet<PathBuf>>,
     registry_entries_dropped: usize,
-    pending_registry_write: Option<known_projects::Registry>,
+    missing_projects: Vec<PathBuf>,
     sweep_copy_owners: bool,
     analysis: PruneAnalysis,
     tombstones_pending: usize,
@@ -395,7 +395,7 @@ fn run_all_virtual_stores_locked(
         }
     }
     let discovery = discover_prune_inputs(root, &stores, flags, true)?;
-    let pending_registry_write = discovery.pending_registry_write;
+    let missing_projects = discovery.missing_projects;
     let sweep_copy_owners = discovery.sweep_copy_owners;
     let mut roots = discovery.root_link_dirs.into_iter();
     let v2_roots = roots.next().expect("v2 store must have a root set");
@@ -456,8 +456,8 @@ fn run_all_virtual_stores_locked(
         }
         // Rewrite `known-projects.json` and sweep copy owners AFTER freeing
         // orphaned store objects so a 100%-full disk reclaims space first.
-        if let Some(registry) = pending_registry_write {
-            known_projects::write(&root.known_projects(), &registry)?;
+        if !missing_projects.is_empty() {
+            known_projects::forget_missing(&root.known_projects(), &missing_projects)?;
         }
         if sweep_copy_owners {
             lpm_store::CopyOwners::of(root).sweep()?;
@@ -574,8 +574,8 @@ fn run_locked(
     handle_tombstones: bool,
     discovery: Option<StoreDiscovery>,
 ) -> Result<PruneSummary, LpmError> {
-    let (store_discovery, pending_registry_write, sweep_copy_owners) = match discovery {
-        Some(d) => (Some(d), None, false),
+    let (store_discovery, missing_projects, sweep_copy_owners) = match discovery {
+        Some(d) => (Some(d), Vec::new(), false),
         None => {
             let stores = [v2_store];
             let d = discover_prune_inputs(root, &stores, flags, true)?;
@@ -590,7 +590,7 @@ fn run_locked(
                     tombstones_pending: d.tombstones_pending,
                     tombstone_count_error: d.tombstone_count_error,
                 }),
-                d.pending_registry_write,
+                d.missing_projects,
                 d.sweep_copy_owners,
             )
         }
@@ -611,8 +611,8 @@ fn run_locked(
         if let Ok(freed) = sweep_abandoned_store_clean_retirements(&root.store_root()) {
             add_removed_bytes(&mut summary.bytes_freed_or_eligible, freed);
         }
-        if let Some(registry) = pending_registry_write {
-            known_projects::write(&root.known_projects(), &registry)?;
+        if !missing_projects.is_empty() {
+            known_projects::forget_missing(&root.known_projects(), &missing_projects)?;
         }
         if sweep_copy_owners {
             lpm_store::CopyOwners::of(root).sweep()?;
@@ -1487,6 +1487,20 @@ impl LinkRoots {
     }
 }
 
+/// The folders of installed global tools that link into the global store. Each is
+/// in the project registry too, unless that was lost.
+fn installed_global_tools(root: &LpmRoot) -> Vec<PathBuf> {
+    let Ok(manifest) = lpm_global::read_for(root) else {
+        return Vec::new();
+    };
+    manifest
+        .packages
+        .values()
+        .filter_map(|tool| root.global_root().join(&tool.root).canonicalize().ok())
+        .filter(|dir| lpm_common::modules_yaml::installed_global_layout(dir).is_some())
+        .collect()
+}
+
 /// The registered projects outside `named` that link to an entry the `plans`
 /// remove, and why the list may be incomplete. A plan keeps everything that a
 /// kept entry depends on, so the entries a project links to directly are enough
@@ -1521,11 +1535,21 @@ fn other_projects_losing_packages(
     };
     let mut affected = Vec::new();
     let mut unknown = None;
-    for project in registry.projects.into_iter().map(|entry| entry.path) {
-        if !project.is_dir()
-            || named
-                .iter()
-                .any(|known| lpm_workspace::is_same_directory(known, &project))
+    let registered = registry.projects.into_iter().map(|entry| entry.path);
+    let projects: std::collections::BTreeSet<PathBuf> =
+        registered.chain(installed_global_tools(root)).collect();
+    for project in projects {
+        match std::fs::metadata(&project) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                unknown = Some(prune_inspection_error(&project, error).to_string());
+                continue;
+            }
+            Ok(_) => {}
+        }
+        if named
+            .iter()
+            .any(|known| lpm_workspace::is_same_directory(known, &project))
         {
             continue;
         }
@@ -1539,7 +1563,6 @@ fn other_projects_losing_packages(
             Err(error) => unknown = Some(error.to_string()),
         }
     }
-    affected.sort();
     (affected, unknown)
 }
 
@@ -1552,7 +1575,7 @@ fn discover_prune_inputs(
     let registry_path = root.known_projects();
     let mut projects = Vec::new();
     let mut registry_entries_dropped = 0usize;
-    let mut pending_registry_write = None;
+    let mut missing_projects = Vec::new();
     let mut sweep_copy_owners = false;
     let mut analysis = PruneAnalysis::Available;
 
@@ -1583,13 +1606,14 @@ fn discover_prune_inputs(
         }
     } else {
         match known_projects::try_load(&registry_path) {
-            Ok(mut registry) => {
-                let before = registry.projects.len();
-                let mut surviving = Vec::with_capacity(registry.projects.len());
+            Ok(registry) => {
+                projects.reserve(registry.projects.len());
                 for entry in registry.projects {
                     match std::fs::metadata(&entry.path) {
-                        Ok(meta) if meta.is_dir() => surviving.push(entry),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Ok(meta) if meta.is_dir() => projects.push(entry.path),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            missing_projects.push(entry.path);
+                        }
                         Ok(_) => {
                             return Err(LpmError::Store(format!(
                                 "cache prune: registered project is not a directory: {}",
@@ -1599,16 +1623,13 @@ fn discover_prune_inputs(
                         Err(error) => return Err(prune_inspection_error(&entry.path, error)),
                     }
                 }
-                registry.projects = surviving;
-                registry_entries_dropped = before.saturating_sub(registry.projects.len());
-                projects.reserve(registry.projects.len());
-                projects.extend(registry.projects.iter().map(|entry| entry.path.clone()));
-                if flags.apply {
-                    if registry_entries_dropped > 0 {
-                        pending_registry_write = Some(registry);
+                for tool in installed_global_tools(root) {
+                    if !projects.contains(&tool) {
+                        projects.push(tool);
                     }
-                    sweep_copy_owners = true;
                 }
+                registry_entries_dropped = missing_projects.len();
+                sweep_copy_owners = flags.apply;
             }
             Err(known_projects::LoadError::NotFound) => {
                 analysis = PruneAnalysis::RegistryMissing;
@@ -1643,7 +1664,7 @@ fn discover_prune_inputs(
         projects: projects.into(),
         root_link_dirs,
         registry_entries_dropped,
-        pending_registry_write,
+        missing_projects,
         sweep_copy_owners,
         analysis,
         tombstones_pending,
@@ -4833,7 +4854,7 @@ mod tests {
         };
         let discovery = discover_prune_inputs(&root, &[&store], &flags, false).unwrap();
         assert_eq!(discovery.registry_entries_dropped, 1);
-        assert!(discovery.pending_registry_write.is_some());
+        assert_eq!(discovery.missing_projects.len(), 1);
         assert_eq!(
             std::fs::read_to_string(root.known_projects()).unwrap(),
             before_registry,
