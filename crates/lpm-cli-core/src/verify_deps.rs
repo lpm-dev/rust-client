@@ -371,7 +371,7 @@ fn check_omit_install_state(
     let Some(pkg) = package else {
         return Some((false, omit_policy));
     };
-    let Ok((linker_mode, _)) = (if workspace_detected
+    let Ok((configured_linker, _)) = (if workspace_detected
         && pkg.lpm.as_ref().and_then(|l| l.linker.as_deref()).is_none()
     {
         crate::linker_config::resolve_effective_linker_with_source(None, pkg, global, project_dir)
@@ -385,6 +385,21 @@ fn check_omit_install_state(
     }) else {
         return Some((false, omit_policy));
     };
+    let linker_env_active = crate::linker_config::read_linker_env()
+        .ok()
+        .flatten()
+        .is_some();
+    let linker_mode = (!linker_env_active)
+        .then(|| {
+            state
+                .linker_override_base
+                .as_deref()
+                .and_then(|base| lpm_linker::LinkerMode::parse_str(base).ok())
+                .filter(|&base| base == configured_linker)
+                .and_then(|_| lpm_linker::LinkerMode::parse_str(&state.linker).ok())
+        })
+        .flatten()
+        .unwrap_or(configured_linker);
     let Ok(object_integrity_policy) =
         crate::commands::config::resolve_object_integrity_policy(global)
     else {
@@ -419,12 +434,24 @@ fn check_omit_install_state(
     let resolution_mode_ok =
         crate::resolution_mode_config::lockfile_resolution_mode(current_resolution_mode)
             == state.resolution_mode.as_deref();
+    let current_strict_hoist = crate::linker_config::resolve_effective_strict_hoist_for_linker(
+        linker_mode,
+        None,
+        Some(pkg),
+        global,
+        project_dir,
+    );
+    let strict_hoist_ok = match state.strict_hoist {
+        Some(recorded) => recorded == current_strict_hoist,
+        None => linker_mode != lpm_linker::LinkerMode::Linked,
+    };
     let store_version = lpm_store::StoreVersion::from_env();
     let target =
         lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir).target;
     lpm_common::platform::with_sync_target_platform(target, || {
         let nm = project_dir.join("node_modules");
         let env_ok = resolution_mode_ok
+            && strict_hoist_ok
             && (state.linker.is_empty() || state.linker == linker_mode.as_str())
             && (state.store_version.is_empty() || state.store_version == store_version.to_string())
             && (state.platform.is_empty() || state.platform == current_platform_key());
@@ -3313,6 +3340,32 @@ mod tests {
             "bound withheld:exception|<key> in OmitInstallState must invalidate when signatures=true is enabled"
         );
         std::fs::remove_file(home.path().join("config.toml")).unwrap();
+
+        // Omit state must also invalidate when strict-hoist policy changes
+        // (e.g. `.npmrc` adding `hoist=false` after a `linked` install).
+        crate::install_state::record_omit_install_state(
+            project.path(),
+            InstallOmitPolicy {
+                dev: true,
+                optional: false,
+            },
+            lpm_linker::LinkerMode::Linked,
+            lpm_store::v2::ObjectIntegrityPolicy::Source,
+            lpm_store::SecurityAnalysisPolicy::Disabled,
+            lpm_resolver::ResolutionMode::Highest,
+            Some(&default_key),
+        );
+        assert_eq!(
+            check_project_omit_state(project.path()).map(|(fresh, _)| fresh),
+            Some(true)
+        );
+        std::fs::write(project.path().join(".npmrc"), "hoist=false\n").unwrap();
+        assert_eq!(
+            check_project_omit_state(project.path()).map(|(fresh, _)| fresh),
+            Some(false),
+            "standalone --omit=dev state must invalidate when strict-hoist policy changes"
+        );
+        std::fs::remove_file(project.path().join(".npmrc")).unwrap();
 
         let ws_dir = TempDir::new().unwrap();
         let member_dir = ws_dir.path().join("packages/app");

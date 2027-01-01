@@ -39,6 +39,23 @@ use crate::validation::{
 };
 use crate::{LinkResult, Materialization, MaterializedPackage};
 
+/// Whether `error` is a flat-hoisted layout-impossibility error (where the
+/// dependency graph cannot be represented in a flat `node_modules` tree and
+/// should fall back to `linked` or `isolated`).
+pub fn is_flat_hoist_layout_impossibility(error: &LpmError) -> bool {
+    let LpmError::Store(message) = error else {
+        return false;
+    };
+    const MARKERS: &[&str] = &[
+        "flat hoisted linker: dependency nesting depth exceeded maximum",
+        "flat hoisted linker: total placement budget exceeded",
+        "flat hoisted linker: root dependency ",
+        "flat hoisted linker: dependency graph cannot be soundly represented",
+        "flat hoisted linker: cannot place ",
+    ];
+    MARKERS.iter().any(|prefix| message.contains(prefix))
+}
+
 /// Manifest file written at `<project>/.lpm/hoisted-v2.json`.
 pub const HOISTED_V2_MANIFEST_FILENAME: &str = "hoisted-v2.json";
 /// O(1) generation-ID sidecar written at `<project>/.lpm/hoisted-v2.id`.

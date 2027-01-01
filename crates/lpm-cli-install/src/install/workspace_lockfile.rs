@@ -57,6 +57,7 @@ pub(super) struct WorkspaceLockfileCoordinator {
     /// integrities every member's install must be checked against before a
     /// new lockfile replaces it.
     migrated_lockfile: bool,
+    suppress_migration_summary: std::sync::atomic::AtomicBool,
     pub(super) locked_integrities: Option<Arc<super::LockedIntegrities>>,
     recorded_locked_integrities:
         std::sync::OnceLock<Result<Option<Arc<super::LockedIntegrities>>, String>>,
@@ -602,6 +603,7 @@ impl WorkspaceLockfileCoordinator {
             migration_pending,
             exact_graph_migration_pending,
             migrated_lockfile,
+            suppress_migration_summary: std::sync::atomic::AtomicBool::new(json_output),
             locked_integrities,
             recorded_locked_integrities: std::sync::OnceLock::new(),
             valid_importers,
@@ -1677,6 +1679,12 @@ impl WorkspaceLockfileCoordinator {
         &self,
         importer: Option<&str>,
     ) -> Result<(), LpmError> {
+        if self.migrated_lockfile {
+            return Err(LpmError::Lockfile(
+                "lpm.lock was created by `lpm migrate` and has not been finalized yet. Run `lpm install --no-frozen-lockfile` once to finalize the workspace lockfile before running `lpm ci` or `--frozen-lockfile`."
+                    .to_string(),
+            ));
+        }
         if self.exact_graph_migration_pending {
             return Err(LpmError::Lockfile(
                 "workspace lockfile requires an exact-graph upgrade; cannot modify lpm.lock in frozen mode. Run `lpm install` first."
@@ -2351,12 +2359,33 @@ impl WorkspaceLockfileCoordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(flags);
         if self.migrated_lockfile {
             lpm_migrate::remove_migrate_pins(&self.root);
+            if !self
+                .suppress_migration_summary
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && let Some(seed) = self.migrated_staging.as_ref().or(existing_guard.as_ref())
+            {
+                let pre = super::locked_version_map_from_lockfile(seed.as_lockfile());
+                let post = super::locked_version_map_from_lockfile(&union);
+                let (kept, changed, changed_entries) =
+                    super::compute_locked_version_retention(&pre, &post);
+                if kept > 0 || changed > 0 {
+                    let detail = super::format_changed_version_detail(&changed_entries);
+                    crate::install_ui::done_untrusted(&format!(
+                        "Migrated lockfile finalized · {kept} kept, {changed} changed{detail}"
+                    ));
+                }
+            }
         }
         Ok(WorkspaceCommitOutcome {
             committed: true,
             wrote_lockfile: true,
             captured: capture.then(|| Arc::new(union)),
         })
+    }
+
+    pub(super) fn suppress_migration_summary(&self) {
+        self.suppress_migration_summary
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(super) fn initial_root_symlink_target(&self) -> Option<&Path> {

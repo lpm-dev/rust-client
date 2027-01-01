@@ -22,6 +22,7 @@ expression: dry_json
   "pnpm_peer_rules_to_translate": 0,
   "pnpm_audit_ignores_to_translate": 0,
   "pnpm_package_extensions_to_translate": 0,
+  "linker_to_apply": "hoisted",
   "turbo_tasks_to_translate": 2,
   "turbo_warnings": [
     "turbo.json task `build` set explicit `cacheEnv`; note that Turbo's framework-inferred env prefixes (such as `NEXT_PUBLIC_*` or `VITE_*`) are not added automatically"

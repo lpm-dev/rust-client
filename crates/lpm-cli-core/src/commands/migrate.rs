@@ -76,6 +76,7 @@ pub async fn run(
         turbo_tasks_translated,
         turbo_warnings,
         linker_warnings,
+        linker_set,
         npmrc_warnings,
         locked_retention,
         pnp_files_removed,
@@ -181,6 +182,9 @@ pub async fn run(
         if !linker_warnings.is_empty() {
             output["linker_warnings"] = serde_json::json!(linker_warnings);
         }
+        if let Some(linker) = linker_set {
+            output["linker_set"] = serde_json::json!(linker);
+        }
         if !pm_field_warnings.is_empty() {
             output["package_manager_warnings"] = serde_json::json!(pm_field_warnings);
         }
@@ -190,17 +194,21 @@ pub async fn run(
         if let Some(removed) = removed_source_lockfile {
             output["removed_source_lockfile"] = serde_json::json!(removed);
         }
-        if let Some((kept, changed)) = locked_retention {
+        if let Some((kept, changed, changed_names)) = locked_retention {
             output["locked_versions_kept"] = serde_json::json!(kept);
             output["locked_versions_changed"] = serde_json::json!(changed);
+            if !changed_names.is_empty() {
+                output["locked_versions_changed_packages"] = serde_json::json!(changed_names);
+            }
         }
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
-        if let Some((kept, changed)) = locked_retention
+        if let Some((kept, changed, changed_names)) = locked_retention
             && (kept > 0 || changed > 0)
         {
+            let detail = format_changed_version_detail(&changed_names);
             install_ui::done_untrusted(&format!(
-                "Locked versions · {kept} kept, {changed} changed"
+                "Locked versions · {kept} kept, {changed} changed{detail}"
             ));
         }
         if !result.skipped.is_empty() {
@@ -214,6 +222,16 @@ pub async fn run(
         }
         if !phantom_dependencies.is_empty() {
             render_post_migrate_phantom_dependencies(&phantom_dependencies);
+        }
+        if no_install {
+            install_ui::detail_line(crate::install_ui::terminal_line!(
+                "  {} Converted lockfile is an unfinalized migration seed ({} is local). Run {} once locally and commit {} before running {}.",
+                install_ui::dim("next:"),
+                install_ui::dim(".lpm/migrate-pins.json"),
+                install_ui::yellow("lpm install --no-frozen-lockfile"),
+                install_ui::yellow(LOCKFILE_NAME),
+                install_ui::yellow("lpm ci"),
+            ));
         }
         install_ui::done("Done · migration completed successfully");
     }
@@ -301,8 +319,9 @@ struct MigrateInstallOutcome {
     turbo_tasks_translated: usize,
     turbo_warnings: Vec<String>,
     linker_warnings: Vec<String>,
+    linker_set: Option<&'static str>,
     npmrc_warnings: Vec<String>,
-    locked_retention: Option<(usize, usize)>,
+    locked_retention: Option<(usize, usize, Vec<String>)>,
     pnp_files_removed: Vec<String>,
     removed_source_lockfile: Option<String>,
     phantom_dependencies: Vec<MigratePhantomDependency>,
@@ -562,7 +581,16 @@ async fn migrate_and_install(
     let audit_config_plan = super::migrate_audit_config::build_plan(&pkg);
     let package_extensions_plan =
         super::migrate_package_extensions::build_plan(&pkg, workspace_root_pkg);
-    let linker_plan = super::migrate_linker::build_plan(&pkg, cwd);
+    let global_config = crate::commands::config::GlobalConfig::load_checked().ok();
+    let is_workspace = workspace.is_some() || nested_workspaces_plan.has_entries();
+    let mut linker_plan = super::migrate_linker::build_plan_for_source(
+        &pkg,
+        cwd,
+        result.source.kind,
+        result.source.version,
+        is_workspace,
+        global_config.as_ref(),
+    );
     let bun_platform_plan = super::migrate_workspace::plan_bun_platform_deps(
         result.source.kind,
         &result.lockfile,
@@ -771,7 +799,11 @@ async fn migrate_and_install(
                 "pnpm_package_extensions_to_translate": package_extensions_plan.to_apply.len(),
             });
             if let Some(linker) = linker_plan.linker_to_apply {
-                output["pnpm_linker_to_translate"] = serde_json::json!(linker);
+                if linker_plan.is_flat_source_default {
+                    output["linker_to_apply"] = serde_json::json!(linker);
+                } else {
+                    output["pnpm_linker_to_translate"] = serde_json::json!(linker);
+                }
             }
             if !linker_plan.warnings.is_empty() {
                 output["linker_warnings"] = serde_json::json!(linker_plan.warnings);
@@ -853,11 +885,19 @@ async fn migrate_and_install(
                 );
             }
             if let Some(linker) = linker_plan.linker_to_apply {
-                eprintln!(
-                    "  {} `nodeLinker` from {} would be translated to `lpm.linker = \"{linker}\"`",
-                    "dry-run".cyan().bold(),
-                    linker_plan.source_label.unwrap_or("pnpm config"),
-                );
+                if linker_plan.is_flat_source_default {
+                    eprintln!(
+                        "  {} Would keep flat node_modules layout from {} (`lpm.linker = \"{linker}\"`)",
+                        "dry-run".cyan().bold(),
+                        linker_plan.source_label.unwrap_or("source package manager"),
+                    );
+                } else {
+                    eprintln!(
+                        "  {} `nodeLinker` from {} would be translated to `lpm.linker = \"{linker}\"`",
+                        "dry-run".cyan().bold(),
+                        linker_plan.source_label.unwrap_or("pnpm config"),
+                    );
+                }
             }
             if nested_workspaces_plan.has_entries() {
                 eprintln!(
@@ -974,7 +1014,8 @@ async fn migrate_and_install(
     restored_source_guard.armed = false;
     struct AppliedMigration {
         completion: super::install::InstallCompletion,
-        locked_retention: Option<(usize, usize)>,
+        locked_retention: Option<(usize, usize, Vec<String>)>,
+        linker_set: Option<&'static str>,
         npmrc_warnings: Vec<String>,
         post_action_warnings: Vec<String>,
         phantom_dependencies: Vec<MigratePhantomDependency>,
@@ -1088,10 +1129,17 @@ async fn migrate_and_install(
                     ));
                 }
                 if let Some(linker) = linker_plan.linker_to_apply {
-                    install_ui::done_untrusted(&format!(
-                        "Translated `nodeLinker` ({}) -> `lpm.linker = \"{linker}\"`",
-                        linker_plan.source_label.unwrap_or("pnpm config"),
-                    ));
+                    if linker_plan.is_flat_source_default {
+                        install_ui::done_untrusted(&format!(
+                            "Kept flat node_modules layout from {} (`lpm.linker = \"{linker}\"`). Run `lpm tidy` to see undeclared imports before switching to `linked`.",
+                            linker_plan.source_label.unwrap_or("source package manager"),
+                        ));
+                    } else {
+                        install_ui::done_untrusted(&format!(
+                            "Translated `nodeLinker` ({}) -> `lpm.linker = \"{linker}\"`",
+                            linker_plan.source_label.unwrap_or("pnpm config"),
+                        ));
+                    }
                 }
             }
         }
@@ -1266,6 +1314,10 @@ async fn migrate_and_install(
 
         // Step N: Install (optional, default on)
         let mut locked_retention = None;
+        let mut applied_linker_set = linker_plan
+            .is_flat_source_default
+            .then_some(linker_plan.linker_to_apply)
+            .flatten();
         if !no_install {
             let pre_install_locked = read_locked_version_map(&lockfile_path);
             if !json {
@@ -1277,106 +1329,165 @@ async fn migrate_and_install(
             let dedupe_options =
                 update.then(super::install::DedupeInstallOptions::for_update);
 
-            let install_result = if workspace.is_some() {
-                super::install::run_recursive_workspace_install(
-                    client,
-                    cwd,
-                    &[],
-                    &[],
-                    &[],
-                    &[],
-                    false,
-                    super::install::RecursiveInstallOptions {
-                        json_output: json,
-                        emit_summary: false,
-                        offline: false,
-                        frozen_lockfile: super::install::FrozenLockfileMode::Never,
-                        force: false,
-                        allow_new: false,
-                        strict_integrity: false,
-                        no_engine_strict: false,
-                        strict_peer_dependencies_override: None,
-                        linker_override: None,
-                        lpm_skills_preference:
+            let is_ws_root = workspace.is_some();
+            let run_migrate_install = |linker_override: Option<lpm_linker::LinkerMode>| {
+                let dedupe_options = dedupe_options.clone();
+                let firewall_bypass_report = std::sync::Arc::clone(&firewall_bypass_report);
+                async move {
+                    if is_ws_root {
+                        super::install::run_recursive_workspace_install(
+                            client,
+                            cwd,
+                            &[],
+                            &[],
+                            &[],
+                            &[],
+                            false,
+                            super::install::RecursiveInstallOptions {
+                                json_output: json,
+                                emit_summary: false,
+                                offline: false,
+                                frozen_lockfile: super::install::FrozenLockfileMode::Never,
+                                force: false,
+                                allow_new: false,
+                                strict_integrity: false,
+                                no_engine_strict: false,
+                                strict_peer_dependencies_override: None,
+                                linker_override,
+                                lpm_skills_preference:
+                                    crate::lpm_skills_config::LpmSkillsPreference::Disabled,
+                                no_security_summary: true,
+                                auto_build: false,
+                                script_policy_override: None,
+                                advisor_override: None,
+                                min_release_age_override: None,
+                                min_release_age_exclude: Vec::new(),
+                                resolution_mode_override: None,
+                                drift_ignore_policy:
+                                    crate::provenance_fetch::DriftIgnorePolicy::default(),
+                                verify_policy:
+                                    crate::provenance_fetch::resolve_verify_policy_no_cli(),
+                                omit_policy: super::install::InstallOmitPolicy::default(),
+                                strict_sandbox: false,
+                                no_sandbox: false,
+                                verbose: false,
+                                audit_after_install: false,
+                                timing: false,
+                                workspace_concurrency: None,
+                                firewall_bypass_report: Some(firewall_bypass_report),
+                                skip_root_lifecycle: false,
+                                dedupe_options,
+                                before_cutoff_nanos: None,
+                                respect_focus: false,
+                                suppress_phantom_warning: true,
+                            },
+                        )
+                        .await
+                    } else {
+                        super::install::run_with_options_with_lpm_root(
+                            client,
+                            cwd,
+                            json,
+                            false, // not offline — need to download tarballs
+                            super::install::FrozenLockfileMode::Never,
+                            false, // force
+                            false, // allow_new
+                            false, // strict_integrity
+                            false, // no_engine_strict
+                            None,  // strict_peer_dependencies_override
+                            linker_override,
                             crate::lpm_skills_config::LpmSkillsPreference::Disabled,
-                        no_security_summary: true,
-                        auto_build: false,
-                        script_policy_override: None,
-                        advisor_override: None,
-                        min_release_age_override: None,
-                        min_release_age_exclude: Vec::new(),
-                        resolution_mode_override: None,
-                        drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy::default(),
-                        verify_policy: crate::provenance_fetch::resolve_verify_policy_no_cli(),
-                        omit_policy: super::install::InstallOmitPolicy::default(),
-                        strict_sandbox: false,
-                        no_sandbox: false,
-                        verbose: false,
-                        audit_after_install: false,
-                        timing: false,
-                        workspace_concurrency: None,
-                        firewall_bypass_report: Some(std::sync::Arc::clone(
-                            &firewall_bypass_report,
-                        )),
-                        skip_root_lifecycle: false,
-                        dedupe_options,
-                        before_cutoff_nanos: None,
-                        respect_focus: false,
-                        suppress_phantom_warning: true,
-                    },
-                )
-                .await
-            } else {
+                            true,  // no_security_summary — migration already showed warnings
+                            false, // auto_build
+                            None,  // target_set: migrate is single-project
+                            None,  // direct_versions_out: migrate does not finalize placeholders
+                            None,  // requested_add_count: migrate is not an add-path install
+                            None,  // script_policy_override: `lpm migrate` does not expose policy flags
+                            None,  // advisor_override: `lpm migrate` does not expose `--advisor`
+                            None,  // min_release_age_override: `lpm migrate` uses the chain
+                            &[],
+                            crate::provenance_fetch::DriftIgnorePolicy::default(), // drift-ignore: `lpm migrate` enforces drift
+                            crate::provenance_fetch::resolve_verify_policy_no_cli(), // verify-policy: `lpm migrate` honors env + config posture chain
+                            crate::commands::install::InstallOmitPolicy::default(),
+                            // `lpm migrate` does not surface its
+                            // own sandbox-mode flags. The env / config / default
+                            // chain inside `rebuild::run` still applies.
+                            false, // strict_sandbox
+                            false, // no_sandbox
+                            false, // verbose: internal pipeline, no user-facing Done footer
+                            false, // audit_after_install: internal pipeline never runs audit
+                            false, // timing: migrate does not expose install's --timing flag
+                            &[],
+                            !json,
+                            json,
+                            Some(
+                                super::install::InstallCallerContext::reporting_firewall_bypasses(
+                                    firewall_bypass_report,
+                                )
+                                .with_dedupe_options(dedupe_options)
+                                .with_suppress_phantom_warning(true),
+                            ),
+                            lpm_common::LpmRoot::from_env()?,
+                        )
+                        .await
+                    }
+                }
+            };
+
+            if workspace.is_none() {
                 super::root_lifecycle::RootProjectLifecycle::load(cwd)?
                     .run_before_install(cwd, json)?;
+            }
 
-                super::install::run_with_options_with_lpm_root(
-                    client,
-                    cwd,
-                    json,
-                    false, // not offline — need to download tarballs
-                    super::install::FrozenLockfileMode::Never,
-                    false, // force
-                    false, // allow_new
-                    false, // strict_integrity
-                    false, // no_engine_strict
-                    None,  // strict_peer_dependencies_override
-                    None,  // linker_override
-                    crate::lpm_skills_config::LpmSkillsPreference::Disabled,
-                    true,  // no_security_summary — migration already showed warnings
-                    false, // auto_build
-                    None,  // target_set: migrate is single-project
-                    None,  // direct_versions_out: migrate does not finalize placeholders
-                    None,  // requested_add_count: migrate is not an add-path install
-                    None,  // script_policy_override: `lpm migrate` does not expose policy flags
-                    None,  // advisor_override: `lpm migrate` does not expose `--advisor`
-                    None,  // min_release_age_override: `lpm migrate` uses the chain
-                    &[],
-                    crate::provenance_fetch::DriftIgnorePolicy::default(), // drift-ignore: `lpm migrate` enforces drift
-                    crate::provenance_fetch::resolve_verify_policy_no_cli(), // verify-policy: `lpm migrate` honors env + config posture chain
-                    crate::commands::install::InstallOmitPolicy::default(),
-                    // `lpm migrate` does not surface its
-                    // own sandbox-mode flags. The env / config / default
-                    // chain inside `rebuild::run` still applies.
-                    false, // strict_sandbox
-                    false, // no_sandbox
-                    false, // verbose: internal pipeline, no user-facing Done footer
-                    false, // audit_after_install: internal pipeline never runs audit
-                    false, // timing: migrate does not expose install's --timing flag
-                    &[],
-                    !json,
-                    json,
-                    Some(
-                        super::install::InstallCallerContext::reporting_firewall_bypasses(
-                            std::sync::Arc::clone(&firewall_bypass_report),
-                        )
-                        .with_dedupe_options(dedupe_options)
-                        .with_suppress_phantom_warning(true),
-                    ),
-                    lpm_common::LpmRoot::from_env()?,
-                )
-                .await
-            };
+            let mut install_result = run_migrate_install(None).await;
+            if let Err(err) = &install_result
+                && linker_plan.is_flat_source_default
+                && lpm_linker::v2::is_flat_hoist_layout_impossibility(err)
+            {
+                let fallback_linker = {
+                    let mut candidate_pkg = lpm_workspace::read_package_json(&pkg_json_path)
+                        .unwrap_or_else(|_| pkg.clone());
+                    if let Some(lpm) = candidate_pkg.lpm.as_mut() {
+                        lpm.linker = None;
+                    }
+                    let global_cfg = crate::commands::config::GlobalConfig::load();
+                    let still_hoists = crate::linker_config::resolve_effective_linker(
+                        None,
+                        &candidate_pkg,
+                        &global_cfg,
+                        cwd,
+                    )
+                    .is_ok_and(|mode| mode == lpm_linker::LinkerMode::Hoisted);
+                    still_hoists.then_some("linked")
+                };
+                let report_fallback_failure = |step: &str, step_err: LpmError| -> LpmError {
+                    if !json {
+                        install_ui::warn_untrusted(&format!(
+                            "flat `hoisted` install failed ({err}) and fallback to `linked` failed while {step}. Run `lpm migrate --rollback` to undo the migration."
+                        ));
+                    }
+                    step_err
+                };
+                update_auto_applied_lpm_linker(&pkg_json_path, fallback_linker)
+                    .map_err(|e| report_fallback_failure("updating package.json", e))?;
+                result.lockfile.write_all(&lockfile_path).map_err(|e| {
+                    report_fallback_failure("rewriting lpm.lock", LpmError::Lockfile(e.to_string()))
+                })?;
+                lpm_migrate::write_migrate_pins(cwd, &result.direct_pins)
+                    .map_err(|e| report_fallback_failure("rewriting migration pins", e))?;
+                applied_linker_set = fallback_linker;
+                linker_plan.linker_to_apply = fallback_linker;
+                let fallback_notice = "flat `hoisted` layout could not represent this dependency graph; falling back to `linked` linker".to_string();
+                if !json {
+                    install_ui::warn_untrusted(&fallback_notice);
+                }
+                post_action_warnings.push(fallback_notice);
+                install_result = run_migrate_install(Some(lpm_linker::LinkerMode::Linked))
+                    .await
+                    .map_err(|retry_err| {
+                        report_fallback_failure("retrying install with `linked` linker", retry_err)
+                    });
+            }
             match install_result {
                 Ok(completion) => {
                     if workspace.is_none() {
@@ -1387,21 +1498,8 @@ async fn migrate_and_install(
                         pre_install_locked.as_ref(),
                         read_locked_version_map(&lockfile_path).as_ref(),
                     ) {
-                        let mut kept = 0usize;
-                        let mut changed = 0usize;
-                        for (name, pre_versions) in pre {
-                            for version in pre_versions {
-                                if post
-                                    .get(name)
-                                    .is_some_and(|versions| versions.contains(version))
-                                {
-                                    kept += 1;
-                                } else {
-                                    changed += 1;
-                                }
-                            }
-                        }
-                        locked_retention = Some((kept, changed));
+                        locked_retention =
+                            Some(super::install::compute_locked_version_retention(pre, post));
                     }
                     let refreshed_pkg = lpm_workspace::read_package_json(&pkg_json_path)
                         .unwrap_or_else(|_| pkg.clone());
@@ -1426,6 +1524,7 @@ async fn migrate_and_install(
                     return Ok(AppliedMigration {
                         completion,
                         locked_retention,
+                        linker_set: applied_linker_set,
                         npmrc_warnings,
                         post_action_warnings,
                         phantom_dependencies,
@@ -1450,6 +1549,7 @@ async fn migrate_and_install(
         Ok(AppliedMigration {
             completion: super::install::InstallCompletion::confirmed(),
             locked_retention,
+            linker_set: applied_linker_set,
             npmrc_warnings,
             post_action_warnings,
             phantom_dependencies: Vec::new(),
@@ -1463,6 +1563,7 @@ async fn migrate_and_install(
     let AppliedMigration {
         completion,
         locked_retention,
+        linker_set,
         npmrc_warnings,
         post_action_warnings,
         phantom_dependencies,
@@ -1479,6 +1580,7 @@ async fn migrate_and_install(
         turbo_tasks_translated,
         turbo_warnings: turbo_plan.warnings,
         linker_warnings: linker_plan.warnings,
+        linker_set,
         npmrc_warnings,
         locked_retention,
         pnp_files_removed: pnp_file_names,
@@ -1487,22 +1589,67 @@ async fn migrate_and_install(
     }))
 }
 
+fn format_changed_version_detail(changed_names: &[String]) -> String {
+    super::install::format_changed_version_detail(changed_names)
+}
+
+fn update_auto_applied_lpm_linker(
+    pkg_path: &Path,
+    replacement: Option<&str>,
+) -> Result<(), LpmError> {
+    let raw = lpm_common::read_text_file_capped(pkg_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+        .map_err(|e| {
+        lpm_migrate::bounded_read_error(format_args!("package.json at {pkg_path:?} unreadable"), e)
+    })?;
+    let mut value: serde_json::Value =
+        serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw))?;
+    match replacement {
+        Some(linker) => {
+            let root_obj = value
+                .as_object_mut()
+                .ok_or_else(|| LpmError::Internal("package.json root must be an object".into()))?;
+            let lpm_entry = root_obj
+                .entry("lpm")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            let lpm_obj = lpm_entry
+                .as_object_mut()
+                .ok_or_else(|| LpmError::Internal("package.json `lpm` must be an object".into()))?;
+            lpm_obj.insert(
+                "linker".to_string(),
+                serde_json::Value::String(linker.to_string()),
+            );
+        }
+        None => {
+            let remove_entire_lpm = if let Some(lpm_obj) = value
+                .get_mut("lpm")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                lpm_obj.remove("linker");
+                lpm_obj.is_empty()
+            } else {
+                return Ok(());
+            };
+            if remove_entire_lpm && let Some(root_obj) = value.as_object_mut() {
+                root_obj.remove("lpm");
+            }
+        }
+    }
+    let rendered = lpm_common::json_edit::format_json_like_original(&raw, &value)
+        .map_err(|e| LpmError::Internal(format!("failed to re-serialize package.json: {e}")))?;
+    lpm_common::write_file_atomic(pkg_path, rendered.as_bytes()).map_err(LpmError::Io)?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn remove_auto_applied_lpm_linker(pkg_path: &Path) -> Result<(), LpmError> {
+    update_auto_applied_lpm_linker(pkg_path, None)
+}
+
 fn read_locked_version_map(
     lockfile_path: &Path,
 ) -> Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>> {
     let lockfile = lpm_lockfile::Lockfile::read_from_file(lockfile_path).ok()?;
-    let mut map: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
-        std::collections::BTreeMap::new();
-    for pkg in lockfile
-        .packages
-        .iter()
-        .chain(lockfile.workspace_packages.values())
-    {
-        map.entry(pkg.name.clone())
-            .or_default()
-            .insert(pkg.version.clone());
-    }
-    Some(map)
+    Some(super::install::locked_version_map_from_lockfile(&lockfile))
 }
 
 fn render_detected_source(result: &lpm_migrate::MigrateResult, dry_run: bool) {
@@ -3837,5 +3984,127 @@ mod tests {
                 && msg.contains(".lpm/migrate-backup/"),
             "JSON error must fold rollback failure and recovery path, got: {msg}"
         );
+    }
+
+    #[test]
+    fn remove_auto_applied_lpm_linker_preserves_bom_crlf_indentation_and_key_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_path = dir.path().join("package.json");
+        let original = "\u{feff}{\r\n\t\"version\": \"1.0.0\",\r\n\t\"name\": \"app\",\r\n\t\"lpm\": {\r\n\t\t\"linker\": \"hoisted\"\r\n\t}\r\n}\r\n";
+        std::fs::write(&pkg_path, original).unwrap();
+        remove_auto_applied_lpm_linker(&pkg_path).unwrap();
+        let after = std::fs::read_to_string(&pkg_path).unwrap();
+        assert!(
+            after.starts_with('\u{feff}'),
+            "must preserve UTF-8 BOM: {after:?}"
+        );
+        assert!(
+            after.contains("\r\n"),
+            "must preserve CRLF line endings: {after:?}"
+        );
+        assert!(
+            after.contains("\t\"version\""),
+            "must preserve tab indentation: {after:?}"
+        );
+        assert!(
+            after.find("\"version\"") < after.find("\"name\""),
+            "must preserve key order: {after:?}"
+        );
+        assert!(
+            !after.contains("\"lpm\""),
+            "must drop empty lpm object: {after:?}"
+        );
+    }
+
+    #[test]
+    fn locked_version_retention_reports_only_newly_added_versions_for_multi_version_packages() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut pre: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        pre.insert(
+            "foo".into(),
+            BTreeSet::from(["1.0.0".into(), "2.0.0".into()]),
+        );
+        pre.insert(
+            "bar".into(),
+            BTreeSet::from(["1.0.0".into(), "2.0.0".into()]),
+        );
+        let mut post: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        post.insert(
+            "foo".into(),
+            BTreeSet::from(["1.0.0".into(), "3.0.0".into()]),
+        );
+        post.insert("bar".into(), BTreeSet::from(["1.0.0".into()]));
+
+        let (kept, changed, entries) =
+            lpm_cli_install::install::compute_locked_version_retention(&pre, &post);
+        assert_eq!(kept, 2);
+        assert_eq!(changed, 2);
+        assert_eq!(
+            entries,
+            vec![
+                "bar 2.0.0 (removed)".to_string(),
+                "foo 2.0.0 -> 3.0.0".to_string()
+            ]
+        );
+
+        // Multiple removed and multiple added versions on the same package stay
+        // grouped into a single entry (linear output, unambiguous when joined).
+        let mut pre_multi: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        pre_multi.insert(
+            "multi".into(),
+            BTreeSet::from(["1.0.0".into(), "2.0.0".into()]),
+        );
+        let mut post_multi: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        post_multi.insert(
+            "multi".into(),
+            BTreeSet::from(["3.0.0".into(), "4.0.0".into()]),
+        );
+        let (kept_m, changed_m, entries_m) =
+            lpm_cli_install::install::compute_locked_version_retention(&pre_multi, &post_multi);
+        assert_eq!(kept_m, 0);
+        assert_eq!(changed_m, 2);
+        assert_eq!(
+            entries_m,
+            vec!["multi 1.0.0/2.0.0 -> 3.0.0/4.0.0".to_string()]
+        );
+    }
+
+    #[test]
+    fn update_auto_applied_lpm_linker_writes_linked_preserving_formatting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg_path = tmp.path().join("package.json");
+        let original = "\u{feff}{\r\n    \"name\": \"rn-app\",\r\n    \"lpm\": {\r\n        \"linker\": \"hoisted\"\r\n    }\r\n}\r\n";
+        std::fs::write(&pkg_path, original).unwrap();
+        update_auto_applied_lpm_linker(&pkg_path, Some("linked")).unwrap();
+        let after = std::fs::read_to_string(&pkg_path).unwrap();
+        assert!(after.starts_with('\u{feff}'));
+        assert!(after.contains("\r\n"));
+        assert!(after.contains("\"linker\": \"linked\""));
+    }
+
+    #[test]
+    fn flat_hoist_layout_impossibility_matches_all_planner_refusals() {
+        for msg in [
+            "flat hoisted linker: dependency nesting depth exceeded maximum (32)",
+            "flat hoisted linker: total placement budget exceeded (50000)",
+            "flat hoisted linker: root dependency \"foo\" cannot be soundly placed",
+            "flat hoisted linker: dependency graph cannot be soundly represented",
+            "flat hoisted linker: cannot place \"foo\" (foo@2.0.0)",
+        ] {
+            let err = LpmError::Store(msg.to_string());
+            assert!(
+                lpm_linker::v2::is_flat_hoist_layout_impossibility(&err),
+                "expected impossibility match for: {msg}"
+            );
+        }
+        // Direct root slot collisions (case-insensitive) cannot be resolved by `linked`.
+        let root_collision = LpmError::Store(
+            "flat hoisted linker: direct dependencies \"a\" and \"A\" collide".to_string(),
+        );
+        assert!(!lpm_linker::v2::is_flat_hoist_layout_impossibility(
+            &root_collision
+        ));
+        let io_err = LpmError::Store("flat hoisted linker: failed to write manifest".to_string());
+        assert!(!lpm_linker::v2::is_flat_hoist_layout_impossibility(&io_err));
     }
 }

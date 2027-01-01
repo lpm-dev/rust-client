@@ -574,8 +574,7 @@ fn load_edge_pins_for_install(
 
     let collect_unfiltered =
         |packages: &[&lpm_lockfile::LockedPackage]| -> Option<Arc<lpm_resolver::EdgePinSet>> {
-            let mut map = lpm_resolver::EdgePinMap::default();
-            let mut targets = lpm_resolver::EdgePinTargetMap::default();
+            let mut map = lpm_resolver::EdgePinTargetedMap::default();
             for &parent in packages {
                 let parent_allowed = is_from_its_registry(parent, routes, client)
                     || is_cross_mirror_registry_with_valid_integrity(parent);
@@ -602,17 +601,17 @@ fn load_edge_pins_for_install(
                         .find(|pair| pair[0] == dep_local)
                         .map_or(dep_local, |pair| pair[1].as_str());
                     let target_canonical = lpm_resolver::CanonicalKey::from_dep_name(target_name);
-                    let key = (
+                    map.entry((
                         parent_canonical.clone(),
                         parent_version.clone(),
                         dep_local.to_string(),
-                    );
-                    targets.entry(key.clone()).or_insert(target_canonical);
-                    map.entry(key).or_default().push(dep_version);
+                        target_canonical,
+                    ))
+                    .or_default()
+                    .push(dep_version);
                 }
             }
-            (!map.is_empty())
-                .then(|| Arc::new(lpm_resolver::EdgePinSet::with_targets(map, targets)))
+            (!map.is_empty()).then(|| Arc::new(lpm_resolver::EdgePinSet::from_targeted(map)))
         };
 
     let active_path = workspace_lockfile::active_lockfile_path(project_dir);
@@ -3766,6 +3765,7 @@ async fn run_with_options_under_store_lock_inner(
         workspace_root_provider_state_changed,
         importer_snapshot_changed,
         overrides_match_lockfile,
+        changed_override_set,
         loaded_lockfile: validated_lockfile,
     } = validate_install_lockfile_state(LockfileValidationInput {
         project_dir,
@@ -4550,6 +4550,19 @@ async fn run_with_options_under_store_lock_inner(
     let standalone_lockfile_is_migrated = validated_lockfile.as_ref().is_some_and(|lf| {
         lf.metadata.resolved_with.as_deref() == Some(lpm_migrate::MIGRATED_LOCKFILE_RESOLVER)
     });
+    let pre_migrate_locked_versions: Option<
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    > = (standalone_lockfile_is_migrated
+        && !workspace_lockfile::active()
+        && !json_output
+        && emit_install_report
+        && !expectations.suppress_phantom_warning)
+        .then(|| {
+            validated_lockfile
+                .as_ref()
+                .map(|lf| locked_version_map_from_lockfile(lf))
+        })
+        .flatten();
     let lockfile_is_migrated =
         workspace_lockfile::has_migrated_staging() || standalone_lockfile_is_migrated;
     if lockfile_result.is_none() {
@@ -4640,6 +4653,11 @@ async fn run_with_options_under_store_lock_inner(
                     &arc_client,
                     validated_lockfile.as_deref(),
                     &excluded_staged,
+                ) && let Some(edge_pins) = filter_edge_pins_for_override_drift(
+                    edge_pins,
+                    changed_override_set.as_ref(),
+                    lockfile_is_migrated,
+                    &override_drift,
                 ) {
                     resolver_policy = resolver_policy.with_edge_preferred_versions(edge_pins);
                 }
@@ -6347,6 +6365,18 @@ async fn run_with_options_under_store_lock_inner(
         && standalone_lockfile_is_migrated
     {
         lpm_migrate::remove_migrate_pins(project_dir);
+        if let Some(pre) = pre_migrate_locked_versions.as_ref()
+            && let Some(committed) = lockfile_write_result.committed_lockfile.as_ref()
+        {
+            let post = locked_version_map_from_lockfile(committed);
+            let (kept, changed, changed_entries) = compute_locked_version_retention(pre, &post);
+            if kept > 0 || changed > 0 {
+                let detail = format_changed_version_detail(&changed_entries);
+                crate::install_ui::done_untrusted(&format!(
+                    "Migrated lockfile finalized · {kept} kept, {changed} changed{detail}"
+                ));
+            }
+        }
     }
     if let Some(opts) = expectations.dedupe_options.as_ref() {
         opts.linked_node_modules
@@ -6892,11 +6922,115 @@ fn collect_own_required_registry_peers(
     out
 }
 
+pub fn locked_version_map_from_lockfile(
+    lockfile: &lpm_lockfile::Lockfile,
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    let mut map: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for pkg in lockfile
+        .packages
+        .iter()
+        .chain(lockfile.workspace_packages.values())
+    {
+        map.entry(pkg.name.clone())
+            .or_default()
+            .insert(pkg.version.clone());
+    }
+    map
+}
+
+pub fn compute_locked_version_retention(
+    pre: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    post: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+) -> (usize, usize, Vec<String>) {
+    let mut kept = 0usize;
+    let mut changed = 0usize;
+    let mut changed_entries: Vec<String> = Vec::new();
+    for (name, pre_versions) in pre {
+        let post_versions = post.get(name);
+        let mut removed: Vec<&str> = Vec::new();
+        for version in pre_versions {
+            if post_versions.is_some_and(|vs| vs.contains(version)) {
+                kept += 1;
+            } else {
+                removed.push(version.as_str());
+            }
+        }
+        if removed.is_empty() {
+            continue;
+        }
+        changed += removed.len();
+        let added: Vec<&str> = post_versions
+            .map(|post_vs| {
+                post_vs
+                    .iter()
+                    .filter(|v| !pre_versions.contains(*v))
+                    .map(String::as_str)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if added.is_empty() {
+            changed_entries.push(format!("{name} {} (removed)", removed.join("/")));
+        } else {
+            changed_entries.push(format!(
+                "{name} {} -> {}",
+                removed.join("/"),
+                added.join("/")
+            ));
+        }
+    }
+    (kept, changed, changed_entries)
+}
+
+pub fn format_changed_version_detail(changed_names: &[String]) -> String {
+    if changed_names.is_empty() {
+        return String::new();
+    }
+    const MAX_NAMED: usize = 8;
+    let shown: Vec<&str> = changed_names
+        .iter()
+        .take(MAX_NAMED)
+        .map(String::as_str)
+        .collect();
+    if changed_names.len() > MAX_NAMED {
+        format!(
+            " ({}, +{} more)",
+            shown.join(", "),
+            changed_names.len() - MAX_NAMED
+        )
+    } else {
+        format!(" ({})", shown.join(", "))
+    }
+}
+
 fn should_propagate_cross_arch_runtime_error(error: &LpmError) -> bool {
     matches!(
         error,
         LpmError::Lockfile(_) | LpmError::InstallPolicy(_) | LpmError::IntegrityMismatch { .. }
     ) || lpm_runtime::download::is_locked_checksum_or_sidecar_error(error)
+}
+
+fn filter_edge_pins_for_override_drift(
+    edge_pins: Arc<lpm_resolver::EdgePinSet>,
+    changed_override_set: Option<&validation::ChangedOverrides>,
+    lockfile_is_migrated: bool,
+    override_drift: &lockfile::OverrideDrift,
+) -> Option<Arc<lpm_resolver::EdgePinSet>> {
+    if !lockfile_is_migrated
+        && matches!(
+            override_drift,
+            lockfile::OverrideDrift::LocalFingerprint { .. } | lockfile::OverrideDrift::Unrecorded
+        )
+    {
+        return None;
+    }
+    match changed_override_set {
+        Some(validation::ChangedOverrides::DropAll) => None,
+        Some(validation::ChangedOverrides::Diff { locked, current }) => {
+            Some(Arc::new(edge_pins.with_override_diff(locked, current)))
+        }
+        None => Some(edge_pins),
+    }
 }
 
 #[cfg(test)]
@@ -7003,5 +7137,59 @@ mod lowest_direct_range_warning_tests {
         assert!(!super::should_propagate_cross_arch_runtime_error(
             &lpm_common::LpmError::Network("temporary offline failure".to_string())
         ));
+    }
+
+    #[test]
+    fn filter_edge_pins_handles_drop_all_legacy_drift_and_migrated_unrecorded_lockfiles() {
+        let parent = lpm_resolver::CanonicalKey::from_dep_name("parent");
+        let parent_v = lpm_resolver::NpmVersion::parse("1.0.0").unwrap();
+        let target = lpm_resolver::CanonicalKey::from_dep_name("bar");
+        let v1 = lpm_resolver::NpmVersion::parse("1.0.0").unwrap();
+        let mut map = lpm_resolver::EdgePinTargetedMap::default();
+        map.insert((parent, parent_v, "foo".to_string(), target), vec![v1]);
+        let pins = std::sync::Arc::new(lpm_resolver::EdgePinSet::from_targeted(map));
+
+        assert!(
+            super::filter_edge_pins_for_override_drift(
+                std::sync::Arc::clone(&pins),
+                Some(&super::validation::ChangedOverrides::DropAll),
+                false,
+                &super::lockfile::OverrideDrift::Lockfile,
+            )
+            .is_none(),
+            "DropAll must fail closed and drop edge pins"
+        );
+        assert!(
+            super::filter_edge_pins_for_override_drift(
+                std::sync::Arc::clone(&pins),
+                None,
+                false,
+                &super::lockfile::OverrideDrift::LocalFingerprint {
+                    recorded: "old".to_string(),
+                },
+            )
+            .is_none(),
+            "non-migrated legacy lockfile with LocalFingerprint drift must drop edge pins"
+        );
+        assert!(
+            super::filter_edge_pins_for_override_drift(
+                std::sync::Arc::clone(&pins),
+                None,
+                false,
+                &super::lockfile::OverrideDrift::Unrecorded,
+            )
+            .is_none(),
+            "non-migrated legacy lockfile with Unrecorded drift must drop edge pins"
+        );
+        assert!(
+            super::filter_edge_pins_for_override_drift(
+                pins,
+                None,
+                true,
+                &super::lockfile::OverrideDrift::Unrecorded,
+            )
+            .is_some(),
+            "migrated lockfile with Unrecorded drift must preserve its migrated edge pins"
+        );
     }
 }

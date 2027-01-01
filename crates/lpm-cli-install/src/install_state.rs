@@ -2980,7 +2980,7 @@ pub fn check_install_state_with_parsed_manifest_and_lazy_lockfile_with_security_
     allow_mtime_fast_path: bool,
     precomputed_security_state: Option<&ReadonlySecurityVerificationState>,
 ) -> InstallState {
-    let linker_mode = match if workspace_detected
+    let configured_linker = match if workspace_detected
         && package
             .lpm
             .as_ref()
@@ -2999,6 +2999,15 @@ pub fn check_install_state_with_parsed_manifest_and_lazy_lockfile_with_security_
         Ok((mode, _)) => mode,
         Err(_) => return invalid_linker_state(project_dir, pkg_content),
     };
+    let state = lpm_common::read_text_file_capped(
+        &project_dir.join(".lpm/install-hash"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )
+    .ok();
+    let linker_mode = state
+        .as_deref()
+        .and_then(|recorded| resolve_recorded_linker_override(recorded, configured_linker))
+        .unwrap_or(configured_linker);
     let object_integrity_policy = match lpm_cli_config::resolve_object_integrity_policy(cfg) {
         Ok(policy) => policy,
         Err(_) => return invalid_integrity_state(project_dir, pkg_content, linker_mode),
@@ -3009,11 +3018,6 @@ pub fn check_install_state_with_parsed_manifest_and_lazy_lockfile_with_security_
             Ok(false) => SecurityAnalysisPolicy::Disabled,
             Err(_) => return invalid_integrity_state(project_dir, pkg_content, linker_mode),
         };
-    let state = lpm_common::read_text_file_capped(
-        &project_dir.join(".lpm/install-hash"),
-        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
-    )
-    .ok();
     let Ok(engine_key) = crate::commands::install::dev_dependency_engine_key_with_workspace_hint(
         project_dir,
         state.as_deref(),
@@ -3084,7 +3088,27 @@ pub fn check_install_state_with_content_and_config(
     pkg_content: &str,
     cfg: &lpm_cli_config::GlobalConfig,
 ) -> InstallState {
-    let linker_mode = match crate::linker_config::resolve_effective_linker_from_bytes(
+    check_install_state_with_content_and_config_inner(project_dir, pkg_content, cfg, false)
+}
+
+/// Like [`check_install_state_with_content_and_config`], but honors a recorded
+/// one-run `--linker` override (`lo:<configured_linker>`) for run/dev freshness
+/// checks as long as the project's configured linker has not changed.
+pub fn check_install_state_with_content_and_config_for_verify_deps(
+    project_dir: &Path,
+    pkg_content: &str,
+    cfg: &lpm_cli_config::GlobalConfig,
+) -> InstallState {
+    check_install_state_with_content_and_config_inner(project_dir, pkg_content, cfg, true)
+}
+
+fn check_install_state_with_content_and_config_inner(
+    project_dir: &Path,
+    pkg_content: &str,
+    cfg: &lpm_cli_config::GlobalConfig,
+    accept_one_run_linker_override: bool,
+) -> InstallState {
+    let configured_linker = match crate::linker_config::resolve_effective_linker_from_bytes(
         None,
         pkg_content,
         cfg,
@@ -3092,6 +3116,19 @@ pub fn check_install_state_with_content_and_config(
     ) {
         Ok(mode) => mode,
         Err(_) => return invalid_linker_state(project_dir, pkg_content),
+    };
+    let state = lpm_common::read_text_file_capped(
+        &project_dir.join(".lpm/install-hash"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )
+    .ok();
+    let linker_mode = if accept_one_run_linker_override {
+        state
+            .as_deref()
+            .and_then(|recorded| resolve_recorded_linker_override(recorded, configured_linker))
+            .unwrap_or(configured_linker)
+    } else {
+        configured_linker
     };
     let object_integrity_policy = match lpm_cli_config::resolve_object_integrity_policy(cfg) {
         Ok(policy) => policy,
@@ -3103,11 +3140,6 @@ pub fn check_install_state_with_content_and_config(
             Ok(false) => SecurityAnalysisPolicy::Disabled,
             Err(_) => return invalid_integrity_state(project_dir, pkg_content, linker_mode),
         };
-    let state = lpm_common::read_text_file_capped(
-        &project_dir.join(".lpm/install-hash"),
-        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
-    )
-    .ok();
     let Ok(engine_key) =
         crate::commands::install::dev_dependency_engine_key(project_dir, state.as_deref())
     else {
@@ -7659,6 +7691,38 @@ pub fn global_config_requires_recorded_security_verification(
     sig || scope || avail || tp
 }
 
+fn parse_recorded_linker_line(content: &str) -> Option<lpm_linker::LinkerMode> {
+    content
+        .lines()
+        .find_map(|line| line.strip_prefix("l:"))
+        .and_then(|raw| lpm_linker::LinkerMode::parse_str(raw).ok())
+}
+
+fn parse_recorded_linker_override_base_line(content: &str) -> Option<lpm_linker::LinkerMode> {
+    content
+        .lines()
+        .find_map(|line| line.strip_prefix("lo:"))
+        .and_then(|raw| lpm_linker::LinkerMode::parse_str(raw).ok())
+}
+
+fn resolve_recorded_linker_override(
+    recorded: &str,
+    configured_linker: lpm_linker::LinkerMode,
+) -> Option<lpm_linker::LinkerMode> {
+    if crate::linker_config::read_linker_env()
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return None;
+    }
+    let base = parse_recorded_linker_override_base_line(recorded)?;
+    if base != configured_linker {
+        return None;
+    }
+    parse_recorded_linker_line(recorded)
+}
+
 pub fn parse_recorded_resolution_mode(content: &str) -> lpm_resolver::ResolutionMode {
     let Some(policy) = parse_release_age_policy_line(content) else {
         return lpm_resolver::ResolutionMode::Highest;
@@ -7893,6 +7957,18 @@ fn write_install_hash_with_metadata(
     )
     .unwrap_or_default();
     let global_cfg = lpm_cli_config::GlobalConfig::load();
+    if crate::linker_config::current_linker_override().is_some()
+        && let Ok(configured_linker) = crate::linker_config::resolve_persistent_linker_from_bytes(
+            &manifest,
+            &global_cfg,
+            project_dir,
+        )
+        && configured_linker != linker_mode
+    {
+        content.push_str("lo:");
+        content.push_str(configured_linker.as_str());
+        content.push('\n');
+    }
     let strict_hoist_tag = if linker_mode == lpm_linker::LinkerMode::Hoisted {
         "flat"
     } else if crate::linker_config::resolve_effective_strict_hoist_for_linker_from_bytes(
@@ -8395,6 +8471,10 @@ pub struct OmitInstallState {
     pub has_node_modules: bool,
     #[serde(default)]
     pub linker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linker_override_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_hoist: Option<bool>,
     #[serde(default)]
     pub store_version: String,
     #[serde(default)]
@@ -8447,12 +8527,37 @@ pub fn record_omit_install_state(
         store_version,
     );
     let patch_fingerprint = patched_dependencies_fingerprint(project_dir, &pkg_content);
+    let global_cfg = lpm_cli_config::GlobalConfig::load();
+    let linker_override_base = crate::linker_config::current_linker_override()
+        .is_some()
+        .then(|| {
+            crate::linker_config::resolve_persistent_linker_from_bytes(
+                &pkg_content,
+                &global_cfg,
+                project_dir,
+            )
+            .ok()
+            .filter(|&configured| configured != linker_mode)
+            .map(|configured| configured.as_str().to_string())
+        })
+        .flatten();
+    let strict_hoist = Some(
+        crate::linker_config::resolve_effective_strict_hoist_for_linker_from_bytes(
+            linker_mode,
+            crate::linker_config::current_strict_hoist_override(),
+            &pkg_content,
+            &global_cfg,
+            project_dir,
+        ),
+    );
     let state = OmitInstallState {
         install_hash,
         omit_dev: omit_policy.dev,
         omit_optional: omit_policy.optional,
         has_node_modules: project_dir.join("node_modules").is_dir(),
         linker: linker_mode.as_str().to_string(),
+        linker_override_base,
+        strict_hoist,
         store_version: store_version.to_string(),
         platform: current_platform_key(),
         resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode)
@@ -13890,6 +13995,120 @@ mod tests {
         assert!(
             calls <= member_count * 2 + 10,
             "workspace freshness must canonicalize each path O(1) times across all importers, got {calls} calls for {member_count} members"
+        );
+    }
+
+    #[test]
+    fn verify_deps_freshness_accepts_one_run_linker_override_until_config_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = scoped_home_for(dir.path());
+        let pkg_json = r#"{"name":"demo","version":"1.0.0","dependencies":{"is-odd":"3.0.1"}}"#;
+        std::fs::write(dir.path().join("package.json"), pkg_json).unwrap();
+        std::fs::write(dir.path().join("lpm.lock"), "").unwrap();
+        std::fs::create_dir_all(dir.path().join("node_modules")).unwrap();
+        let pkg: lpm_workspace::PackageJson = serde_json::from_str(pkg_json).unwrap();
+        let global = lpm_cli_config::GlobalConfig::empty();
+
+        let store_version = lpm_store::StoreVersion::from_env();
+        let object_integrity_policy =
+            lpm_cli_config::resolve_object_integrity_policy(&global).unwrap();
+        let security_analysis_policy =
+            if crate::source_analysis_config::read_install_time_source_analysis(&global).unwrap() {
+                SecurityAnalysisPolicy::Enabled
+            } else {
+                SecurityAnalysisPolicy::Disabled
+            };
+        let engine_key = crate::commands::install::dev_dependency_engine_key_with_workspace_hint(
+            dir.path(),
+            None,
+            false,
+        )
+        .unwrap();
+        let file_link_input = collect_file_link_manifest_input(
+            dir.path(),
+            pkg_json,
+            store_version,
+            LockRootPeerHint::FromContent(""),
+        );
+        let hash = compute_install_hash_v10_streamed_with_manifests(
+            pkg_json,
+            |_| {},
+            |hasher| file_link_input.feed_to_hasher(hasher),
+            lpm_linker::LinkerMode::Hoisted,
+            object_integrity_policy,
+            &PlatformTuple::current(),
+            InstallHashContext {
+                dependency_engine_key: &engine_key,
+                security_analysis_policy,
+            },
+        );
+        crate::linker_config::sync_scope_linker_override(
+            Some(lpm_linker::LinkerMode::Hoisted),
+            || {
+                write_install_hash_with_known_runtime_state(
+                    dir.path(),
+                    &hash,
+                    lpm_linker::LinkerMode::Hoisted,
+                    object_integrity_policy,
+                    &PlatformTuple::current(),
+                    &engine_key,
+                    KnownInstallHashRuntimeState {
+                        lockfile_path: &dir.path().join("lpm.lock"),
+                        node_runtime_fingerprint: None,
+                        security_analysis_policy,
+                        sync_noop_proof: None,
+                        release_age_policy_key: None,
+                        security_verification_key: None,
+                        libc_answers_key: None,
+                    },
+                )
+            },
+        )
+        .unwrap();
+
+        let verify_state =
+            check_install_state_with_parsed_manifest_and_lazy_lockfile_with_security_state(
+                dir.path(),
+                pkg_json,
+                &pkg,
+                &global,
+                false,
+                None,
+                None,
+                false,
+                None,
+            );
+        assert!(
+            verify_state.up_to_date,
+            "freshness check after `lpm install --linker hoisted` must not warn out of date"
+        );
+
+        let install_state =
+            check_install_state_with_content_and_config(dir.path(), pkg_json, &global);
+        assert!(
+            !install_state.up_to_date,
+            "plain `lpm install` without --linker must still reconcile back to the configured layout"
+        );
+
+        let updated_pkg_json = r#"{"name":"demo","version":"1.0.0","dependencies":{"is-odd":"3.0.1"},"lpm":{"linker":"isolated"}}"#;
+        std::fs::write(dir.path().join("package.json"), updated_pkg_json).unwrap();
+        let updated_pkg: lpm_workspace::PackageJson =
+            serde_json::from_str(updated_pkg_json).unwrap();
+        let after_config_change =
+            check_install_state_with_parsed_manifest_and_lazy_lockfile_with_security_state(
+                dir.path(),
+                updated_pkg_json,
+                &updated_pkg,
+                &global,
+                false,
+                None,
+                None,
+                false,
+                None,
+            );
+        assert!(
+            !after_config_change.up_to_date,
+            "changing package.json > lpm.linker must invalidate a prior one-run --linker override"
         );
     }
 }

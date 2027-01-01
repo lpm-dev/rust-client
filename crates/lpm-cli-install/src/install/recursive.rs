@@ -776,6 +776,9 @@ async fn run_selected_workspace_install(
                 )?,
             ),
         };
+        if options.json_output || !options.emit_summary || options.suppress_phantom_warning {
+            workspace_lockfile_coordinator.suppress_migration_summary();
+        }
         if workspace_frozen {
             // Before any target's hooks, as the install would refuse it.
             if options.force {

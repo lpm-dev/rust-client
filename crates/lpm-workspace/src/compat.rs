@@ -141,7 +141,7 @@ pub const ENGINES_NPM_IGNORED_META: ManifestCompatCatalogEntry = ManifestCompatC
     name: "Manifest compat: engines.npm",
     description: "`engines.npm` is declared but LPM is not the npm CLI and does not enforce its constraint.",
     when_fires: "`engines.npm` is set on the (workspace root) `package.json`.",
-    remediation: "Remove the field, or accept that LPM ignores it. `engines.node` and `engines.lpm` are enforced.",
+    remediation: "LPM does not enforce `engines.npm`; keep it if other tooling or contributors expect it. `engines.node` and `engines.lpm` are enforced.",
     possible_severities: &["warn"],
 };
 
@@ -151,7 +151,7 @@ pub const ENGINES_PNPM_IGNORED_META: ManifestCompatCatalogEntry = ManifestCompat
     name: "Manifest compat: engines.pnpm",
     description: "`engines.pnpm` is declared but LPM does not enforce pnpm's version constraint.",
     when_fires: "`engines.pnpm` is set on the (workspace root) `package.json`.",
-    remediation: "Remove the field, or accept that LPM ignores it. `engines.node` and `engines.lpm` are enforced.",
+    remediation: "LPM does not enforce `engines.pnpm`; keep it if other tooling or contributors expect it. `engines.node` and `engines.lpm` are enforced.",
     possible_severities: &["warn"],
 };
 
@@ -161,7 +161,7 @@ pub const ENGINES_YARN_IGNORED_META: ManifestCompatCatalogEntry = ManifestCompat
     name: "Manifest compat: engines.yarn",
     description: "`engines.yarn` is declared but LPM does not enforce yarn's version constraint.",
     when_fires: "`engines.yarn` is set on the (workspace root) `package.json`.",
-    remediation: "Remove the field, or accept that LPM ignores it. `engines.node` and `engines.lpm` are enforced.",
+    remediation: "LPM does not enforce `engines.yarn`; keep it if other tooling or contributors expect it. `engines.node` and `engines.lpm` are enforced.",
     possible_severities: &["warn"],
 };
 
@@ -529,8 +529,8 @@ fn detect_engines_other_pm_ignored(pkg: &PackageJson) -> Vec<ManifestCompatIssue
                 "use `lpm.json > runtime.bun` when the project needs a managed Bun binary on PATH. \
                  LPM does not enforce `engines.bun`; `engines.node` and `engines.lpm` are enforced."
             } else {
-                "remove the field or use `engines.lpm` to constrain the LPM CLI \
-                 version. LPM enforces `engines.lpm` and `engines.node` only."
+                "LPM enforces `engines.lpm` and `engines.node` only; use `engines.lpm` if you \
+                 also want to constrain the LPM CLI version."
             };
             out.push(ManifestCompatIssue {
                 code,
@@ -1071,5 +1071,28 @@ mod tests {
                 .contains(&"GHSA-1111-2222-3333".to_string())
         );
         assert!(audit_drift.entries.contains(&"CVE-2026-0001".to_string()));
+    }
+
+    #[test]
+    fn engines_npm_remediation_does_not_advise_removing_field() {
+        let dir = tempfile::tempdir().unwrap();
+        create_package_json(
+            dir.path(),
+            r#"{"name":"my-app","version":"1.0.0","engines":{"npm":">=9"}}"#,
+        );
+        let pkg = read_package_json(&dir.path().join("package.json")).unwrap();
+        let issues = pkg.manifest_compat_issues();
+        let issue = issue_with_code(&issues, "engines_npm_ignored")
+            .expect("engines.npm must still report engines_npm_ignored");
+        assert!(
+            !issue.remediation.contains("remove the field"),
+            "engines.npm remediation must not advise deleting the field: {}",
+            issue.remediation
+        );
+        assert!(
+            issue.remediation.contains("engines.lpm"),
+            "engines.npm remediation should still mention engines.lpm: {}",
+            issue.remediation
+        );
     }
 }

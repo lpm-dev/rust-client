@@ -92,9 +92,9 @@ pub use self::compat_island::project_compatibility_bins_ready;
 pub use self::flat_hoist::{
     HOISTED_MANIFEST_MAX_BYTES, HOISTED_V2_ID_FILENAME, HOISTED_V2_MANIFEST_FILENAME,
     HOISTED_V2_NM_ID_FILENAME, HoistedV2Entry, HoistedV2Manifest, hoisted_v2_id_path,
-    hoisted_v2_manifest_path, hoisted_v2_nm_id_path, link_packages_flat_hoisted,
-    read_hoisted_v2_generation_id, refresh_flat_hoisted_bins, remove_hoisted_v2_state,
-    workspace_members_reference_shared_store,
+    hoisted_v2_manifest_path, hoisted_v2_nm_id_path, is_flat_hoist_layout_impossibility,
+    link_packages_flat_hoisted, read_hoisted_v2_generation_id, refresh_flat_hoisted_bins,
+    remove_hoisted_v2_state, workspace_members_reference_shared_store,
 };
 use self::keymap::derive_graph_keys;
 pub use self::keymap::{GraphKeyCache, KeyMap};

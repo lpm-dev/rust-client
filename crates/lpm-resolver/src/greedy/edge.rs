@@ -385,7 +385,11 @@ pub(super) fn process_edge_with_preferred(
             let is_direct = is_direct_manifest_edge(edge, state);
             let parent_ctx = (edge.parent != 0).then(|| {
                 let node = &state.nodes[edge.parent as usize];
-                (&node.canonical, &node.version)
+                (
+                    &node.canonical,
+                    &node.version,
+                    state.edge_canonical_hops_for(edge),
+                )
             });
             find_best_version_with_policy_for_parent_edge(
                 &edge.canonical,
@@ -495,9 +499,29 @@ pub(super) fn process_edge_with_preferred(
                     state.root_aliases.remove(&edge.local_name);
                 }
             }
+            let hop_entry = (edge.canonical.clone(), natural.cloned());
+            let hops = state
+                .edge_canonical_hops
+                .entry(edge.parent)
+                .or_default()
+                .entry(edge.local_name.clone())
+                .or_default();
+            if let Some(slot) = hops
+                .iter_mut()
+                .find(|(c, nat)| c == &hop_entry.0 && nat.is_none())
+            {
+                slot.1 = hop_entry.1;
+            } else if !hops.contains(&hop_entry) {
+                hops.push(hop_entry);
+            }
             let mut redirected = edge.clone();
             redirected.canonical = CanonicalKey::from_dep_name(alias_pkg);
             redirected.range = redirect_range;
+            state
+                .alias_override_edges
+                .entry(edge.parent)
+                .or_default()
+                .insert(edge.local_name.clone());
             if alias_target.is_local_version() {
                 state
                     .local_override_alias_edges
@@ -768,7 +792,11 @@ fn process_edge_inner(
             let is_direct = is_direct_manifest_edge(edge, state);
             let parent_ctx = (edge.parent != 0).then(|| {
                 let node = &state.nodes[edge.parent as usize];
-                (&node.canonical, &node.version)
+                (
+                    &node.canonical,
+                    &node.version,
+                    state.edge_canonical_hops_for(edge),
+                )
             });
             let version = match find_best_version_with_policy_for_parent_edge(
                 &edge.canonical,
@@ -937,18 +965,28 @@ fn process_edge_inner(
             .split_targets()
             .contains(edge.canonical.as_canonical_cow().as_ref());
     let is_undeclared_root = is_root_edge && state.undeclared_root_names.contains(&edge.local_name);
+    let parent_node = &state.nodes[edge.parent as usize];
     let edge_pin_matched = !is_root_edge
-        && edge.range.dist_tag().is_none()
+        && (edge.range.dist_tag().is_none()
+            || (super::version::is_pure_dist_tag(&edge.range)
+                && state.policy.allows_transitive_tag_pin(
+                    &parent_node.canonical,
+                    &parent_node.version,
+                    &edge.local_name,
+                )))
         && state
             .policy
-            .edge_pins_for(
-                &state.nodes[edge.parent as usize].canonical,
-                &state.nodes[edge.parent as usize].version,
+            .edge_pins_for_edge(
+                &parent_node.canonical,
+                &parent_node.version,
                 &edge.local_name,
+                state.edge_canonical_hops_for(edge),
+                &edge.canonical,
             )
             .is_some_and(|pins| pins.contains(&target_version));
     let must_exact_match = (is_root_edge && !is_undeclared_root)
         || override_selected
+        || (state.is_alias_override_edge(edge) && super::version::is_pure_dist_tag(&edge.range))
         || split_gate
         || edge_pin_matched;
     let root_id = if must_exact_match {

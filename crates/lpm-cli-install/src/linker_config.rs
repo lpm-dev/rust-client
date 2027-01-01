@@ -47,13 +47,13 @@ pub enum LinkerModeSource {
     /// directly depends on `react-native` or `expo`, whose Jest presets do not
     /// recognize `.lpm/` virtual-store paths.
     ReactNativeAutoDetected,
-    /// No explicit override; auto-resolved to `Isolated` because
+    /// No explicit override; auto-resolved to `Linked` because
     /// [`lpm_workspace::discover_workspace`] found a workspace root
     /// (npm/yarn `workspaces` field or `pnpm-workspace.yaml`) at the
     /// project dir or any ancestor.
     WorkspaceAutoDetected,
     /// No explicit override and not a workspace project — fell through
-    /// to [`LinkerMode::default`] (Hoisted).
+    /// to [`LinkerMode::default`] (`Linked`).
     Default,
 }
 
@@ -778,19 +778,17 @@ pub fn emit_react_native_linker_notice(
 
 /// Resolve the FULL linker chain to a single concrete `LinkerMode`.
 /// Precedence: `cli_override` > `LPM_LINKER` > `package.json > lpm > linker` >
-/// `~/.lpm/config.toml > linker` > workspace detection > default hoisted.
+/// `~/.lpm/config.toml > linker` > Jest-scoped React Native auto-detection >
+/// workspace detection > default `Linked`.
 ///
 /// This is the single source of truth used by both the install pipeline's
 /// validation seam (where errors must surface loudly) AND the freshness
 /// path (where the resolved mode is folded into the install-hash so a
 /// post-install env or config change invalidates the "up to date" cache).
 ///
-/// `project_dir` powers the workspace-detection step: a project sitting under a workspace root
-/// auto-resolves to `Isolated` even without an explicit
-/// `package.json > lpm > linker` setting. Single-package projects keep
-/// the default `Hoisted`. Adding/removing a workspace globs file flips
-/// the resolved mode, which feeds into the install-hash and triggers a
-/// re-link on the next install — no manual cache bust required.
+/// `project_dir` powers workspace detection and workspace-root `lpm.linker`
+/// inheritance. Both workspace and single-package projects default to `Linked`
+/// unless an explicit setting (or Jest-scoped React Native auto-hoist) applies.
 ///
 /// Errors carry the offending surface in their message so callers can
 /// produce useful diagnostics without re-deriving the source.
@@ -894,6 +892,23 @@ pub fn resolve_effective_linker_with_source_and_workspace_root(
             LinkerMode::parse_str(&s).map_err(|e| format!("invalid LPM_LINKER value: {e}"))?;
         return Ok((mode, LinkerModeSource::EnvVar));
     }
+    resolve_persistent_linker_with_source_and_workspace_root(
+        pkg,
+        workspace_root_pkg,
+        cfg,
+        workspace_detected,
+    )
+}
+
+/// Resolve the persistent configured linker mode ignoring CLI `--linker` and
+/// `LPM_LINKER` environment overrides. Used when recording the base linker for
+/// one-run `--linker` freshness tracking.
+pub fn resolve_persistent_linker_with_source_and_workspace_root(
+    pkg: &PackageJson,
+    workspace_root_pkg: Option<&PackageJson>,
+    cfg: &GlobalConfig,
+    workspace_detected: bool,
+) -> Result<(LinkerMode, LinkerModeSource), String> {
     if let Some(s) = pkg.lpm.as_ref().and_then(|l| l.linker.as_deref()) {
         let mode = LinkerMode::parse_str(s)
             .map_err(|e| format!("invalid `lpm.linker` in package.json: {e}"))?;
@@ -928,6 +943,48 @@ pub fn resolve_effective_linker_with_source_and_workspace_root(
         return Ok((LinkerMode::Linked, LinkerModeSource::WorkspaceAutoDetected));
     }
     Ok((LinkerMode::default(), LinkerModeSource::Default))
+}
+
+pub fn resolve_persistent_linker_from_bytes(
+    pkg_content: &str,
+    cfg: &GlobalConfig,
+    project_dir: &Path,
+) -> Result<LinkerMode, String> {
+    let pkg: PackageJson = match serde_json::from_str(lpm_common::strip_utf8_bom_str(pkg_content)) {
+        Ok(p) => p,
+        Err(_) => return Ok(LinkerMode::default()),
+    };
+    if let Some(s) = pkg.lpm.as_ref().and_then(|l| l.linker.as_deref()) {
+        return LinkerMode::parse_str(s)
+            .map_err(|e| format!("invalid `lpm.linker` in package.json: {e}"));
+    }
+    if let Some((workspace_detected, distinct_workspace)) =
+        crate::workspace_discovery_cache::active_workspace_linker_context(project_dir)
+    {
+        return resolve_persistent_linker_with_source_and_workspace_root(
+            &pkg,
+            distinct_workspace.as_ref().map(|ws| &ws.root_package),
+            cfg,
+            workspace_detected,
+        )
+        .map(|(mode, _)| mode);
+    }
+    let (workspace_detected, root_pkg) =
+        match lpm_workspace::find_workspace_location_with_package(project_dir) {
+            Ok(Some((location, root_pkg))) => {
+                let distinct_owned_root = location.undeclared_project.is_none()
+                    && !lpm_workspace::is_same_directory(&location.root, project_dir);
+                (true, distinct_owned_root.then_some(root_pkg))
+            }
+            Ok(None) | Err(_) => (false, None),
+        };
+    resolve_persistent_linker_with_source_and_workspace_root(
+        &pkg,
+        root_pkg.as_ref(),
+        cfg,
+        workspace_detected,
+    )
+    .map(|(mode, _)| mode)
 }
 
 /// Same as [`resolve_effective_linker`] but driven from raw `pkg_content`
@@ -992,6 +1049,12 @@ pub async fn scope_linker_override<F: std::future::Future>(
     fut: F,
 ) -> F::Output {
     SCOPED_LINKER_OVERRIDE.scope(override_val, fut).await
+}
+
+/// Scope a CLI `--linker <linked|isolated|hoisted>` override for synchronous code.
+#[cfg(test)]
+pub fn sync_scope_linker_override<R>(override_val: Option<LinkerMode>, f: impl FnOnce() -> R) -> R {
+    SCOPED_LINKER_OVERRIDE.sync_scope(override_val, f)
 }
 
 /// Read and validate the `LPM_LINKER` environment override if set and non-empty.
