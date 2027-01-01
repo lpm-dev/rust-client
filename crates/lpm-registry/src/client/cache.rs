@@ -2192,15 +2192,17 @@ impl RegistryClient {
     /// Async counterpart to [`Self::routed_cache_identity`] that resolves any
     /// persisted private-scope fallback credential before deriving the principal
     /// fingerprint, preventing private cache entries from landing under `:anon:`.
-    pub async fn routed_cache_identity_async(
-        &self,
-        name: &str,
-        route: &crate::UpstreamRoute,
-    ) -> Option<String> {
-        use sha2::{Digest, Sha256};
-        self.routed_metadata_storage_cache_key_async(name, route)
-            .await
-            .map(|key| hex::encode(Sha256::digest(key.as_bytes())))
+    pub fn routed_cache_identity_async<'fut>(
+        &'fut self,
+        name: &'fut str,
+        route: &'fut crate::UpstreamRoute,
+    ) -> lpm_common::BoxFuture<'fut, Option<String>> {
+        Box::pin(async move {
+            use sha2::{Digest, Sha256};
+            self.routed_metadata_storage_cache_key_async(name, route)
+                .await
+                .map(|key| hex::encode(Sha256::digest(key.as_bytes())))
+        })
     }
 
     async fn routed_metadata_storage_cache_key_async(
