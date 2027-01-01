@@ -69,6 +69,10 @@ use super::cache::PruneFlags;
 
 mod inventory;
 
+/// How long a package in the global store stays after it was last installed or
+/// linked, although no known project uses it.
+pub const RECENT_LINKS: Age = Age::seconds(30 * 86_400);
+
 /// Outcome of a prune walk. Used by the human + JSON emitters; tests
 /// also assert against this shape directly so the algorithm can be
 /// unit-tested without spawning the CLI.
@@ -87,6 +91,9 @@ pub struct PruneSummary {
     pub link_entries_total: usize,
     /// Graph-keys marked as reachable from some project's roots.
     pub link_entries_reachable: usize,
+    /// Link entries that no project uses, kept because they were installed or
+    /// linked within [`RECENT_LINKS`].
+    pub link_entries_kept_recent: usize,
     /// Orphan link entries — pruneable per the algorithm.
     pub link_entries_orphaned: Vec<PathBuf>,
     /// `objects/<sri>/` entries on disk before the walk.
@@ -297,6 +304,7 @@ pub fn apply_for_doctor(
 ) -> Result<PruneSummary, LpmError> {
     let flags = PruneFlags {
         apply: true,
+        keep_recent_links: Some(RECENT_LINKS),
         ..PruneFlags::default()
     };
     let prune_result = execute_prune(root, &flags);
@@ -333,7 +341,10 @@ pub fn preview_for_profile(root: &LpmRoot) -> Result<Option<PruneSummary>, LpmEr
                 .into(),
         ));
     }
-    let flags = PruneFlags::default();
+    let flags = PruneFlags {
+        keep_recent_links: Some(RECENT_LINKS),
+        ..PruneFlags::default()
+    };
     let v2_store = V2Store::from_lpm_root_for_version(root, lpm_store::StoreVersion::V2);
     let v3_store = V2Store::from_lpm_root_for_version(root, lpm_store::StoreVersion::V3);
     try_with_shared_lock_readonly_fallback(root.store_lock(), || {
@@ -420,6 +431,12 @@ fn run_all_virtual_stores_locked(
         .project
         .is_some()
         .then(|| other_projects_losing_packages(root, &stores, &discovery.projects, [&v2, &v3]));
+    if let Some(project) = missing_projects.iter().find(|project| project.exists()) {
+        return Err(LpmError::Store(format!(
+            "cache prune: {} was missing and is back; nothing was removed, run the command again",
+            project.display()
+        )));
+    }
     let mut extra_freed_bytes = 0u64;
     if flags.apply {
         let mut tombstones_handled = false;
@@ -495,6 +512,9 @@ fn merge_prune_summaries(mut left: PruneSummary, right: PruneSummary) -> PruneSu
     left.link_entries_reachable = left
         .link_entries_reachable
         .saturating_add(right.link_entries_reachable);
+    left.link_entries_kept_recent = left
+        .link_entries_kept_recent
+        .saturating_add(right.link_entries_kept_recent);
     left.link_entries_orphaned
         .extend(right.link_entries_orphaned);
     left.object_entries_total = left
@@ -1406,7 +1426,10 @@ pub fn compute_prune_stats_for_stores(
     root: &LpmRoot,
     stores: &[V2Store],
 ) -> Result<Vec<PruneStats>, LpmError> {
-    let flags = PruneFlags::default();
+    let flags = PruneFlags {
+        keep_recent_links: Some(RECENT_LINKS),
+        ..PruneFlags::default()
+    };
     let store_refs = stores.iter().collect::<Vec<_>>();
     let discovery = discover_prune_inputs(root, &store_refs, &flags, false)?;
     stores
@@ -1487,8 +1510,8 @@ impl LinkRoots {
     }
 }
 
-/// The folders of installed global tools that link into the global store. Each is
-/// in the project registry too, unless that was lost.
+/// The folders whose packages the installed global tools run from. Each is in the
+/// project registry too, unless that was lost, or a linked checkout moved.
 fn installed_global_tools(root: &LpmRoot) -> Vec<PathBuf> {
     let Ok(manifest) = lpm_global::read_for(root) else {
         return Vec::new();
@@ -1496,8 +1519,32 @@ fn installed_global_tools(root: &LpmRoot) -> Vec<PathBuf> {
     manifest
         .packages
         .values()
-        .filter_map(|tool| root.global_root().join(&tool.root).canonicalize().ok())
-        .filter(|dir| lpm_common::modules_yaml::installed_global_layout(dir).is_some())
+        .filter_map(|tool| match tool.source {
+            lpm_global::PackageSource::LocalLink => {
+                tool.saved_spec.strip_prefix("link:").map(PathBuf::from)
+            }
+            _ => Some(root.global_root().join(&tool.root)),
+        })
+        .filter_map(|dir| dir.canonicalize().ok())
+        .collect()
+}
+
+/// The importers that link into the global store and that the store's own records
+/// lead to, whether the project registry has them or not: it may have been lost.
+fn recorded_global_importers(root: &LpmRoot) -> Vec<PathBuf> {
+    let mut importers = Vec::new();
+    for owner in lpm_store::CopyOwners::of(root).owners() {
+        if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(&owner) {
+            importers.push(workspace.root);
+            importers.extend(workspace.members.into_iter().map(|member| member.path));
+        }
+        importers.push(owner);
+    }
+    importers.retain(|dir| lpm_common::modules_yaml::may_link_into_global_store(dir));
+    importers.extend(installed_global_tools(root));
+    importers
+        .into_iter()
+        .filter_map(|dir| dir.canonicalize().ok())
         .collect()
 }
 
@@ -1537,7 +1584,7 @@ fn other_projects_losing_packages(
     let mut unknown = None;
     let registered = registry.projects.into_iter().map(|entry| entry.path);
     let projects: std::collections::BTreeSet<PathBuf> =
-        registered.chain(installed_global_tools(root)).collect();
+        registered.chain(recorded_global_importers(root)).collect();
     for project in projects {
         match std::fs::metadata(&project) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1623,9 +1670,9 @@ fn discover_prune_inputs(
                         Err(error) => return Err(prune_inspection_error(&entry.path, error)),
                     }
                 }
-                for tool in installed_global_tools(root) {
-                    if !projects.contains(&tool) {
-                        projects.push(tool);
+                for importer in recorded_global_importers(root) {
+                    if !projects.contains(&importer) {
+                        projects.push(importer);
                     }
                 }
                 registry_entries_dropped = missing_projects.len();
@@ -1744,6 +1791,7 @@ fn compute_prune(
                 registry_entries_dropped,
                 link_entries_total: 0,
                 link_entries_reachable: 0,
+                link_entries_kept_recent: 0,
                 link_entries_orphaned: Vec::new(),
                 object_entries_total: 0,
                 object_entries_reachable: 0,
@@ -1799,6 +1847,7 @@ fn compute_prune(
     // `/var/folders/...` symlink-shape requires the canonical compare;
     // The strict inventory rejects redirected entries. Deletion uses the
     // raw child path relative to the retained store directory.
+    let link_max_age = max_age.or(flags.keep_recent_links);
     let mut all_link_entries = Vec::new();
     let mut root_link_indices = Vec::with_capacity(root_link_dirs.len());
     inventory::walk_link_entries(v2_store, |raw_dir, canonical_dir, meta| {
@@ -1812,7 +1861,8 @@ fn compute_prune(
             root_link_indices.push(index);
         }
         let sidecar_path = raw_dir.join(lpm_store::v2::LINK_META_FILENAME);
-        let last_referenced_at = max_age.map(|_| meta.effective_last_referenced_at(&sidecar_path));
+        let last_referenced_at =
+            link_max_age.map(|_| meta.effective_last_referenced_at(&sidecar_path));
         let object_segment = (!meta.linked_directory).then(|| {
             meta.object_path
                 .strip_prefix("objects/")
@@ -1852,20 +1902,11 @@ fn compute_prune(
     let mut reachable = vec![false; all_link_entries.len()];
     let mut reachable_count = 0usize;
     let mut frontier = root_link_indices;
-    if let Some(max_age) = max_age {
-        let now = Timestamp::now();
-        frontier.extend(
-            all_link_entries
-                .iter()
-                .enumerate()
-                .filter_map(|(index, entry)| {
-                    entry
-                        .last_referenced_at
-                        .filter(|last_seen| now - *last_seen < max_age)
-                        .map(|_| index)
-                }),
-        );
-    }
+    let objects = v2_store.object_dirs_for_prune()?;
+    let complete_objects = objects
+        .iter()
+        .map(|(_, segment)| segment.as_str())
+        .collect::<HashSet<_>>();
     while let Some(index) = frontier.pop() {
         if reachable[index] {
             continue;
@@ -1878,6 +1919,38 @@ fn compute_prune(
             frontier.push(*target_index);
         }
     }
+    let mut link_entries_kept_recent = 0usize;
+    if let Some(link_max_age) = link_max_age {
+        let now = Timestamp::now();
+        let usable = usable_link_entries(&all_link_entries, &by_digest, |segment| {
+            complete_objects.contains(segment)
+                || v2_store.adopted_link_dir_for_segment(segment).is_some()
+        });
+        frontier.extend(
+            all_link_entries
+                .iter()
+                .enumerate()
+                .filter(|(index, entry)| {
+                    usable[*index]
+                        && entry
+                            .last_referenced_at
+                            .is_some_and(|last_seen| now - last_seen < link_max_age)
+                })
+                .map(|(index, _)| index),
+        );
+        while let Some(index) = frontier.pop() {
+            if !std::mem::replace(&mut reachable[index], true) {
+                link_entries_kept_recent += 1;
+                frontier.extend(
+                    all_link_entries[index]
+                        .dependency_graph_keys
+                        .iter()
+                        .filter_map(|key| by_digest.get(key.as_str()).copied()),
+                );
+            }
+        }
+    }
+    reachable_count += link_entries_kept_recent;
 
     let orphan_link_indices = reachable
         .iter()
@@ -1928,12 +2001,6 @@ fn compute_prune(
     } else {
         HashSet::new()
     };
-
-    let objects = v2_store.object_dirs_for_prune()?;
-    let complete_objects = objects
-        .iter()
-        .map(|(_, segment)| segment.as_str())
-        .collect::<HashSet<_>>();
 
     // Retain store objects referenced by project-local virtual stores
     // (`<project>/node_modules/.lpm/`). Pass 1 collects and unions owned
@@ -2041,6 +2108,11 @@ fn compute_prune(
             registry_entries_dropped,
             link_entries_total,
             link_entries_reachable: reachable_count,
+            link_entries_kept_recent: if max_age.is_none() {
+                link_entries_kept_recent
+            } else {
+                0
+            },
             link_entries_orphaned,
             object_entries_total,
             object_entries_reachable: object_referenced_segments.len(),
@@ -2076,6 +2148,36 @@ fn compute_prune(
         },
         stats,
     ))
+}
+
+/// Which entries a project could still link to: an interrupted install may have
+/// left one without its source object, or without a package it depends on.
+fn usable_link_entries(
+    entries: &[PruneLinkEntry],
+    by_digest: &HashMap<&str, usize>,
+    has_object: impl Fn(&str) -> bool,
+) -> Vec<bool> {
+    let mut usable = vec![true; entries.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
+    let mut broken = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let mut is_whole = entry.object_segment.as_deref().is_none_or(&has_object);
+        for dependency in &entry.dependency_graph_keys {
+            match by_digest.get(dependency.as_str()) {
+                Some(target) => dependents[*target].push(index),
+                None => is_whole = false,
+            }
+        }
+        if !is_whole {
+            broken.push(index);
+        }
+    }
+    while let Some(index) = broken.pop() {
+        if std::mem::replace(&mut usable[index], false) {
+            broken.extend(&dependents[index]);
+        }
+    }
+    usable
 }
 
 /// Count pending global-uninstall tombstones, capturing any
@@ -2628,8 +2730,8 @@ pub fn parse_max_age(s: &str) -> Result<Age, String> {
     let num: i64 = num_str
         .parse()
         .map_err(|_| format!("invalid number in --max-age {s}"))?;
-    if num <= 0 {
-        return Err(format!("--max-age must be positive, got {s}"));
+    if num < 0 {
+        return Err(format!("--max-age must not be negative, got {s}"));
     }
     num.checked_mul(unit_secs)
         .map(Age::seconds)
@@ -2893,6 +2995,18 @@ fn emit_human(summary: &PruneSummary, applied: bool, elapsed: Duration) -> Resul
             format_bytes(summary.bytes_freed_or_eligible),
         ));
     }
+    if summary.link_entries_kept_recent > 0 {
+        install_ui::phase_untrusted(&format!(
+            "Kept {} package{} that no known project uses, installed or linked in the last 30 days; \
+             `--max-age 0d` removes them too",
+            summary.link_entries_kept_recent,
+            if summary.link_entries_kept_recent == 1 {
+                ""
+            } else {
+                "s"
+            },
+        ));
+    }
     warn_about_other_projects(summary, applied);
     if applied && summary.tombstones_swept > 0 {
         install_ui::done_untrusted(&format!(
@@ -2991,7 +3105,7 @@ fn warn_about_other_projects(summary: &PruneSummary, applied: bool) {
             &summary.global_tools_affected,
             "global tool uses",
             "global tools use",
-            "To get them back, run `lpm uninstall -g` and `lpm install -g` for each tool",
+            "To get them back, run `lpm global update`",
         ),
     ] {
         if affected.is_empty() {
@@ -3127,6 +3241,7 @@ struct PruneJson<'a> {
     registry_entries_dropped: usize,
     link_entries_total: usize,
     link_entries_reachable: usize,
+    link_entries_kept_recent: usize,
     link_entries_orphaned: JsonPaths<'a>,
     object_entries_total: usize,
     object_entries_reachable: usize,
@@ -3168,6 +3283,7 @@ fn emit_json(summary: &PruneSummary) -> Result<(), LpmError> {
         registry_entries_dropped: summary.registry_entries_dropped,
         link_entries_total: summary.link_entries_total,
         link_entries_reachable: summary.link_entries_reachable,
+        link_entries_kept_recent: summary.link_entries_kept_recent,
         link_entries_orphaned: JsonPaths(&summary.link_entries_orphaned),
         object_entries_total: summary.object_entries_total,
         object_entries_reachable: summary.object_entries_reachable,

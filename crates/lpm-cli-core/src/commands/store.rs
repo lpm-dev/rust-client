@@ -318,7 +318,7 @@ fn run_clean(root: &LpmRoot, json_output: bool) -> Result<(), LpmError> {
         eprintln!(
             "  {}",
             install_ui::dim(
-                "Existing self-contained projects and global tools remain usable; run `lpm install --force` (or reinstall global tools) to repopulate the shared store."
+                "Projects with a local virtual store remain usable. Run `lpm install` in those that use the global virtual store, and `lpm global update` for global tools that do."
             )
         );
         if affected_global_tools > 0 {
@@ -2035,6 +2035,15 @@ fn list_project_local_verify_entries(lpm_root: &LpmRoot) -> VirtualVerifyListing
         // skipped.
         if let Some(manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(&project) {
             if manifest.is_global_virtual_store() {
+                for store_key in &manifest.store_keys {
+                    if !canonical_store.join(store_key).is_dir() {
+                        issues.push(format!(
+                            "global link {} — used by {} but missing",
+                            sanitize_for_terminal(store_key),
+                            sanitize_for_terminal(&project.display().to_string()),
+                        ));
+                    }
+                }
                 continue;
             }
             if manifest

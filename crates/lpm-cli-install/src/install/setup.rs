@@ -323,7 +323,8 @@ pub(super) fn prepare_install_setup_context(
     )
     .map_err(|e| {
         LpmError::Config(format!(
-            "{e} Update the offending surface or override with `--virtual-store=<local|global>`."
+            "{}. Update the offending surface or override with `--virtual-store=<local|global>`.",
+            e.trim_end_matches('.')
         ))
     })?;
     let package_import_method = crate::linker_config::resolve_effective_package_import_method(

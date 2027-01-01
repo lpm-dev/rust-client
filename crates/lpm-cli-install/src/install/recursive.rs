@@ -2992,20 +2992,9 @@ fn try_prepare_shared_workspace_setup(
         if target_linker != linker_mode {
             return Ok(None);
         }
-        let declared = crate::linker_config::DeclaredLayout::of(Some(pkg));
-        crate::linker_config::validate_linker_virtual_store_combination(
+        let target_layout = crate::linker_config::ProjectLayout::resolve(
             target_linker,
-            crate::linker_config::current_virtual_store_override(),
-            declared,
-        )
-        .map_err(LpmError::Config)?;
-        let target_layout = crate::linker_config::ProjectLayout::from_declared(
-            target_linker,
-            declared,
-            crate::linker_config::DeclaredLayout::inherited(
-                &workspace.root_package,
-                target.path == workspace.root,
-            ),
+            Some(pkg),
             &global_config,
             &target.path,
         )
@@ -3868,7 +3857,10 @@ async fn try_run_consolidated_workspace_warm_replay(
             let layout = setup.layout;
             let package_import_method = setup.package_import_method;
             let authoritative_peer_context = prepared.authoritative_peer_context;
-            let workspace_fallback_root = crate::linker_config::workspace_global_fallback_root(&plan_dir, layout);
+            let workspace_fallback_root = crate::linker_config::global_fallback_of_workspace(
+                &workspace_for_run.root,
+                layout,
+            );
             let plan = lpm_common::platform::with_sync_target_platform(target_platform, || {
                 let mut base_plan = if authoritative_peer_context {
                     lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names_and_graph_key_cache(
@@ -4989,7 +4981,7 @@ async fn hold_off_cache_prune(
     crate::prune_registration::register_before_use(workspace_root)?;
     if !std::iter::once(workspace_root)
         .chain(members.iter().map(|member| member.path.as_path()))
-        .any(|dir| lpm_common::modules_yaml::installed_global_layout(dir).is_some())
+        .any(lpm_common::modules_yaml::may_link_into_global_store)
     {
         return Ok(None);
     }

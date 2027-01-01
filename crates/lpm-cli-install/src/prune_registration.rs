@@ -28,25 +28,83 @@ pub fn register_before_linking(project_dir: &Path) -> Result<(), LpmError> {
 }
 
 /// Record a project, and the workspace around it, before its installed packages
-/// are taken for granted, if any of them links into the global store. Only looks
-/// further when the project isn't recorded, as after it moved. Returns whether
-/// it was recorded just now: a prune that is running may have missed it, so what
-/// was checked before must be checked again once that is over.
+/// are taken for granted, if one that isn't recorded yet, as after it moved,
+/// links into the global store. Returns whether that happened just now: a prune
+/// that is running may have missed it, so what was checked before must be checked
+/// again once that is over.
 pub fn register_before_use(project_dir: &Path) -> Result<bool, LpmError> {
+    // Only at a root may there be importers that the command doesn't name, so
+    // elsewhere a project that is recorded needs no look at its workspace.
     let registry_path = LpmRoot::from_env()?.known_projects();
-    if unknown(&registry_path, &[project_dir]).is_empty() {
+    if !may_be_workspace_root(project_dir) && was_recorded(&registry_path, project_dir) {
         return Ok(false);
     }
-    let importers = workspace_around(project_dir);
-    if !importers
+    register_importers_before_use(&workspace_around(project_dir))
+}
+
+/// Whether the registry had the project when this process first asked. An install
+/// asks for each member it links, and only a project that is gone is forgotten.
+fn was_recorded(registry_path: &Path, project_dir: &Path) -> bool {
+    static RECORDED: std::sync::Mutex<Option<(PathBuf, BTreeSet<PathBuf>)>> =
+        std::sync::Mutex::new(None);
+    let mut recorded = RECORDED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if recorded
+        .as_ref()
+        .is_none_or(|(path, _)| path != registry_path)
+    {
+        let registry = known_projects::try_load(registry_path).unwrap_or_default();
+        let paths = registry.projects.into_iter().map(|entry| entry.path);
+        *recorded = Some((registry_path.to_path_buf(), paths.collect()));
+    }
+    recorded.as_ref().is_some_and(|(_, paths)| {
+        paths.contains(project_dir)
+            || project_dir
+                .canonicalize()
+                .is_ok_and(|canonical| paths.contains(&canonical))
+    })
+}
+
+fn may_be_workspace_root(dir: &Path) -> bool {
+    dir.join("pnpm-workspace.yaml").is_file()
+        || lpm_common::read_text_file_capped(
+            &dir.join("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .is_ok_and(|manifest| manifest.contains("\"workspaces\""))
+}
+
+/// [`register_before_use`] for importers that are known already.
+pub fn register_importers_before_use(importers: &[PathBuf]) -> Result<bool, LpmError> {
+    let registry_path = LpmRoot::from_env()?.known_projects();
+    let dirs: Vec<&Path> = importers.iter().map(PathBuf::as_path).collect();
+    let missing = unknown(&registry_path, &dirs);
+    if !missing
         .iter()
-        .any(|dir| lpm_common::modules_yaml::installed_global_layout(dir).is_some())
+        .any(|dir| lpm_common::modules_yaml::may_link_into_global_store(dir))
     {
         return Ok(false);
     }
-    let dirs: Vec<&Path> = importers.iter().map(PathBuf::as_path).collect();
-    required(known_projects::register_many(&registry_path, &dirs))?;
-    Ok(unknown(&registry_path, &[project_dir]).is_empty())
+    required(known_projects::register_many(&registry_path, &missing))?;
+    Ok(unknown(&registry_path, &missing).is_empty())
+}
+
+/// [`register_before_use`] for a command that runs what is installed, which goes
+/// on when the project can't be recorded.
+pub fn register_before_run(project_dir: &Path) {
+    if !lpm_common::modules_yaml::may_link_into_global_store(project_dir) {
+        return;
+    }
+    let registered = register_before_use(project_dir).and_then(|is_new| {
+        if is_new {
+            wait_for_running_prune()?;
+        }
+        Ok(())
+    });
+    if let Err(error) = registered {
+        tracing::debug!("failed to record the project for `lpm cache prune`: {error}");
+    }
 }
 
 /// Wait until a `lpm cache prune` that is running is done.
@@ -75,7 +133,7 @@ pub fn register_installed(lpm_root: &LpmRoot, project_dirs: &[&Path]) -> Result<
     if registered.is_err()
         && project_dirs
             .iter()
-            .any(|dir| lpm_common::modules_yaml::installed_global_layout(dir).is_some())
+            .any(|dir| lpm_common::modules_yaml::may_link_into_global_store(dir))
     {
         return required(registered);
     }
@@ -118,9 +176,14 @@ fn required<T>(registered: Result<T, LpmError>) -> Result<(), LpmError> {
         Err(LpmError::Io(error)) if error.kind() == std::io::ErrorKind::ReadOnlyFilesystem => {
             Ok(())
         }
-        Err(error) => Err(LpmError::Store(format!(
-            "failed to record this project for `lpm cache prune`, which would delete its packages: {error}"
-        ))),
+        Err(error) => {
+            let registry = LpmRoot::from_env()?.known_projects();
+            Err(LpmError::Config(format!(
+                "failed to record this project for `lpm cache prune`, which would delete its packages: {error}. \
+                 If {} is damaged, delete it and run the command again",
+                registry.display()
+            )))
+        }
     }
 }
 

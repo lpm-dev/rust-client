@@ -181,6 +181,25 @@ impl CopyOwners {
         Ok(())
     }
 
+    /// The owners that still have their id.
+    pub fn owners(&self) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(&self.holders) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let id = entry
+                    .file_name()
+                    .to_str()
+                    .filter(|id| is_id(id))?
+                    .to_owned();
+                let holder = self.holder(&id).ok()??;
+                holder.has(&id).unwrap_or(false).then_some(holder.path)
+            })
+            .collect()
+    }
+
     /// Removes the records of ids that their holders no longer have, and
     /// returns how many.
     pub fn sweep(&self) -> Result<usize, LpmError> {

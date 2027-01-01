@@ -59,6 +59,10 @@ pub enum CacheCmd {
         apply: bool,
 
         /// Restrict pruning to entries older than this duration (`30d`, `24h`).
+        ///
+        /// Without it, packages that projects link to in the global virtual store
+        /// stay for 30 days after they were last installed or linked. `0d` removes
+        /// every entry that no known project uses.
         #[arg(long, value_parser = super::cache_prune::parse_max_age)]
         max_age: Option<lpm_common::timestamp::Duration>,
 
@@ -103,6 +107,10 @@ pub struct PruneFlags<'a> {
     pub apply: bool,
     /// Filter by `last_referenced_at` age (e.g., `30d`, `24h`).
     pub max_age: Option<lpm_common::timestamp::Duration>,
+    /// Keep global-store packages that were installed or linked within this time,
+    /// although no known project uses them: one may have moved. `max_age` takes
+    /// its place.
+    pub keep_recent_links: Option<lpm_common::timestamp::Duration>,
     /// Manual repair mode — use ONLY this project's `node_modules/`
     /// as the root set; ignore the registry.
     pub project: Option<&'a str>,
@@ -134,6 +142,7 @@ pub fn run<'fut, 'cb: 'fut>(
                     PruneFlags {
                         apply,
                         max_age,
+                        keep_recent_links: Some(super::cache_prune::RECENT_LINKS),
                         project: project.as_deref(),
                     },
                     clear_cached_profile,

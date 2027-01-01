@@ -9,6 +9,7 @@ expression: json
   "registry_entries_dropped": 0,
   "link_entries_total": 0,
   "link_entries_reachable": 0,
+  "link_entries_kept_recent": 0,
   "link_entries_orphaned": [],
   "object_entries_total": 0,
   "object_entries_reachable": 0,

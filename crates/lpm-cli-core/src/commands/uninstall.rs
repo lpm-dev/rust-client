@@ -150,12 +150,14 @@ fn uninstall_known_to_cache_prune<T>(
     uninstall: impl FnOnce() -> Result<T, LpmError>,
 ) -> Result<T, LpmError> {
     for root in roots {
-        lpm_cli_install::prune_registration::register_before_use(root)?;
+        if lpm_cli_install::prune_registration::register_before_use(root)? {
+            lpm_cli_install::prune_registration::wait_for_running_prune()?;
+        }
     }
     let global: Vec<&Path> = roots
         .iter()
         .map(PathBuf::as_path)
-        .filter(|root| lpm_common::modules_yaml::installed_global_layout(root).is_some())
+        .filter(|root| lpm_common::modules_yaml::may_link_into_global_store(root))
         .collect();
     if global.is_empty() {
         return uninstall();

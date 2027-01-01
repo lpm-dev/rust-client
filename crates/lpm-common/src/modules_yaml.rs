@@ -66,6 +66,15 @@ pub fn installed_global_layout(project_dir: &Path) -> Option<GlobalLayout> {
         })
 }
 
+/// Whether the packages of the project at `project_dir` may be in the global
+/// store: its record or its `.modules.yaml` says so, and either may be lost. For
+/// decisions that must not miss a project; a workspace root whose members alone
+/// link there counts too.
+pub fn may_link_into_global_store(project_dir: &Path) -> bool {
+    installed_global_layout(project_dir).is_some()
+        || read_lpm_modules_yaml(&project_dir.join("node_modules")).is_some()
+}
+
 /// The store named by `<node_modules>/.modules.yaml` when LPM wrote that file.
 pub fn read_lpm_modules_yaml(node_modules: &Path) -> Option<PathBuf> {
     let content =

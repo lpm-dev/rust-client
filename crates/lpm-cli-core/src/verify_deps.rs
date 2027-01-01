@@ -1680,6 +1680,7 @@ pub(crate) fn verify_deps_sync_with_workspace(
     preloaded_workspace: Option<Option<PreloadedWorkspaceInfo<'_>>>,
     lpm_registry_url: Option<&str>,
 ) -> Result<VerifyDepsSyncOutcome, LpmError> {
+    lpm_cli_install::prune_registration::register_before_run(project_dir);
     match evaluate_freshness(
         command,
         project_dir,
@@ -1828,6 +1829,7 @@ pub(crate) async fn verify_deps_async(
     no_verify_deps: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
+    lpm_cli_install::prune_registration::register_before_run(project_dir);
     match evaluate_freshness(
         command,
         project_dir,

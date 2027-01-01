@@ -3694,7 +3694,7 @@ async fn cache_prune_keeps_what_global_projects_use_and_removes_what_none_do() {
         &neighbours,
         "kept",
         &registry,
-        &["cache", "prune", "--apply"],
+        &["cache", "prune", "--apply", "--max-age", "0d"],
     );
 
     let entries: Vec<String> =
@@ -4008,7 +4008,15 @@ async fn cache_prune_for_one_workspace_keeps_what_its_members_link_to() {
             &ws,
             ".",
             &registry,
-            &["cache", "prune", "--project", named, "--apply"],
+            &[
+                "cache",
+                "prune",
+                "--project",
+                named,
+                "--apply",
+                "--max-age",
+                "0d",
+            ],
         );
         assert_eq!(loads(&app, "honest-parent"), "1", "--project {named}");
     }
@@ -4053,7 +4061,15 @@ async fn cache_prune_for_one_project_names_the_other_projects_that_lose_packages
     let other = neighbours.dir("other").canonicalize().unwrap();
     let tool = tool.canonicalize().unwrap();
     let affected = |extra: &[&str]| {
-        let mut arguments = vec!["cache", "prune", "--project", named, "--json"];
+        let mut arguments = vec![
+            "cache",
+            "prune",
+            "--project",
+            named,
+            "--json",
+            "--max-age",
+            "0d",
+        ];
         arguments.extend(extra);
         let output = run_lpm(&neighbours, "named", &registry, &arguments);
         let report: serde_json::Value = serde_json::from_str(&output).unwrap();
@@ -4818,7 +4834,12 @@ async fn an_interrupted_restore_of_a_package_is_repaired_and_cleaned_up() {
                 .unwrap();
         }
     }
-    lpm_in(&project, ".", &registry, &["cache", "prune", "--apply"]);
+    lpm_in(
+        &project,
+        ".",
+        &registry,
+        &["cache", "prune", "--apply", "--max-age", "0d"],
+    );
     assert!(package.join("index.js").is_file());
     assert_eq!(leftover.exists(), !cfg!(unix));
 }
@@ -4901,7 +4922,7 @@ async fn cache_prune_waits_for_a_workspace_install_that_may_still_be_undone() {
         "packages/b/prune-then-fail.cjs",
         &format!(
             "const {{ spawn }} = require('child_process');\n\
-             spawn('sh', ['-c', '\"$0\" cache prune --apply; touch \"$1\"', process.env.PRUNING_LPM, {:?}], {{ detached: true, stdio: 'ignore' }}).unref();\n\
+             spawn('sh', ['-c', '\"$0\" cache prune --apply --max-age 0d; touch \"$1\"', process.env.PRUNING_LPM, {:?}], {{ detached: true, stdio: 'ignore' }}).unref();\n\
              setTimeout(() => process.exit(1), 1500);\n",
             done.to_str().unwrap()
         ),
@@ -4944,7 +4965,7 @@ async fn cache_prune_keeps_the_packages_of_a_moved_project_that_only_ran_uninsta
         &neighbours,
         "after",
         &registry,
-        &["cache", "prune", "--apply"],
+        &["cache", "prune", "--apply", "--max-age", "0d"],
     );
     assert_eq!(loads(&neighbours.dir("after"), "honest-parent"), "1");
 }
@@ -5295,8 +5316,13 @@ async fn a_root_that_turns_strict_and_global_leaves_no_dangling_fallback() {
     assert!(own.symlink_metadata().is_err());
 }
 
+const PRUNE_THEN_FAIL: &str = "const { spawn } = require('child_process');\n\
+    const prune = spawn(process.env.PRUNING_LPM, ['cache', 'prune', '--apply', '--max-age', '0d'], { stdio: 'ignore' });\n\
+    prune.on('exit', () => process.exit(1));\n\
+    setTimeout(() => { prune.kill(); process.exit(1); }, 2000);\n";
+
 const PRUNE_ONCE: &str = "const fs = require('fs');\n\
-    if (fs.existsSync('go')) require('child_process').execFileSync(process.env.PRUNING_LPM, ['cache', 'prune', '--apply']);\n";
+    if (fs.existsSync('go')) require('child_process').execFileSync(process.env.PRUNING_LPM, ['cache', 'prune', '--apply', '--max-age', '0d']);\n";
 
 #[tokio::test]
 async fn an_up_to_date_workspace_is_known_to_cache_prune_before_its_scripts_run() {
@@ -5365,13 +5391,7 @@ async fn cache_prune_waits_for_an_undoable_install_of_a_root_without_modules_yam
         );
         // The prune can only finish after this install gives up, so it isn't
         // waited for.
-        ws.write_file(
-            "packages/b/prune-then-fail.cjs",
-            "const { spawn } = require('child_process');\n\
-             const prune = spawn(process.env.PRUNING_LPM, ['cache', 'prune', '--apply'], { stdio: 'ignore' });\n\
-             prune.on('exit', () => process.exit(1));\n\
-             setTimeout(() => { prune.kill(); process.exit(1); }, 2000);\n",
-        );
+        ws.write_file("packages/b/prune-then-fail.cjs", PRUNE_THEN_FAIL);
         let output = lpm_with_registry(&ws, &registry.url())
             .env("PRUNING_LPM", support::lpm_binary())
             .args(["install", "--workspace-concurrency=1"])
@@ -5404,7 +5424,7 @@ async fn cache_prune_keeps_the_packages_of_a_moved_project_without_modules_yaml(
         &neighbours,
         "after",
         &registry,
-        &["cache", "prune", "--apply"],
+        &["cache", "prune", "--apply", "--max-age", "0d"],
     );
     assert_eq!(loads(&neighbours.dir("after"), "honest-parent"), "1");
 }
@@ -5435,7 +5455,7 @@ async fn cache_prune_keeps_global_members_of_a_moved_workspace_whose_root_alone_
             &neighbours,
             "after",
             &registry,
-            &["cache", "prune", "--apply"],
+            &["cache", "prune", "--apply", "--max-age", "0d"],
         );
         assert_eq!(
             loads(&neighbours.dir("after").join("packages/a"), "honest-parent"),
@@ -5475,7 +5495,15 @@ async fn cache_prune_keeps_global_tools_the_registry_does_not_know() {
         &neighbours,
         "named",
         &registry,
-        &["cache", "prune", "--project", ".", "--json"],
+        &[
+            "cache",
+            "prune",
+            "--project",
+            ".",
+            "--json",
+            "--max-age",
+            "0d",
+        ],
     );
     let report: serde_json::Value = serde_json::from_str(&report).unwrap();
     assert_eq!(
@@ -5487,7 +5515,7 @@ async fn cache_prune_keeps_global_tools_the_registry_does_not_know() {
         &neighbours,
         "named",
         &registry,
-        &["cache", "prune", "--apply"],
+        &["cache", "prune", "--apply", "--max-age", "0d"],
     );
     assert!(
         home.join("global/installs/tool@1.0.0/node_modules/tool/cli.js")
@@ -5519,7 +5547,15 @@ async fn cache_prune_for_one_project_says_when_it_cannot_check_another() {
         &neighbours,
         "named",
         &registry,
-        &["cache", "prune", "--project", ".", "--json"],
+        &[
+            "cache",
+            "prune",
+            "--project",
+            ".",
+            "--json",
+            "--max-age",
+            "0d",
+        ],
     );
     std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
     let report: serde_json::Value = serde_json::from_str(&report).unwrap();
@@ -5592,7 +5628,12 @@ async fn a_root_that_loses_its_members_leaves_no_dangling_fallback() {
 }
 
 fn run_lpm_prune(project: &TempProject, registry: &MockRegistry) {
-    lpm_in(project, ".", registry, &["cache", "prune", "--apply"]);
+    lpm_in(
+        project,
+        ".",
+        registry,
+        &["cache", "prune", "--apply", "--max-age", "0d"],
+    );
 }
 
 /// Settings that contradict each other are fine while the command line settles
@@ -5745,7 +5786,7 @@ async fn cache_prune_for_one_project_warns_in_words_and_when_the_registry_is_unu
     let prune = |extra: &[&str]| {
         let output = lpm_with_registry(&neighbours.holder, &registry.url())
             .current_dir(neighbours.dir("named"))
-            .args(["cache", "prune", "--project", "."])
+            .args(["cache", "prune", "--project", ".", "--max-age", "0d"])
             .args(extra)
             .output()
             .unwrap();
@@ -5773,5 +5814,279 @@ async fn cache_prune_for_one_project_warns_in_words_and_when_the_registry_is_unu
     assert!(
         applied.contains("Removed packages that 1 other project uses"),
         "{applied}"
+    );
+}
+
+fn standalone(neighbours: &Neighbours, project: &str, dependencies: &str) {
+    neighbours.write(
+        project,
+        "package.json",
+        &format!(
+            r#"{{"name":"app","version":"1.0.0","scripts":{{"hi":"node -e 0"}},"lpm":{{"virtualStore":"global"}},"dependencies":{dependencies}}}"#
+        ),
+    );
+}
+
+const PRUNE_ALL: &[&str] = &["cache", "prune", "--apply", "--max-age", "0d"];
+
+#[tokio::test]
+async fn cache_prune_keeps_what_was_linked_lately_unless_told_otherwise() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    standalone(&neighbours, "gone", r#"{"honest-parent":"1.0.0"}"#);
+    standalone(&neighbours, "here", r#"{"sloppy":"1.0.0"}"#);
+    for project in ["gone", "here"] {
+        run_lpm(&neighbours, project, &registry, &["install"]);
+    }
+    // As if it had moved to a place LPM doesn't know.
+    let moved = neighbours.holder.path().join("moved");
+    std::fs::rename(neighbours.dir("gone"), &moved).unwrap();
+
+    let report = run_lpm(
+        &neighbours,
+        "here",
+        &registry,
+        &["cache", "prune", "--apply", "--json"],
+    );
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert!(
+        report["link_entries_kept_recent"].as_u64().unwrap() >= 1,
+        "{report}"
+    );
+    assert_eq!(report["link_entries_orphaned"], serde_json::json!([]));
+    assert_eq!(loads(&moved, "honest-parent"), "1");
+
+    run_lpm(&neighbours, "here", &registry, PRUNE_ALL);
+    assert_ne!(loads(&moved, "honest-parent"), "1");
+    assert_ne!(loads(&neighbours.dir("here"), "sloppy"), "");
+}
+
+#[tokio::test]
+async fn cache_prune_keeps_the_packages_of_a_moved_project_that_only_ran_scripts() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    standalone(&neighbours, "before", r#"{"honest-parent":"1.0.0"}"#);
+    run_lpm(&neighbours, "before", &registry, &["install"]);
+    std::fs::rename(neighbours.dir("before"), neighbours.dir("after")).unwrap();
+    run_lpm(&neighbours, "after", &registry, &["run", "hi"]);
+    run_lpm(&neighbours, "after", &registry, PRUNE_ALL);
+    assert_eq!(loads(&neighbours.dir("after"), "honest-parent"), "1");
+}
+
+#[tokio::test]
+async fn cache_prune_keeps_the_packages_of_a_moved_project_that_lost_its_record() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    standalone(
+        &neighbours,
+        "before",
+        r#"{"honest-parent":"1.0.0","sloppy":"1.0.0"}"#,
+    );
+    run_lpm(&neighbours, "before", &registry, &["install"]);
+    std::fs::rename(neighbours.dir("before"), neighbours.dir("after")).unwrap();
+    std::fs::remove_file(
+        neighbours
+            .dir("after")
+            .join("node_modules/.lpm/.manifest.json"),
+    )
+    .unwrap();
+    run_lpm(&neighbours, "after", &registry, &["uninstall", "sloppy"]);
+    run_lpm(&neighbours, "after", &registry, PRUNE_ALL);
+    assert_eq!(loads(&neighbours.dir("after"), "honest-parent"), "1");
+}
+
+#[tokio::test]
+async fn cache_prune_keeps_projects_the_registry_lost() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    standalone(&neighbours, "one", r#"{"sloppy":"1.0.0"}"#);
+    standalone(&neighbours, "two", r#"{"honest-parent":"1.0.0"}"#);
+    for project in ["one", "two"] {
+        run_lpm(&neighbours, project, &registry, &["install"]);
+    }
+    std::fs::remove_file(neighbours.holder.home().join(".lpm/known-projects.json")).unwrap();
+    run_lpm(&neighbours, "one", &registry, &["install"]);
+    run_lpm(&neighbours, "one", &registry, PRUNE_ALL);
+    assert_eq!(loads(&neighbours.dir("two"), "honest-parent"), "1");
+}
+
+#[tokio::test]
+async fn cache_prune_keeps_a_renamed_global_member_after_a_command_at_the_root() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    for command in [
+        &["install", "--no-recursive"][..],
+        &["uninstall", "-w", "undeclared-dep"],
+    ] {
+        let ws = TempProject::empty(
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"],"lpm":{"linker":"hoisted"},"dependencies":{"undeclared-dep":"1.0.0"}}"#,
+        );
+        ws.write_file(
+            "packages/a/package.json",
+            r#"{"name":"a","version":"1.0.0","lpm":{"linker":"linked","virtualStore":"global"},"dependencies":{"honest-parent":"1.0.0"}}"#,
+        );
+        lpm_in(&ws, ".", &registry, &["install"]);
+        let renamed = ws.path().join("packages/z");
+        std::fs::rename(ws.path().join("packages/a"), &renamed).unwrap();
+        lpm_in(&ws, ".", &registry, command);
+        lpm_in(&ws, ".", &registry, PRUNE_ALL);
+        assert_eq!(loads(&renamed, "honest-parent"), "1", "{command:?}");
+    }
+}
+
+#[tokio::test]
+async fn cache_prune_waits_for_an_undoable_install_of_a_member_that_lost_its_record() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let ws = TempProject::empty(
+        r#"{"name":"ws","private":true,"workspaces":["packages/*"],"lpm":{"linker":"hoisted"}}"#,
+    );
+    let global = r#""lpm":{"linker":"linked","virtualStore":"global"}"#;
+    ws.write_file(
+        "packages/a/package.json",
+        &format!(
+            r#"{{"name":"a","version":"1.0.0",{global},"dependencies":{{"honest-parent":"1.0.0"}}}}"#
+        ),
+    );
+    ws.write_file(
+        "packages/b/package.json",
+        r#"{"name":"b","version":"1.0.0"}"#,
+    );
+    lpm_in(&ws, ".", &registry, &["install"]);
+    std::fs::remove_file(
+        ws.path()
+            .join("packages/a/node_modules/.lpm/.manifest.json"),
+    )
+    .unwrap();
+    ws.write_file(
+        "packages/a/package.json",
+        &format!(
+            r#"{{"name":"a","version":"1.0.0",{global},"dependencies":{{"sloppy":"1.0.0"}}}}"#
+        ),
+    );
+    ws.write_file(
+        "packages/b/package.json",
+        r#"{"name":"b","version":"1.0.0","scripts":{"preinstall":"node prune-then-fail.cjs"},"dependencies":{"undeclared-dep":"1.0.0"}}"#,
+    );
+    ws.write_file("packages/b/prune-then-fail.cjs", PRUNE_THEN_FAIL);
+    let output = lpm_with_registry(&ws, &registry.url())
+        .env("PRUNING_LPM", support::lpm_binary())
+        .args(["install", "--workspace-concurrency=1"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(loads(&ws.path().join("packages/a"), "honest-parent"), "1");
+}
+
+#[tokio::test]
+async fn cache_prune_keeps_the_packages_of_a_linked_global_command() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    neighbours.write(
+        "before",
+        "package.json",
+        r#"{"name":"tool","version":"1.0.0","bin":{"tool":"cli.js"},"lpm":{"virtualStore":"global"},"dependencies":{"honest-parent":"1.0.0"}}"#,
+    );
+    neighbours.write(
+        "before",
+        "cli.js",
+        "#!/usr/bin/env node\nrequire('honest-parent');\n",
+    );
+    standalone(&neighbours, "other", r#"{"sloppy":"1.0.0"}"#);
+    for project in ["before", "other"] {
+        run_lpm(&neighbours, project, &registry, &["install"]);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let command = neighbours.dir("before").join("cli.js");
+        std::fs::set_permissions(command, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::rename(neighbours.dir("before"), neighbours.dir("after")).unwrap();
+    run_lpm(&neighbours, "after", &registry, &["global", "link"]);
+    // The link alone must keep the checkout's packages.
+    std::fs::remove_dir_all(neighbours.holder.home().join(".lpm/store/owners")).unwrap();
+    run_lpm(&neighbours, "other", &registry, PRUNE_ALL);
+    assert_eq!(loads(&neighbours.dir("after"), "honest-parent"), "1");
+}
+
+#[tokio::test]
+async fn a_warm_install_links_a_member_of_two_workspaces_as_a_cold_one_does() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    for (outer_lpm, inner_lpm) in [
+        ("{}", r#"{"strictHoist":true}"#),
+        (r#"{"virtualStore":"global"}"#, r#"{"strictHoist":true}"#),
+        (r#"{"virtualStore":"global"}"#, "{}"),
+        ("{}", r#"{"virtualStore":"global"}"#),
+    ] {
+        let outer = TempProject::empty(&format!(
+            r#"{{"name":"outer","private":true,"workspaces":["a","inner/packages/*"],"lpm":{outer_lpm}}}"#
+        ));
+        outer.write_file(
+            "a/package.json",
+            r#"{"name":"a","version":"1.0.0","scripts":{"hi":"node -e 0"},"dependencies":{"sloppy":"1.0.0"}}"#,
+        );
+        outer.write_file(
+            "inner/package.json",
+            &format!(
+                r#"{{"name":"inner","private":true,"workspaces":["packages/*"],"lpm":{inner_lpm}}}"#
+            ),
+        );
+        outer.write_file(
+            "inner/packages/app/package.json",
+            r#"{"name":"app","version":"1.0.0","scripts":{"hi":"node -e 0"},"dependencies":{"honest-parent":"1.0.0"}}"#,
+        );
+        let linked_as = || {
+            let manifest = outer.read_file("inner/packages/app/node_modules/.lpm/.manifest.json");
+            let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+            (
+                manifest["strict_hoist"].clone(),
+                manifest["virtual_store_rel"].clone(),
+                outer.path().join(SHARED_FALLBACK).is_dir(),
+                outer.file_exists("inner/node_modules"),
+            )
+        };
+        lpm_in(&outer, ".", &registry, &["install"]);
+        let cold = linked_as();
+        for dir in [".", "a", "inner", "inner/packages/app"] {
+            for state in ["node_modules", ".lpm"] {
+                let _ = std::fs::remove_dir_all(outer.path().join(dir).join(state));
+            }
+        }
+        lpm_in(&outer, ".", &registry, &["install"]);
+        assert_eq!(linked_as(), cold, "{outer_lpm} {inner_lpm}");
+    }
+}
+
+#[tokio::test]
+async fn store_commands_know_projects_that_link_into_the_global_store() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let project = sloppy_project();
+    let manifest = project.read_file("package.json");
+    project.write_file(
+        "package.json",
+        &manifest.replace(
+            r#""scripts""#,
+            r#""lpm": { "virtualStore": "global" }, "scripts""#,
+        ),
+    );
+    lpm_in(&project, ".", &registry, &["install"]);
+    remove_global_entry(&project, "undeclared-dep");
+    let verify = lpm_with_registry(&project, &registry.url())
+        .args(["store", "verify"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&verify.stdout).into_owned()
+        + &String::from_utf8_lossy(&verify.stderr);
+    assert!(
+        !verify.status.success() && text.contains("undeclared-dep"),
+        "{text}"
     );
 }

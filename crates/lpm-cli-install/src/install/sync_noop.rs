@@ -4164,10 +4164,19 @@ pub fn try_workspace_up_to_date(
         .targets
         .iter()
         .any(|target| target.virtual_store == lpm_linker::VirtualStoreMode::Global)
-        && crate::prune_registration::register_before_use(workspace_root)?
     {
-        crate::prune_registration::wait_for_running_prune()?;
-        return try_workspace_up_to_date(workspace_root, pkg_content_opt, mode);
+        let importers: Vec<std::path::PathBuf> = state
+            .targets
+            .iter()
+            .map(|target| match target.rel_path.as_str() {
+                "." => workspace_root.to_path_buf(),
+                member => workspace_root.join(member),
+            })
+            .collect();
+        if crate::prune_registration::register_importers_before_use(&importers)? {
+            crate::prune_registration::wait_for_running_prune()?;
+            return try_workspace_up_to_date(workspace_root, pkg_content_opt, mode);
+        }
     }
     if root_lifecycle.has_scripts() {
         let Some(runtime_hint) = crate::commands::run::try_prepare_root_lifecycle_runtime_sync(

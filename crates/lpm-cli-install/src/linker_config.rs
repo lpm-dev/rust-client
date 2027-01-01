@@ -1401,10 +1401,21 @@ impl ProjectLayout {
         let root = (inherits_strict_hoist || inherits_virtual_store)
             .then(|| OwningRoot::of(project_dir))
             .flatten();
-        let mut inherited = DeclaredLayout::of(root.as_ref().map(OwningRoot::package));
-        if inherits_strict_hoist {
-            inherited.strict_hoist = inherited_strict_hoist(root.as_ref(), project_dir);
-        }
+        let nested = root
+            .as_ref()
+            .filter(|root| {
+                let outer = DeclaredLayout::of(Some(root.package()));
+                (inherits_strict_hoist && outer.strict_hoist.is_none())
+                    || (inherits_virtual_store && outer.virtual_store.is_none())
+            })
+            .and_then(|root| root.nested(project_dir));
+        let outer = DeclaredLayout::of(root.as_ref().map(OwningRoot::package));
+        let inner = DeclaredLayout::of(nested.as_ref().map(OwningRoot::package));
+        let inherited = DeclaredLayout {
+            linker: None,
+            strict_hoist: outer.strict_hoist.or(inner.strict_hoist),
+            virtual_store: outer.virtual_store.or(inner.virtual_store),
+        };
         Self::from_declared(linker, declared, inherited, cfg, project_dir)
     }
 
@@ -1509,6 +1520,22 @@ impl OwningRoot {
         .then(|| Self::Found(location.root, Box::new(package)))
     }
 
+    /// The root of a workspace nested in this one that has the project as a member
+    /// too.
+    fn nested(&self, project_dir: &Path) -> Option<Self> {
+        // The lookup starts at the project, so it costs more than to see that no
+        // folder on the way can be a root.
+        let is_nested = matches!(self, Self::Active(_))
+            && project_dir
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| *dir != self.dir() && dir.starts_with(self.dir()))
+                .any(|dir| {
+                    dir.join("package.json").is_file() || dir.join("pnpm-workspace.yaml").is_file()
+                });
+        is_nested.then(|| Self::find(project_dir)).flatten()
+    }
+
     fn dir(&self) -> &Path {
         match self {
             Self::Active(workspace) => &workspace.root,
@@ -1522,29 +1549,6 @@ impl OwningRoot {
             Self::Found(_, package) => package,
         }
     }
-}
-
-/// What `root` declares, or else the root of a workspace nested in it that has
-/// the project as a member too.
-fn inherited_strict_hoist(root: Option<&OwningRoot>, project_dir: &Path) -> Option<bool> {
-    let declared = |package: &PackageJson| DeclaredLayout::of(Some(package)).strict_hoist;
-    let root = root?;
-    declared(root.package()).or_else(|| {
-        // The lookup below starts at the project, so it costs more than to see
-        // that no folder on the way can be a root.
-        let is_nested = matches!(root, OwningRoot::Active(_))
-            && project_dir
-                .ancestors()
-                .skip(1)
-                .take_while(|dir| *dir != root.dir() && dir.starts_with(root.dir()))
-                .any(|dir| {
-                    dir.join("package.json").is_file() || dir.join("pnpm-workspace.yaml").is_file()
-                });
-        is_nested
-            .then(|| OwningRoot::find(project_dir))
-            .flatten()
-            .and_then(|nested| declared(nested.package()))
-    })
 }
 
 /// Resolve effective `strict_hoist` for a concrete [`LinkerMode`] from
@@ -1641,9 +1645,14 @@ pub fn resolve_effective_strict_hoist(
     project_dir: &Path,
 ) -> bool {
     let declared = DeclaredLayout::of(pkg).strict_hoist;
+    let strict_hoist_of = |root: &OwningRoot| DeclaredLayout::of(Some(root.package())).strict_hoist;
     let inherited = (cli_override.is_none() && declared.is_none())
-        .then(|| inherited_strict_hoist(OwningRoot::of(project_dir).as_ref(), project_dir))
-        .flatten();
+        .then(|| OwningRoot::of(project_dir))
+        .flatten()
+        .and_then(|root| {
+            strict_hoist_of(&root)
+                .or_else(|| root.nested(project_dir).as_ref().and_then(strict_hoist_of))
+        });
     resolve_effective_strict_hoist_from_declared(
         LinkerMode::Linked,
         cli_override,
@@ -1704,9 +1713,19 @@ pub fn workspace_global_fallback_root(
             .filter(|location| location.undeclared_project.is_none())?
             .root
     };
-    lpm_linker::v2::detect_foreign_package_manager(&root)
-        .is_none()
-        .then(|| lpm_linker::v2::workspace_global_fallback_store(&root))
+    global_fallback_of_workspace(&root, layout)
+}
+
+/// [`workspace_global_fallback_root`] for an importer of the workspace at `root`.
+pub fn global_fallback_of_workspace(
+    root: &Path,
+    layout: ProjectLayout,
+) -> Option<std::path::PathBuf> {
+    (layout.is_global()
+        && layout.linker == LinkerMode::Linked
+        && !layout.strict_hoist
+        && lpm_linker::v2::detect_foreign_package_manager(root).is_none())
+    .then(|| lpm_linker::v2::workspace_global_fallback_store(root))
 }
 
 /// Whether `project_dir` is a workspace member whose effective `strict_hoist`
