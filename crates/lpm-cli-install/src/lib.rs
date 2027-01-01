@@ -105,6 +105,12 @@ pub(crate) fn test_overrides_enabled() -> bool {
 pub(crate) use lpm_cli_test_support::test_tracing;
 
 #[cfg(test)]
+lpm_cli_test_support::before_unit_tests!(|| {
+    lpm_cli_test_support::test_env::isolate_from_user_lpm_home();
+    lpm_cli_approval::block_os_keyring_for_unit_tests();
+});
+
+#[cfg(test)]
 pub(crate) mod test_env {
     use std::ffi::OsString;
 

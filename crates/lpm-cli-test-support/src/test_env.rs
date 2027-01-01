@@ -54,7 +54,13 @@ impl ScopedEnv {
     where
         I: IntoIterator<Item = (&'static str, Option<OsString>)>,
     {
-        let vars = vars.into_iter().collect::<Vec<_>>();
+        let mut vars = vars.into_iter().collect::<Vec<_>>();
+        // A test that moves `HOME` means the LPM root inside it, which the
+        // process-wide `LPM_HOME` would otherwise hide.
+        let names = |name| vars.iter().any(|(key, _)| *key == name);
+        if (names("HOME") || names("USERPROFILE")) && !names("LPM_HOME") {
+            vars.push(("LPM_HOME", None));
+        }
         let guard = lock_env();
         let previous = vars
             .iter()
@@ -97,6 +103,26 @@ impl Drop for ScopedEnv {
     }
 }
 
+/// Point `LPM_HOME` at an empty place, unless the process was started with one,
+/// so unit tests never read or write the developer's own `~/.lpm`. Settings
+/// there are signed with a secret in the OS keychain, which asks the developer
+/// for their password on behalf of every new test binary.
+///
+/// Only for [`before_unit_tests!`](crate::before_unit_tests), which runs while
+/// the process has a single thread.
+pub fn isolate_from_user_lpm_home() {
+    if std::env::var_os("LPM_HOME").is_some_and(|home| !home.is_empty()) {
+        return;
+    }
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let home =
+        std::env::temp_dir().join(format!("lpm-unit-tests-{}-{started}", std::process::id()));
+    // SAFETY: no other thread exists before the test harness starts.
+    unsafe { std::env::set_var("LPM_HOME", home) };
+}
+
 /// A fresh, empty `LPM_HOME` for as long as the returned guard lives.
 pub fn isolated_lpm_home() -> (tempfile::TempDir, ScopedEnv) {
     let home = tempfile::tempdir().unwrap();
@@ -131,6 +157,27 @@ pub fn alone_in_a_process(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_without_isolation_of_its_own_does_not_see_the_users_lpm_home() {
+        let _env = lock_env();
+        let home = std::env::var_os("LPM_HOME").expect("set before the first test");
+        assert!(!home.is_empty());
+        assert_ne!(
+            Some(std::path::PathBuf::from(home)),
+            std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".lpm"))
+        );
+    }
+
+    #[test]
+    fn moving_home_alone_moves_the_lpm_root_with_it() {
+        let env = ScopedEnv::set([("HOME", OsString::from("/elsewhere"))]);
+        assert_eq!(std::env::var_os("LPM_HOME"), None);
+        drop(env);
+        let _env = lock_env();
+        assert!(std::env::var_os("LPM_HOME").is_some());
+    }
+
     use std::sync::mpsc;
     use std::time::Duration;
 

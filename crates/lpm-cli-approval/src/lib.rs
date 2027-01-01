@@ -34,6 +34,31 @@ pub fn enable_test_overrides_for_cli_tests() {
     TEST_OVERRIDES_ENABLED.store(true, std::sync::atomic::Ordering::Release);
 }
 
+#[cfg(any(test, feature = "test-support"))]
+static OS_KEYRING_BLOCKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(cfg!(test));
+
+/// Refuses the OS keyring in this process without enabling any other override,
+/// so a unit test that misses its isolation fails instead of prompting the
+/// developer for their keychain password.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn block_os_keyring_for_unit_tests() {
+    OS_KEYRING_BLOCKED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn os_keyring_blocked() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        OS_KEYRING_BLOCKED.load(std::sync::atomic::Ordering::Acquire) || test_overrides_enabled()
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        false
+    }
+}
+
 #[inline]
 pub(crate) fn test_overrides_enabled() -> bool {
     #[cfg(any(test, feature = "test-support"))]
@@ -45,3 +70,8 @@ pub(crate) fn test_overrides_enabled() -> bool {
         false
     }
 }
+
+#[cfg(test)]
+lpm_cli_test_support::before_unit_tests!(
+    lpm_cli_test_support::test_env::isolate_from_user_lpm_home
+);

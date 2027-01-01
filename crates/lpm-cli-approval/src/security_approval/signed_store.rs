@@ -257,12 +257,8 @@ fn create_file_signing_secret(path: &Path) -> Result<Vec<u8>, LpmError> {
     }
 }
 
-fn test_keyring_blocked() -> bool {
-    cfg!(test) || crate::test_overrides_enabled()
-}
-
 fn read_keyring_signing_secret(account: &str) -> Result<Vec<u8>, SigningSecretReadError> {
-    if test_keyring_blocked() {
+    if crate::os_keyring_blocked() {
         return Err(SigningSecretReadError::Unavailable(
             "OS keyring access is disabled during unit tests; isolate LPM_HOME with LPM_KEY_STORAGE=file or LPM_TEST_SECURITY_SECRET_HEX"
                 .to_string(),
@@ -459,7 +455,7 @@ fn create_signing_secret() -> Result<Vec<u8>, LpmError> {
         return Ok(secret);
     }
 
-    if test_keyring_blocked() {
+    if crate::os_keyring_blocked() {
         return Err(security_store_error(
             "OS keyring access is disabled during unit tests; isolate LPM_HOME with LPM_KEY_STORAGE=file or LPM_TEST_SECURITY_SECRET_HEX",
         ));
