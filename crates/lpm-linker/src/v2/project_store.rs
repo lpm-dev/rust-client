@@ -1692,41 +1692,16 @@ pub(super) fn populate_project_link_entry(
     // holds valid, self-consistent metadata for a different full digest sharing
     // the same 8-hex short directory suffix (including under `--force` restaging).
     // Skip on `direct_stage_eligible` (brand-new virtual store) to avoid wasted
-    // `lstat` probes on cold installs.
-    if !direct_stage_eligible
-        && final_dir
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
-    {
-        let existing_meta = if final_dir
-            .join(lpm_store::v2::link_meta::LINK_META_FILENAME)
-            .symlink_metadata()
-            .is_ok()
-        {
-            LinkMeta::read_from(&final_dir).ok()
-        } else {
-            ready_state
-                .store_index
-                .as_deref()
-                .and_then(|idx| idx.get(key.dir_name()).cloned())
-        };
-        if let Some(existing) = existing_meta
-            && existing.graph_key == key.dir_name()
-            && lpm_store::v2::GraphKey::matches_canonical_dir_name_from_hex(
-                key.dir_name(),
-                &existing.name,
-                &existing.version,
-                &existing.graph_key_digest_hex,
-            )
-            && existing.graph_key_digest_hex != key.digest_hex()
-        {
-            return Err(LpmError::Store(format!(
-                "project-local virtual store: short graph-key directory collision for '{}' ({} vs {})",
-                key.dir_name(),
-                existing.graph_key_digest_hex,
-                key.digest_hex()
-            )));
-        }
+    // `lstat` probes on cold installs; if `create_dir` hits `AlreadyExists`,
+    // `publish_project_link_dir` enforces the same guard before replacement.
+    if !direct_stage_eligible {
+        reject_existing_on_disk_graph_key_collision(
+            store_root,
+            &final_dir,
+            &key,
+            ready_state.store_index.as_deref(),
+            false,
+        )?;
     }
 
     // Prepare all read-only source metadata BEFORE acquiring the volume-wide
@@ -2949,6 +2924,59 @@ pub(super) fn create_relative_dir_symlink(
     }
 }
 
+fn reject_existing_on_disk_graph_key_collision(
+    store_root: &Path,
+    final_dir: &Path,
+    key: &GraphKey,
+    store_index: Option<&ProjectStoreIndex>,
+    allow_live_index_fallback: bool,
+) -> Result<(), LpmError> {
+    if !final_dir
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
+    {
+        return Ok(());
+    }
+    let existing_meta = if final_dir
+        .join(lpm_store::v2::link_meta::LINK_META_FILENAME)
+        .symlink_metadata()
+        .is_ok()
+    {
+        LinkMeta::read_from(final_dir).ok()
+    } else {
+        store_index
+            .and_then(|idx| idx.get(key.dir_name()).cloned())
+            .or_else(|| {
+                allow_live_index_fallback
+                    .then(|| {
+                        ProjectStoreIndex::read_from(store_root)
+                            .ok()
+                            .flatten()
+                            .and_then(|idx| idx.get(key.dir_name()).cloned())
+                    })
+                    .flatten()
+            })
+    };
+    if let Some(existing) = existing_meta
+        && existing.graph_key == key.dir_name()
+        && lpm_store::v2::GraphKey::matches_canonical_dir_name_from_hex(
+            key.dir_name(),
+            &existing.name,
+            &existing.version,
+            &existing.graph_key_digest_hex,
+        )
+        && existing.graph_key_digest_hex != key.digest_hex()
+    {
+        return Err(LpmError::Store(format!(
+            "project-local virtual store: short graph-key directory collision for '{}' ({} vs {})",
+            key.dir_name(),
+            existing.graph_key_digest_hex,
+            key.digest_hex()
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_project_link_dir(
     staging_dir: &Path,
@@ -3000,6 +3028,16 @@ fn publish_project_link_dir(
                     crate::platform::detach_package_hardlinks_if_needed(&pkg_dir, true)?;
                 }
                 return Ok(false);
+            }
+            if let Err(err) = reject_existing_on_disk_graph_key_collision(
+                store_root,
+                final_dir,
+                key,
+                store_index,
+                true,
+            ) {
+                let _ = remove_path_entry(staging_dir);
+                return Err(err);
             }
             let backup = store_root.join(format!(".tmp-old-{}-{seq}", std::process::id()));
             if lpm_common::rename_entry_with_retry(final_dir, &backup).is_ok() {

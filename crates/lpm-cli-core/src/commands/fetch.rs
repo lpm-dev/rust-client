@@ -6,7 +6,7 @@ use crate::commands::install::{
     registry_source_for_route,
 };
 use crate::install_ui;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lpm_common::{LpmError, LpmRoot};
 use lpm_lockfile::{LockedPackage, Source};
 use lpm_registry::{RegistryClient, RouteTable};
@@ -347,28 +347,25 @@ pub async fn run(
     let concurrency = max_concurrent_downloads();
     let route_table = Arc::new(route_table);
     let store = Arc::new(store);
-    let fetch_outcomes: Vec<Result<Vec<FetchPackageResult>, LpmError>> =
-        futures::stream::iter(work)
-            .map(|work| {
-                fetch_artifact(
-                    Arc::clone(&client),
-                    Arc::clone(&route_table),
-                    Arc::clone(&store),
-                    store_v2.clone(),
-                    work,
-                )
-            })
-            .buffer_unordered(concurrency)
-            .collect()
-            .await;
+    let fetched: Vec<Vec<FetchPackageResult>> = futures::stream::iter(work)
+        .map(|work| {
+            fetch_artifact(
+                Arc::clone(&client),
+                Arc::clone(&route_table),
+                Arc::clone(&store),
+                store_v2.clone(),
+                work,
+            )
+        })
+        .buffer_unordered(concurrency)
+        .try_collect()
+        .await?;
     if let Some(store_v2) = store_v2.as_ref()
         && store_v2.has_pending_object_meta_index_updates()
     {
         let store_v2 = Arc::clone(store_v2);
         let _ = tokio::task::spawn_blocking(move || store_v2.flush_object_meta_index()).await;
     }
-    let fetched: Vec<Vec<FetchPackageResult>> =
-        fetch_outcomes.into_iter().collect::<Result<Vec<_>, _>>()?;
     results.extend(fetched.into_iter().flatten());
     let firewall_json = firewall_verdict.settle(json_output).await?;
 
