@@ -3566,6 +3566,7 @@ pub(super) async fn run_link_and_finish(
             link_result.symlinked.to_string().dimmed(),
         );
         println!();
+        super::framework_hints::warn_if_next_cannot_read_global_store(project_dir);
     }
 
     maybe_emit_post_install_lifecycle_hint(

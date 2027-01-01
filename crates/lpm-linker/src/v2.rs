@@ -110,12 +110,12 @@ pub use self::project_store::{
     project_manifest_path, project_virtual_store_root, prune_orphaned_local_store_entries,
     prune_removed_packages_from_project_store, prune_shared_workspace_virtual_store,
     prune_shared_workspace_virtual_store_with_scan, read_virtual_store_id,
-    reconcile_shared_workspace_hidden_fallback,
+    reconcile_global_hidden_fallback_from_manifest, reconcile_shared_workspace_hidden_fallback,
     reconcile_shared_workspace_hidden_fallback_with_cache,
     reconcile_shared_workspace_hidden_fallback_with_scan, reconcile_shared_workspace_virtual_store,
     resolve_installed_virtual_store_root, resolve_virtual_store_root,
     restore_pristine_project_package_dir, scan_shared_workspace_ownership,
-    update_project_store_after_uninstall,
+    sync_workspace_root_modules_yaml, update_project_store_after_uninstall,
 };
 #[cfg(all(test, unix))]
 use self::reconcile::symlink_points_to;
@@ -543,6 +543,53 @@ impl LinkPlanV2 {
         matches!(mode, VirtualStoreMode::Global)
     }
 
+    /// The hidden fallback `.bin/` shims add to `NODE_PATH`, if the plan has one.
+    fn hidden_node_path_for_bins(&self) -> Option<PathBuf> {
+        (self.linker_mode == LinkerMode::Linked && !self.strict_hoist).then(|| {
+            if self.virtual_store_mode == VirtualStoreMode::Global {
+                project_store::project_hidden_node_modules_dir(&self.project_dir)
+            } else {
+                self.virtual_store_root.join(PROJECT_HIDDEN_NODE_MODULES)
+            }
+        })
+    }
+
+    /// Reconcile the hidden fallback of a project that shares it with no other
+    /// importer. In global mode the fallback stays in the project, so the
+    /// links are replaced and pruned at once: no package there can go missing.
+    fn reconcile_own_hidden_fallback(
+        &self,
+        targets: &[Arc<V2Target>],
+        prune_unlisted: bool,
+        observed_no_optional_peers: Option<&HashSet<String>>,
+        observed_optional_peer_names: Option<&HashMap<String, Vec<String>>>,
+        use_cached_manifest_hints: bool,
+    ) -> Result<usize, LpmError> {
+        if self.virtual_store_mode == VirtualStoreMode::Global {
+            return project_store::reconcile_global_hidden_fallback(
+                &self.project_dir,
+                &self.virtual_store_root,
+                targets,
+                &self.key_map,
+                self.strict_hoist || self.linker_mode != LinkerMode::Linked,
+                observed_no_optional_peers,
+                observed_optional_peer_names,
+                use_cached_manifest_hints,
+            );
+        }
+        project_store::reconcile_hidden_fallback_node_modules(
+            &self.virtual_store_root,
+            targets,
+            &self.key_map,
+            self.linker_mode,
+            self.strict_hoist,
+            prune_unlisted,
+            observed_no_optional_peers,
+            observed_optional_peer_names,
+            use_cached_manifest_hints,
+        )
+    }
+
     /// Return the exact materialization key derived for `target`.
     pub fn graph_key_for(&self, target: &V2Target) -> Result<Arc<GraphKey>, LpmError> {
         self.key_map.get_for(target).cloned().ok_or_else(|| {
@@ -881,17 +928,7 @@ pub fn reconcile_standalone_hidden_fallback_for_kept_targets(
     if plan.is_shared_workspace_store {
         return Ok(0);
     }
-    project_store::reconcile_hidden_fallback_node_modules(
-        &plan.virtual_store_root,
-        kept_targets,
-        &plan.key_map,
-        plan.linker_mode,
-        plan.strict_hoist,
-        true,
-        None,
-        None,
-        false,
-    )
+    plan.reconcile_own_hidden_fallback(kept_targets, true, None, None, false)
 }
 
 pub fn finalize_existing_link_entries_with_plan(
@@ -1728,18 +1765,8 @@ pub fn refresh_links_after_package_mutation(
         false,
         is_global,
     )?;
-    if !is_global && !plan.is_shared_workspace_store {
-        project_store::reconcile_hidden_fallback_node_modules(
-            &plan.virtual_store_root,
-            &plan.augmented_targets,
-            &plan.key_map,
-            plan.linker_mode,
-            plan.strict_hoist,
-            true,
-            None,
-            None,
-            false,
-        )?;
+    if !plan.is_shared_workspace_store {
+        plan.reconcile_own_hidden_fallback(&plan.augmented_targets, true, None, None, false)?;
     }
     let emitted_bins = create_bin_links_v2(
         project_dir,
@@ -1748,7 +1775,7 @@ pub fn refresh_links_after_package_mutation(
         store,
         &plan.key_map,
         &empty_compat,
-        !is_global && plan.linker_mode == LinkerMode::Linked && !plan.strict_hoist,
+        plan.hidden_node_path_for_bins().as_deref(),
         None,
         false,
     )?;
@@ -1823,18 +1850,12 @@ pub fn refresh_links_after_mutated_packages(
         }
     }
 
-    let is_global = plan.virtual_store_mode == VirtualStoreMode::Global;
     if any_target_mutated
-        && !is_global
         && !plan.is_shared_workspace_store
         && !(plan.strict_hoist && plan.defer_store_pruning)
     {
-        project_store::reconcile_hidden_fallback_node_modules(
-            links_root,
+        plan.reconcile_own_hidden_fallback(
             &plan.augmented_targets,
-            &plan.key_map,
-            plan.linker_mode,
-            plan.strict_hoist,
             !plan.defer_store_pruning,
             None,
             None,
@@ -1851,7 +1872,7 @@ pub fn refresh_links_after_mutated_packages(
             store,
             &plan.key_map,
             &empty_compat,
-            !is_global && plan.linker_mode == LinkerMode::Linked && !plan.strict_hoist,
+            plan.hidden_node_path_for_bins().as_deref(),
             None,
             false,
         )?;
@@ -1964,19 +1985,13 @@ fn link_v2_finalize_inner(
     let observed_opt_names_ref =
         (!observed_optional_peer_names.is_empty()).then_some(&*observed_optional_peer_names);
     let use_cached_manifest_hints = !package_contents_may_have_changed;
-    let _hidden_fallback_count = if is_global {
-        0
-    } else if !plan.is_shared_workspace_store {
-        if plan.strict_hoist && plan.defer_store_pruning {
+    let _hidden_fallback_count = if !plan.is_shared_workspace_store {
+        if !is_global && plan.strict_hoist && plan.defer_store_pruning {
             0
         } else {
             let _s = tracing::info_span!("linker.finalize.hidden_fallback").entered();
-            project_store::reconcile_hidden_fallback_node_modules(
-                &plan.virtual_store_root,
+            plan.reconcile_own_hidden_fallback(
                 augmented_slice,
-                &plan.key_map,
-                plan.linker_mode,
-                plan.strict_hoist,
                 !plan.defer_store_pruning,
                 observed_ref,
                 observed_opt_names_ref,
@@ -2054,7 +2069,7 @@ fn link_v2_finalize_inner(
             store,
             &plan.key_map,
             &empty_compat,
-            !is_global && plan.linker_mode == LinkerMode::Linked && !plan.strict_hoist,
+            plan.hidden_node_path_for_bins().as_deref(),
             observed_no_bin_ref,
             use_cached_manifest_hints,
         )?
@@ -2079,6 +2094,16 @@ fn link_v2_finalize_inner(
         self_is_declared,
     )?;
 
+    project_store::sync_modules_yaml(
+        project_dir,
+        is_global.then_some(plan.virtual_store_root.as_path()),
+    )?;
+    if is_global && !plan.defer_store_pruning {
+        project_store::publish_global_store_at_workspace_root(
+            project_dir,
+            &plan.virtual_store_root,
+        );
+    }
     project_store::write_project_ownership_manifest(
         project_dir,
         &plan.virtual_store_root,

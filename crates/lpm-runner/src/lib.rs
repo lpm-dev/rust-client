@@ -30,6 +30,7 @@ pub mod dlx;
 pub mod dotenv;
 pub mod env_access;
 pub mod env_file_tools;
+mod esm_fallback;
 pub mod exec;
 pub mod execution;
 pub mod hooks;

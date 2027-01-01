@@ -14,7 +14,7 @@ verdaccio = { max-threads = 4 }
 self-update-processes = { max-threads = 4 }
 
 [profile.audit]
-default-filter = "test(install_realworld_nextjs_fixture_succeeds_through_verdaccio)"
+default-filter = "test(/^install_realworld::install_realworld_/)"
 
 # CI runs its suites with this profile (NEXTEST_PROFILE=ci). One timing-sensitive
 # test failing once costs a rerun of that test, reported as FLAKY, instead of a

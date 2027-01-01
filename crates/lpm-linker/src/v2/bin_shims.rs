@@ -155,7 +155,7 @@ pub(super) fn create_bin_links_v2(
     store: &Store,
     key_map: &KeyMap,
     compatibility_links: &CompatibilityLinks,
-    include_hidden_node_path: bool,
+    hidden_node_path: Option<&Path>,
     observed_no_bin: Option<&HashSet<String>>,
     use_cached_manifest_hints: bool,
 ) -> Result<Vec<String>, LpmError> {
@@ -345,14 +345,7 @@ pub(super) fn create_bin_links_v2(
         return Ok(Vec::new());
     }
 
-    let hidden_node_path = include_hidden_node_path
-        .then(|| virtual_store_root.join(super::project_store::PROJECT_HIDDEN_NODE_MODULES));
-    emit_bin_specs(
-        &bin_dir,
-        &project_node_modules,
-        hidden_node_path.as_deref(),
-        specs,
-    )
+    emit_bin_specs(&bin_dir, &project_node_modules, hidden_node_path, specs)
 }
 
 /// `.bin/` shim creation for the flat `hoisted` layout.
@@ -2155,9 +2148,9 @@ pub fn reconcile_rebuilt_package_bins(
                 canon_pkg_dir
                     .ancestors()
                     .find(|ancestor| {
-                        ancestor
-                            .file_name()
-                            .is_some_and(|name| name == std::ffi::OsStr::new(".lpm"))
+                        // `~/.lpm` holds the global store, so the name alone
+                        // doesn't make a folder a project's virtual store.
+                        ancestor.ends_with(Path::new("node_modules").join(".lpm"))
                     })
                     .map(|store_root| {
                         store_root.join(super::project_store::PROJECT_HIDDEN_NODE_MODULES)

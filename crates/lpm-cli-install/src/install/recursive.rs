@@ -1348,6 +1348,18 @@ async fn run_selected_workspace_install(
                     &workspace.members,
                     pre_install_root_strict_hoist,
                 );
+                for dir in std::iter::once(&workspace_root)
+                    .chain(workspace.members.iter().map(|member| &member.path))
+                {
+                    if let Err(error) =
+                        lpm_linker::v2::reconcile_global_hidden_fallback_from_manifest(dir)
+                    {
+                        tracing::warn!(
+                            "failed to restore the hidden fallback of {}: {error}",
+                            dir.display()
+                        );
+                    }
+                }
             }
         };
         let scheduler = async {
@@ -1924,6 +1936,18 @@ async fn run_selected_workspace_install(
                 shared_virtual_store_created.is_some() && !had_deferred_optional_prunes,
                 options.linker_override,
             );
+        }
+        if !dedupe_skip_workspace_mutation {
+            let member_dirs: Vec<PathBuf> = workspace
+                .members
+                .iter()
+                .map(|member| member.path.clone())
+                .collect();
+            if let Err(error) =
+                lpm_linker::v2::sync_workspace_root_modules_yaml(&workspace_root, &member_dirs)
+            {
+                tracing::warn!("failed to update the workspace root .modules.yaml: {error}");
+            }
         }
         if lockfile_committed && !workspace_frozen && !dedupe_capture_only {
             workspace_lockfile::remove_member_lockfiles(
@@ -6535,6 +6559,10 @@ fn emit_workspace_install_report(
         if let Some(summary) = audit_summary {
             summary.print(true);
         }
+        super::framework_hints::warn_if_workspace_next_cannot_read_global_store(
+            workspace_root,
+            outcomes.iter().map(|outcome| outcome.path.as_path()),
+        );
         dependency_skills.print();
     }
 }

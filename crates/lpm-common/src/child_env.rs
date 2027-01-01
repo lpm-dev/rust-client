@@ -93,6 +93,11 @@ pub const LPM_SESSION_LOG_FILE_ENV: &str = "LPM_SESSION_LOG_FILE";
 /// before applying their own policy while preserving user `NODE_PATH` entries.
 pub const LPM_INTERNAL_INJECTED_NODE_PATH_ENV: &str = "LPM_INTERNAL_INJECTED_NODE_PATH";
 
+/// File name of the preload that lets global-store packages `import` packages
+/// they don't declare. Nested LPM processes drop an inherited one and decide
+/// again for their own project.
+pub const LPM_ESM_FALLBACK_FILENAME: &str = "lpm-esm-fallback.cjs";
+
 const STRIPPED_INHERITED_INTERNAL_MARKERS: &[&str] = &[
     "LPM_INTERNAL_NESTED_PM_TRANSLATED",
     LPM_PM_SWITCHED_ENV,
@@ -215,9 +220,19 @@ pub enum SanitizedNodeOptions {
     Replace(String),
 }
 
-fn is_lpm_ts_runtime_loader_path(spec: &str) -> bool {
+fn node_options_file_name(spec: &str) -> &str {
     let trimmed = spec.trim_matches(['"', '\'']);
-    let file_name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
+}
+
+fn token_is_lpm_esm_fallback_require_eq(unquoted: &str) -> bool {
+    unquoted.strip_prefix("--require=").is_some_and(|spec| {
+        node_options_file_name(spec).eq_ignore_ascii_case(LPM_ESM_FALLBACK_FILENAME)
+    })
+}
+
+fn is_lpm_ts_runtime_loader_path(spec: &str) -> bool {
+    let file_name = node_options_file_name(spec);
     file_name.eq_ignore_ascii_case("lpm-ts-runtime-loader.cjs")
         || file_name.eq_ignore_ascii_case("lpm_ts_runtime_loader.cjs")
 }
@@ -289,8 +304,8 @@ fn token_is_lpm_loader_require_eq(unquoted: &str) -> bool {
     false
 }
 
-/// Remove only LPM's own `--require=<...lpm-ts-runtime-loader.cjs>` (and its
-/// immediately preceding companion `--disable-warning=ExperimentalWarning`, if
+/// Remove only LPM's own `--require=<...lpm-esm-fallback.cjs>` and
+/// `--require=<...lpm-ts-runtime-loader.cjs>` (and the latter's immediately preceding companion `--disable-warning=ExperimentalWarning`, if
 /// present) from an inherited `NODE_OPTIONS` value so nested child spawns do
 /// not fail without LPM's stripped `LPM_TS_RUNTIME_*` vars while keeping all
 /// user-specified `NODE_OPTIONS` flags intact.
@@ -299,6 +314,7 @@ pub fn sanitize_inherited_node_options(raw: &OsStr) -> SanitizedNodeOptions {
         let lossy = raw.to_string_lossy().to_ascii_lowercase();
         if lossy.contains("lpm-ts-runtime-loader.cjs")
             || lossy.contains("lpm_ts_runtime_loader.cjs")
+            || lossy.contains(LPM_ESM_FALLBACK_FILENAME)
         {
             return SanitizedNodeOptions::Remove;
         }
@@ -313,6 +329,12 @@ pub fn sanitize_inherited_node_options(raw: &OsStr) -> SanitizedNodeOptions {
     let mut removed_any = false;
     let mut i = 0;
     while i < tokens.len() {
+        if token_is_lpm_esm_fallback_require_eq(&tokens[i].unquoted) {
+            removed_any = true;
+            remove[i] = true;
+            i += 1;
+            continue;
+        }
         let loader_span_end = if token_is_lpm_loader_require_eq(&tokens[i].unquoted) {
             Some(i + 1)
         } else if matches!(tokens[i].unquoted.as_str(), "--require" | "-r")
@@ -683,6 +705,23 @@ mod policy_tests {
                 "StrictScrub must strip {strict_only}"
             );
         }
+    }
+
+    #[test]
+    fn inherited_esm_fallback_is_dropped_without_touching_the_users_options() {
+        let hook = r#"--require="/Users/me/.lpm/cache/esm-fallback/v1/lpm-esm-fallback.cjs""#;
+        assert_eq!(
+            sanitize_inherited_node_options(OsStr::new(hook)),
+            SanitizedNodeOptions::Remove
+        );
+        assert_eq!(
+            sanitize_inherited_node_options(OsStr::new(&format!(
+                "--disable-warning=ExperimentalWarning {hook} --trace-warnings"
+            ))),
+            SanitizedNodeOptions::Replace(
+                "--disable-warning=ExperimentalWarning --trace-warnings".to_string()
+            )
+        );
     }
 
     #[test]

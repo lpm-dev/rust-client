@@ -889,6 +889,8 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
             summary.print(true);
         }
 
+        super::framework_hints::warn_if_next_cannot_read_global_store(project_dir);
+
         if verbose {
             eprintln!(
                 "  {}",

@@ -1456,7 +1456,7 @@ fn is_executable_ts_path(raw: &str) -> bool {
         || lower.ends_with(".cts")
 }
 
-fn quote_node_options_path(path: &Path) -> String {
+pub(crate) fn quote_node_options_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let mut quoted = String::with_capacity(raw.len() + 2);
     quoted.push('"');

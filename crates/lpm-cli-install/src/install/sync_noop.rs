@@ -1217,10 +1217,25 @@ fn read_project_layout_store_id(dir: &Path) -> Option<String> {
     {
         return manifest
             .resolve_virtual_store_root(dir)
+            .filter(|store| {
+                lpm_common::modules_yaml::lpm_modules_yaml_names_store(
+                    &dir.join("node_modules"),
+                    store,
+                )
+            })
             .and(manifest.virtual_store_rel);
     }
     lpm_linker::v2::read_virtual_store_id(&lpm_linker::v2::project_virtual_store_root(dir))
         .map(|id| format!("vs:{id}"))
+}
+
+/// Whether a member links into the global store while the workspace root lacks
+/// the `.modules.yaml` that tells Vite where that store is.
+fn workspace_root_lacks_modules_yaml(workspace_root: &Path, member_store_id: Option<&str>) -> bool {
+    member_store_id
+        .is_some_and(|id| lpm_linker::v2::parse_global_virtual_store_rel_tag(id).is_some())
+        && lpm_common::modules_yaml::read_lpm_modules_yaml(&workspace_root.join("node_modules"))
+            .is_none()
 }
 
 fn resolve_target_linker_from_declared(
@@ -2136,7 +2151,11 @@ fn check_workspace_fresh_fast_inner(
 
             if target.rel_path != "."
                 && target.local_virtual_store_id.is_some()
-                && read_project_layout_store_id(&dir_buf) != target.local_virtual_store_id
+                && (read_project_layout_store_id(&dir_buf) != target.local_virtual_store_id
+                    || workspace_root_lacks_modules_yaml(
+                        workspace_root,
+                        target.local_virtual_store_id.as_deref(),
+                    ))
             {
                 return None;
             }
@@ -3658,7 +3677,11 @@ pub fn try_workspace_up_to_date(
             || target_dir.join("Package.swift").exists()
             || (target.rel_path != "."
                 && target.local_virtual_store_id.is_some()
-                && read_project_layout_store_id(&target_dir) != target.local_virtual_store_id)
+                && (read_project_layout_store_id(&target_dir) != target.local_virtual_store_id
+                    || workspace_root_lacks_modules_yaml(
+                        workspace_root,
+                        target.local_virtual_store_id.as_deref(),
+                    )))
             || (target.unbuilt_member_bins
                 && !lpm_linker::v2::workspace_member_bins_ready(&target_dir))
         {

@@ -4135,6 +4135,11 @@ pub(crate) fn node_modules_entries_intact_with_shared_store_cache(
     let Ok(canon_store_root) = store_root.canonicalize() else {
         return false;
     };
+    if manifest.is_global_virtual_store()
+        && !lpm_common::modules_yaml::lpm_modules_yaml_names_store(nm, &canon_store_root)
+    {
+        return false;
+    }
     // Skip O(graph) store-key stats when the virtual store directory itself was
     // not modified after install-hash; removing a store key updates its mtime.
     let store_root_modified_since_hash = match (
@@ -5782,10 +5787,16 @@ fn current_virtual_store_signature_with_linker_and_strict(
         let links_root =
             lpm_store::v2::StoreV2Paths::from_lpm_root_for_version(&lpm_root, store_version)
                 .links_root();
-        let id = links_root
+        // Bundlers find the store through `.modules.yaml`, so a project without
+        // it isn't current, however recent its links are.
+        let id = (links_root
             .symlink_metadata()
             .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
-            .then(|| store_version.to_string());
+            && lpm_common::modules_yaml::lpm_modules_yaml_names_store(
+                &project_dir.join("node_modules"),
+                &links_root,
+            ))
+        .then(|| store_version.to_string());
         return Some(("global".to_string(), id));
     }
     Some(current_virtual_store_signature_with_strict(

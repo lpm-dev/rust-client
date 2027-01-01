@@ -538,6 +538,8 @@ pub(crate) struct ResolvedChildNodePath {
     /// Exact hidden fallback paths added by this invocation, stored in
     /// [`LPM_INTERNAL_INJECTED_NODE_PATH_ENV`] (or removed when `None`).
     pub injected_marker: Option<std::ffi::OsString>,
+    /// Preload giving `import` the fallback `NODE_PATH` gives `require`.
+    pub esm_fallback_preload: Option<PathBuf>,
 }
 
 impl ResolvedChildNodePath {
@@ -558,6 +560,9 @@ impl ResolvedChildNodePath {
             None => {
                 command.env_remove(LPM_INTERNAL_INJECTED_NODE_PATH_ENV);
             }
+        }
+        if let Some(preload) = &self.esm_fallback_preload {
+            crate::esm_fallback::apply_to_command(preload, command);
         }
     }
 }
@@ -586,6 +591,7 @@ pub(crate) fn resolve_node_path_for_hidden_dirs(
     ResolvedChildNodePath {
         node_path,
         injected_marker,
+        esm_fallback_preload: None,
     }
 }
 
@@ -640,11 +646,13 @@ pub(crate) fn resolve_child_node_path_for_command(
         Some(boundary) => find_hidden_node_modules_dirs_bounded(cwd, boundary).unwrap_or_default(),
         None => find_hidden_node_modules_dirs(cwd),
     };
-    resolve_node_path_for_hidden_dirs(
+    let mut resolved = resolve_node_path_for_hidden_dirs(
         &hidden_dirs,
         inherited.as_deref(),
         outer_injected.as_deref(),
-    )
+    );
+    resolved.esm_fallback_preload = crate::esm_fallback::preload_for_hidden_dirs(&hidden_dirs);
+    resolved
 }
 
 /// Check if a directory is a workspace root (has workspaces config).

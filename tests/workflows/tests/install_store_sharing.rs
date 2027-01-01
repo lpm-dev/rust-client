@@ -2555,19 +2555,24 @@ async fn global_virtual_store_shares_links_across_projects_runs_bins_and_hits_no
         "module.exports = 'from-leaf-1';\n"
     );
 
-    // Project-local `.lpm/` must NOT contain package dirs, `.store-id`, or hidden fallback.
+    // Project-local `.lpm/` must NOT contain package dirs or `.store-id`.
     for proj in ["proj-a", "proj-b"] {
         let local_lpm = neighbours.dir(proj).join("node_modules/.lpm");
-        let entries: Vec<String> = std::fs::read_dir(&local_lpm)
+        let mut entries: Vec<String> = std::fs::read_dir(&local_lpm)
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
             .collect();
+        entries.sort();
         assert_eq!(
             entries,
-            vec![".manifest.json".to_string()],
-            "global mode {proj}/node_modules/.lpm must hold only .manifest.json, got {entries:?}"
+            vec![".manifest.json".to_string(), "node_modules".to_string()],
+            "global mode {proj}/node_modules/.lpm must hold only its manifest and hidden fallback, got {entries:?}"
         );
     }
+    assert!(
+        !global_links_root.join("node_modules").exists(),
+        "a project's hidden fallback must never be written into the shared store"
+    );
 
     // Second install in global mode must hit fast up-to-date no-op.
     let second = lpm_with_registry(&neighbours.holder, &registry.url())
@@ -2673,14 +2678,15 @@ async fn global_virtual_store_roundtrips_cleanly_between_local_global_isolated_a
         global_target.starts_with(global_links_root.canonicalize().unwrap()),
         "after local -> global, rt-pkg must resolve into global links root"
     );
-    let local_lpm_entries: Vec<String> =
+    let mut local_lpm_entries: Vec<String> =
         std::fs::read_dir(project.path().join("node_modules/.lpm"))
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
             .collect();
+    local_lpm_entries.sort();
     assert_eq!(
         local_lpm_entries,
-        vec![".manifest.json".to_string()],
+        vec![".manifest.json".to_string(), "node_modules".to_string()],
         "switching local -> global must clean up old local package dirs and .store-id, got {local_lpm_entries:?}"
     );
 
@@ -2809,7 +2815,18 @@ async fn global_virtual_store_works_for_workspaces_and_invalidates_sync_noop_on_
         r#"{"name":"@ws/b","version":"1.0.0","dependencies":{"ws-dep":"1.0.0"}}"#,
     );
 
-    // 1. Cold workspace install with root `lpm.virtualStore = "global"`.
+    // 0. A member installed on its own, before any workspace-wide install.
+    lpm_with_registry(&ws, &registry.url())
+        .current_dir(ws.path().join("packages/a"))
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+    assert!(
+        modules_yaml_store(ws.path()).is_some(),
+        "installing one member must name the store at the workspace root too"
+    );
+
+    // 1. Workspace install with root `lpm.virtualStore = "global"`.
     lpm_with_registry(&ws, &registry.url())
         .args(["install", "--no-skills", "--no-security-summary"])
         .assert()
@@ -2832,9 +2849,25 @@ async fn global_virtual_store_works_for_workspaces_and_invalidates_sync_noop_on_
         .unwrap();
     assert!(a_dep.starts_with(&global_links_root));
     assert_eq!(a_dep, b_dep);
-    assert!(
-        !ws.path().join("node_modules/.lpm/node_modules").exists(),
-        "workspace global virtual store must not create hidden fallback under root .lpm"
+    for member in ["packages/a", "packages/b"] {
+        let fallback = ws
+            .path()
+            .join(member)
+            .join("node_modules/.lpm/node_modules/ws-dep");
+        assert_eq!(
+            fallback.canonicalize().unwrap(),
+            a_dep,
+            "{member} must get its own hidden fallback into the global store"
+        );
+        assert_eq!(
+            modules_yaml_store(&ws.path().join(member)).as_deref(),
+            Some(global_links_root.as_path())
+        );
+    }
+    assert_eq!(
+        modules_yaml_store(ws.path()).as_deref(),
+        Some(global_links_root.as_path()),
+        "Vite reads the store location from the workspace root only"
     );
 
     // 2. Second workspace install hits workspace sync no-op.
@@ -2876,6 +2909,334 @@ async fn global_virtual_store_works_for_workspaces_and_invalidates_sync_noop_on_
     assert!(
         a_dep_local.starts_with(ws.path().join("node_modules/.lpm").canonicalize().unwrap()),
         "workspace member must switch into shared workspace root node_modules/.lpm"
+    );
+    for importer in ["", "packages/a", "packages/b"] {
+        assert_eq!(
+            modules_yaml_store(&ws.path().join(importer)),
+            None,
+            "switching the workspace to local must remove `{importer}` .modules.yaml"
+        );
+    }
+}
+
+/// The store `node_modules/.modules.yaml` names, read the way Vite reads it.
+fn modules_yaml_store(project_dir: &Path) -> Option<PathBuf> {
+    let content = std::fs::read(project_dir.join("node_modules/.modules.yaml")).ok()?;
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&content).expect(".modules.yaml must be JSON");
+    Some(PathBuf::from(parsed["virtualStoreDir"].as_str().unwrap()))
+}
+
+async fn mount_sloppy_packages(registry: &MockRegistry) {
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "undeclared-dep", "version": "1.0.0" }),
+            &[("index.js", b"module.exports = 'found-undeclared';\n")],
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "honest-parent",
+                "version": "1.0.0",
+                "dependencies": { "undeclared-dep": "1.0.0" }
+            }),
+            &[("index.js", b"module.exports = 1;\n")],
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "sloppy",
+                "version": "1.0.0",
+                "bin": { "sloppy": "bin.js" }
+            }),
+            &[
+                (
+                    "index.js",
+                    b"module.exports = require('undeclared-dep');\n".as_slice(),
+                ),
+                (
+                    "index.mjs",
+                    b"import dep from 'undeclared-dep';\nexport default dep;\n".as_slice(),
+                ),
+                (
+                    "bin.js",
+                    b"#!/usr/bin/env node\nconsole.log('bin:' + require('undeclared-dep'));\n"
+                        .as_slice(),
+                ),
+            ],
+        )
+        .await;
+}
+
+const SLOPPY_PROJECT: &str = r#"{
+    "name": "sloppy-app",
+    "version": "1.0.0",
+    "scripts": { "cjs": "node cjs.cjs", "esm": "node esm.mjs", "own": "node own.mjs" },
+    "dependencies": { "honest-parent": "1.0.0", "sloppy": "1.0.0" }
+}"#;
+
+fn sloppy_project() -> TempProject {
+    let project = TempProject::empty(SLOPPY_PROJECT);
+    project.write_file("cjs.cjs", "console.log('cjs:' + require('sloppy'));\n");
+    project.write_file(
+        "esm.mjs",
+        "import dep from 'sloppy/index.mjs';\nconsole.log('esm:' + dep);\n",
+    );
+    project.write_file("own.mjs", "import 'undeclared-dep';\n");
+    project
+}
+
+fn install_global(project: &TempProject, registry: &MockRegistry, options: &[&str]) -> String {
+    let output = lpm_with_registry(project, &registry.url())
+        .args([
+            "install",
+            "--virtual-store=global",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .args(options)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "global install failed: {stderr}");
+    stderr
+}
+
+fn run_script(project: &TempProject, registry: &MockRegistry, script: &str) -> (bool, String) {
+    let output = lpm_with_registry(project, &registry.url())
+        .args(["run", script])
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )
+}
+
+#[tokio::test]
+async fn global_virtual_store_names_its_store_in_modules_yaml_until_the_project_leaves_it() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let project = sloppy_project();
+    install_global(&project, &registry, &[]);
+    let links = project
+        .home()
+        .join(".lpm/store/v2/links")
+        .canonicalize()
+        .unwrap();
+    assert_eq!(
+        modules_yaml_store(project.path()).as_deref(),
+        Some(links.as_path())
+    );
+
+    let root_link = project.path().join("node_modules/sloppy");
+    let linked_at = std::fs::symlink_metadata(&root_link)
+        .unwrap()
+        .modified()
+        .unwrap();
+    install_global(&project, &registry, &["--force"]);
+    assert_eq!(
+        std::fs::symlink_metadata(&root_link)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        linked_at,
+        "LPM's own .modules.yaml must not make a reinstall rebuild node_modules"
+    );
+
+    let node_modules = project.path().join("node_modules");
+    let untouched_since = std::fs::metadata(&node_modules)
+        .unwrap()
+        .modified()
+        .unwrap();
+    std::fs::remove_file(node_modules.join(".modules.yaml")).unwrap();
+    // A folder linked before LPM wrote the file looks as old as its links.
+    #[cfg(unix)]
+    std::fs::File::open(&node_modules)
+        .unwrap()
+        .set_modified(untouched_since)
+        .unwrap();
+    #[cfg(not(unix))]
+    let _ = untouched_since;
+    install_global(&project, &registry, &[]);
+    assert_eq!(
+        modules_yaml_store(project.path()).as_deref(),
+        Some(links.as_path()),
+        "an install must restore a deleted .modules.yaml"
+    );
+
+    for mode in [
+        ["--virtual-store=local", "--linker=linked"],
+        ["--virtual-store=local", "--linker=hoisted"],
+    ] {
+        install_global(&project, &registry, &[]);
+        lpm_with_registry(&project, &registry.url())
+            .args(["install", "--no-skills", "--no-security-summary"])
+            .args(mode)
+            .assert()
+            .success();
+        assert_eq!(modules_yaml_store(project.path()), None, "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn global_virtual_store_lets_packages_load_undeclared_dependencies_from_cjs_and_esm() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let project = sloppy_project();
+    install_global(&project, &registry, &[]);
+
+    for (script, expected) in [
+        ("cjs", "cjs:found-undeclared"),
+        ("esm", "esm:found-undeclared"),
+    ] {
+        let (ok, text) = run_script(&project, &registry, script);
+        assert!(ok && text.contains(expected), "{script}: {text}");
+    }
+    let (ok, text) = run_script(&project, &registry, "own");
+    assert!(
+        !ok && text.contains("undeclared-dep"),
+        "the project's own ESM must still declare what it imports, as in local mode: {text}"
+    );
+
+    let bin = project
+        .path()
+        .join("node_modules/.bin")
+        .join(if cfg!(windows) {
+            "sloppy.cmd"
+        } else {
+            "sloppy"
+        });
+    let output = std::process::Command::new(bin)
+        .current_dir(project.path())
+        .env_remove("NODE_PATH")
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("bin:found-undeclared"),
+        "a shim run without lpm must find the fallback: {output:?}"
+    );
+}
+
+#[tokio::test]
+async fn global_virtual_store_keeps_undeclared_dependencies_out_of_strict_and_isolated_installs() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    for option in ["--strict-hoist", "--linker=isolated"] {
+        let project = sloppy_project();
+        install_global(&project, &registry, &[]);
+        install_global(&project, &registry, &[option]);
+        assert!(
+            !project
+                .path()
+                .join("node_modules/.lpm/node_modules")
+                .exists(),
+            "{option} must remove the hidden fallback"
+        );
+        for script in ["cjs", "esm"] {
+            let (ok, text) = run_script(&project, &registry, script);
+            assert!(!ok, "{option} {script} must fail: {text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn global_virtual_store_uninstall_drops_removed_packages_from_the_hidden_fallback() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let project = sloppy_project();
+    install_global(&project, &registry, &[]);
+    let fallback = project.path().join("node_modules/.lpm/node_modules");
+    assert!(fallback.join("honest-parent").exists());
+
+    lpm_with_registry(&project, &registry.url())
+        .env("LPM_VIRTUAL_STORE", "global")
+        .args(["uninstall", "honest-parent"])
+        .assert()
+        .success();
+    assert!(
+        fallback.join("honest-parent").symlink_metadata().is_err(),
+        "an uninstalled package must leave the hidden fallback"
+    );
+    assert!(fallback.join("sloppy").exists());
+    assert!(
+        project
+            .home()
+            .join(".lpm/store/v2/links")
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("honest-parent@")),
+        "uninstall must leave the shared store alone"
+    );
+}
+
+#[tokio::test]
+async fn global_virtual_store_install_tells_next_projects_which_setting_turbopack_needs() {
+    let registry = MockRegistry::start().await;
+    let older_registry = MockRegistry::start().await;
+    for (registry, version) in [(&registry, "16.5.3"), (&older_registry, "16.4.6")] {
+        registry
+            .with_manifest_package(
+                serde_json::json!({ "name": "next", "version": version }),
+                &[("index.js", b"module.exports = 1;\n")],
+            )
+            .await;
+    }
+    let setting = "turbopackDetectGlobalVirtualStore";
+    let next_project = |version: &str| {
+        TempProject::empty(&format!(
+            r#"{{"name":"web","version":"1.0.0","dependencies":{{"next":"{version}"}}}}"#
+        ))
+    };
+
+    let project = next_project("16.5.3");
+    let text = install_global(&project, &registry, &[]);
+    assert!(text.contains(setting), "{text}");
+
+    project.write_file(
+        "next.config.ts",
+        "export default { experimental: { turbopackDetectGlobalVirtualStore: true } };\n",
+    );
+    let text = install_global(&project, &registry, &["--force"]);
+    assert!(!text.contains(setting), "already configured: {text}");
+
+    let text = install_global(&next_project("16.4.6"), &older_registry, &[]);
+    assert!(
+        text.contains("16.5") && text.contains("virtualStore"),
+        "an older Next.js needs an upgrade or the local store: {text}"
+    );
+
+    let workspace = TempProject::empty(
+        r#"{"name":"ws","private":true,"workspaces":["apps/*"],"lpm":{"virtualStore":"global"}}"#,
+    );
+    workspace.write_file(
+        "apps/web/package.json",
+        r#"{"name":"web","version":"1.0.0","dependencies":{"next":"16.5.3"}}"#,
+    );
+    let text = install_global(&workspace, &registry, &[]);
+    assert!(
+        text.contains("web: Next.js") && text.contains(setting),
+        "a workspace install must say which member needs the setting: {text}"
+    );
+
+    let project = next_project("16.5.3");
+    let output = lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains(setting),
+        "the local virtual store needs no Next.js setting"
     );
 }
 

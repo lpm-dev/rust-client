@@ -25,6 +25,7 @@ pub mod local_target;
 pub mod lpm_json;
 #[cfg(target_os = "macos")]
 pub mod macos_acl;
+pub mod modules_yaml;
 #[cfg(unix)]
 pub mod mounts;
 pub mod names;

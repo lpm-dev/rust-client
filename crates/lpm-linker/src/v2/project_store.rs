@@ -1183,6 +1183,7 @@ pub fn update_project_store_after_uninstall(
     manifest.write_atomic(project_dir)?;
 
     if manifest.is_global_virtual_store() {
+        reconcile_global_hidden_fallback_from_manifest(project_dir)?;
         return Ok((0, None));
     }
 
@@ -1424,7 +1425,77 @@ pub fn detect_foreign_package_manager(project_dir: &Path) -> Option<&'static str
         let path = nm.join(marker);
         path.symlink_metadata().is_ok()
             && !(*marker == ".package-lock.json" && is_ephemeral_npm_compat_lock(&path))
+            && !is_lpm_modules_yaml(&nm, marker)
     })
+}
+
+fn is_lpm_modules_yaml(node_modules: &Path, name: &str) -> bool {
+    name == lpm_common::modules_yaml::MODULES_YAML_FILENAME
+        && lpm_common::modules_yaml::read_lpm_modules_yaml(node_modules).is_some()
+}
+
+/// Write LPM's `.modules.yaml` for a project linked into `global_store`, or
+/// remove it when `global_store` is `None`.
+pub(super) fn sync_modules_yaml(
+    project_dir: &Path,
+    global_store: Option<&Path>,
+) -> Result<(), LpmError> {
+    use lpm_common::modules_yaml::{remove_lpm_modules_yaml, write_lpm_modules_yaml};
+    let node_modules = project_dir.join("node_modules");
+    match global_store {
+        Some(store) => write_lpm_modules_yaml(&node_modules, store),
+        None => remove_lpm_modules_yaml(&node_modules),
+    }
+    .map_err(|e| {
+        LpmError::Store(format!(
+            "virtual-store linker: failed to update {}: {e}",
+            node_modules
+                .join(lpm_common::modules_yaml::MODULES_YAML_FILENAME)
+                .display()
+        ))
+    })
+}
+
+/// Name `global_store` at the workspace root of a member installed on its own,
+/// which no workspace-wide install follows up on.
+pub(super) fn publish_global_store_at_workspace_root(project_dir: &Path, global_store: &Path) {
+    let Ok(Some(location)) = lpm_workspace::find_workspace_location(project_dir) else {
+        return;
+    };
+    if location.undeclared_project.is_some()
+        || lpm_workspace::is_same_directory(&location.root, project_dir)
+    {
+        return;
+    }
+    if let Err(error) = super::reconcile::ensure_node_modules_dir(&location.root)
+        .and_then(|_| sync_modules_yaml(&location.root, Some(global_store)))
+    {
+        tracing::warn!("failed to update the workspace root .modules.yaml: {error}");
+    }
+}
+
+/// Keep a workspace root's `.modules.yaml` naming the global store while the
+/// root or any member links into it. Vite reads the file from the workspace
+/// root only, even when the root itself installs nothing.
+pub fn sync_workspace_root_modules_yaml(
+    workspace_root: &Path,
+    member_dirs: &[PathBuf],
+) -> Result<(), LpmError> {
+    let global_store = ProjectOwnershipManifest::read_from(workspace_root)
+        .filter(ProjectOwnershipManifest::is_global_virtual_store)
+        .and_then(|manifest| manifest.resolve_virtual_store_root(workspace_root))
+        .or_else(|| {
+            member_dirs
+                .iter()
+                .filter(|dir| !lpm_workspace::is_same_directory(dir, workspace_root))
+                .find_map(|dir| {
+                    lpm_common::modules_yaml::read_lpm_modules_yaml(&dir.join("node_modules"))
+                })
+        });
+    if global_store.is_some() {
+        super::reconcile::ensure_node_modules_dir(workspace_root)?;
+    }
+    sync_modules_yaml(workspace_root, global_store.as_deref())
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -3311,6 +3382,42 @@ pub(super) fn write_hidden_fallback_entries_for_store(
     write_hidden_fallback_entries(&hidden_nm, entries, prune_unlisted, retarget_listed)
 }
 
+/// Like [`reconcile_hidden_fallback_node_modules`], for packages that live in
+/// the machine-global store: the fallback stays in the project, because which
+/// undeclared packages it offers depends on the project.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reconcile_global_hidden_fallback(
+    project_dir: &Path,
+    global_store_root: &Path,
+    targets: &[Arc<V2Target>],
+    key_map: &KeyMap,
+    strict_hoist: bool,
+    observed_no_optional_peers: Option<&HashSet<String>>,
+    observed_optional_peer_names: Option<&HashMap<String, Vec<String>>>,
+    use_cached_manifest_hints: bool,
+) -> Result<usize, LpmError> {
+    if strict_hoist {
+        remove_hidden_fallback(project_dir)?;
+        return Ok(0);
+    }
+    let entries: Vec<(String, PathBuf, PathBuf)> = collect_hidden_fallback_entries(
+        global_store_root,
+        targets,
+        key_map,
+        observed_no_optional_peers,
+        observed_optional_peer_names,
+        use_cached_manifest_hints,
+    )
+    .into_iter()
+    .map(|(name, _, abs_target)| (name, abs_target.clone(), abs_target))
+    .collect();
+    let local_store = project_virtual_store_root(project_dir);
+    if local_store.symlink_metadata().is_ok() {
+        ensure_real_dir(&local_store, "project virtual store")?;
+    }
+    write_hidden_fallback_entries_for_store(&local_store, &entries, true, true)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reconcile_hidden_fallback_node_modules(
     virtual_store_root: &Path,
@@ -3572,6 +3679,14 @@ fn extract_root_link_key_dir(nm_dir: &Path, entry_name: &str) -> Option<String> 
         }
     }
     None
+}
+
+/// The store key a global-mode root link points at.
+fn global_root_link_key_dir(nm_dir: &Path, entry_name: &str, store_root: &Path) -> Option<String> {
+    let real = nm_dir.join(entry_name).canonicalize().ok()?;
+    let in_store = real.strip_prefix(store_root.canonicalize().ok()?).ok()?;
+    let key = in_store.components().next()?.as_os_str().to_str()?;
+    is_safe_store_key_dir_name(key).then(|| key.to_string())
 }
 
 /// Snapshot of workspace importer ownership manifests pointing at the shared
@@ -4052,7 +4167,7 @@ pub fn prune_orphaned_local_store_entries(
         let _ = remove_path_entry(&store_id);
     }
     let hidden_nm = local_store.join(PROJECT_HIDDEN_NODE_MODULES);
-    if hidden_nm.symlink_metadata().is_ok() {
+    if !manifest.is_global_virtual_store() && hidden_nm.symlink_metadata().is_ok() {
         let _ = remove_node_modules_entry(&hidden_nm, "orphaned local hidden fallback");
     }
     Ok(())
@@ -4088,103 +4203,148 @@ pub fn finalize_deferred_isolated_store(
             remove_node_modules_entry(&hidden_nm, "hidden private fallback node_modules")?;
         }
     } else {
-        let hidden_nm = local_store.join(PROJECT_HIDDEN_NODE_MODULES);
-        let nm_dir = project_dir.join("node_modules");
-        let direct_keys: HashSet<String> = manifest
-            .root_entries
-            .iter()
-            .filter_map(|entry| extract_root_link_key_dir(&nm_dir, entry))
-            .collect();
-        struct IsolatedFallbackCandidate {
-            is_direct: bool,
-            version: String,
-            key_dir: String,
-            pkg_name: String,
+        reconcile_hidden_fallback_from_manifest(project_dir, &manifest, &local_store)?;
+    }
+    Ok(())
+}
+
+/// Rebuild a global-mode project's hidden fallback from its ownership
+/// manifest, after an uninstall or a rolled-back install. Does nothing for a
+/// project that links into a local store.
+pub fn reconcile_global_hidden_fallback_from_manifest(project_dir: &Path) -> Result<(), LpmError> {
+    let Some(manifest) = ProjectOwnershipManifest::read_from(project_dir)
+        .filter(ProjectOwnershipManifest::is_global_virtual_store)
+    else {
+        return Ok(());
+    };
+    if manifest.strict_hoist {
+        return remove_hidden_fallback(project_dir);
+    }
+    let Some(store_root) = manifest.resolve_virtual_store_root(project_dir) else {
+        return Ok(());
+    };
+    reconcile_hidden_fallback_from_manifest(project_dir, &manifest, &store_root)
+}
+
+fn remove_hidden_fallback(project_dir: &Path) -> Result<(), LpmError> {
+    let hidden_nm = project_hidden_node_modules_dir(project_dir);
+    if hidden_nm.symlink_metadata().is_ok() {
+        remove_node_modules_entry(&hidden_nm, "hidden private fallback node_modules")?;
+    }
+    Ok(())
+}
+
+/// Rebuild `<project>/node_modules/.lpm/node_modules/` from the packages
+/// `manifest` owns in `store_root`: the project's own store or the global one.
+fn reconcile_hidden_fallback_from_manifest(
+    project_dir: &Path,
+    manifest: &ProjectOwnershipManifest,
+    store_root: &Path,
+) -> Result<(), LpmError> {
+    let is_global = manifest.is_global_virtual_store();
+    let hidden_nm = project_hidden_node_modules_dir(project_dir);
+    let nm_dir = project_dir.join("node_modules");
+    let direct_keys: HashSet<String> = manifest
+        .root_entries
+        .iter()
+        .filter_map(|entry| {
+            if is_global {
+                global_root_link_key_dir(&nm_dir, entry, store_root)
+            } else {
+                extract_root_link_key_dir(&nm_dir, entry)
+            }
+        })
+        .collect();
+    struct IsolatedFallbackCandidate {
+        is_direct: bool,
+        version: String,
+        key_dir: String,
+        pkg_name: String,
+    }
+    let mut winners: BTreeMap<String, IsolatedFallbackCandidate> = BTreeMap::new();
+    let mut excluded_optional_peers: HashSet<String> = HashSet::new();
+    for key_dir in &manifest.store_keys {
+        if !is_safe_store_key_dir_name(key_dir) {
+            continue;
         }
-        let mut winners: BTreeMap<String, IsolatedFallbackCandidate> = BTreeMap::new();
-        let mut excluded_optional_peers: HashSet<String> = HashSet::new();
-        for key_dir in &manifest.store_keys {
-            if !is_safe_store_key_dir_name(key_dir) {
-                continue;
-            }
-            let Ok(meta) = LinkMeta::read_from(&local_store.join(key_dir)) else {
-                continue;
-            };
-            if !is_safe_root_link_name(&meta.name)
-                || !key_dir_matches_package_name(key_dir, &meta.name)
-            {
-                continue;
-            }
-            let pkg_dir = local_store
-                .join(key_dir)
-                .join("node_modules")
-                .join(&meta.name);
-            let present_deps: HashSet<&str> = meta.deps.iter().map(|d| d.local.as_str()).collect();
-            collect_unresolved_optional_peers_for_entry(
-                &pkg_dir,
-                &present_deps,
-                &mut excluded_optional_peers,
-            );
-            let is_direct = direct_keys.contains(key_dir);
-            let slot = hidden_fallback_slot_key(&meta.name).into_owned();
-            let replace = match winners.get(&slot) {
-                None => true,
-                Some(current) => {
-                    if is_direct != current.is_direct {
-                        is_direct
+        let Ok(meta) = LinkMeta::read_from(&store_root.join(key_dir)) else {
+            continue;
+        };
+        if !is_safe_root_link_name(&meta.name) || !key_dir_matches_package_name(key_dir, &meta.name)
+        {
+            continue;
+        }
+        let pkg_dir = store_root
+            .join(key_dir)
+            .join("node_modules")
+            .join(&meta.name);
+        let present_deps: HashSet<&str> = meta.deps.iter().map(|d| d.local.as_str()).collect();
+        collect_unresolved_optional_peers_for_entry(
+            &pkg_dir,
+            &present_deps,
+            &mut excluded_optional_peers,
+        );
+        let is_direct = direct_keys.contains(key_dir);
+        let slot = hidden_fallback_slot_key(&meta.name).into_owned();
+        let replace = match winners.get(&slot) {
+            None => true,
+            Some(current) => {
+                if is_direct != current.is_direct {
+                    is_direct
+                } else {
+                    let cmp_ver = match (
+                        lpm_semver::Version::parse(&meta.version),
+                        lpm_semver::Version::parse(&current.version),
+                    ) {
+                        (Ok(a), Ok(b)) => a.cmp(&b),
+                        _ => meta.version.cmp(&current.version),
+                    };
+                    if cmp_ver != std::cmp::Ordering::Equal {
+                        cmp_ver == std::cmp::Ordering::Greater
                     } else {
-                        let cmp_ver = match (
-                            lpm_semver::Version::parse(&meta.version),
-                            lpm_semver::Version::parse(&current.version),
-                        ) {
-                            (Ok(a), Ok(b)) => a.cmp(&b),
-                            _ => meta.version.cmp(&current.version),
-                        };
-                        if cmp_ver != std::cmp::Ordering::Equal {
-                            cmp_ver == std::cmp::Ordering::Greater
-                        } else {
-                            key_dir.as_str() < current.key_dir.as_str()
-                        }
+                        key_dir.as_str() < current.key_dir.as_str()
                     }
                 }
-            };
-            if replace {
-                winners.insert(
-                    slot,
-                    IsolatedFallbackCandidate {
-                        is_direct,
-                        version: meta.version,
-                        key_dir: key_dir.clone(),
-                        pkg_name: meta.name,
-                    },
-                );
             }
+        };
+        if replace {
+            winners.insert(
+                slot,
+                IsolatedFallbackCandidate {
+                    is_direct,
+                    version: meta.version,
+                    key_dir: key_dir.clone(),
+                    pkg_name: meta.name,
+                },
+            );
         }
-        let entries: Vec<(String, PathBuf, PathBuf)> = winners
-            .into_values()
-            .filter(|winner| {
-                !excluded_optional_peers
-                    .contains(hidden_fallback_slot_key(&winner.pkg_name).as_ref())
-            })
-            .map(|winner| {
-                let mut rel_target = PathBuf::new();
+    }
+    let entries: Vec<(String, PathBuf, PathBuf)> = winners
+        .into_values()
+        .filter(|winner| {
+            !excluded_optional_peers.contains(hidden_fallback_slot_key(&winner.pkg_name).as_ref())
+        })
+        .map(|winner| {
+            let abs_target = store_root
+                .join(&winner.key_dir)
+                .join("node_modules")
+                .join(&winner.pkg_name);
+            if is_global {
+                return (winner.pkg_name, abs_target.clone(), abs_target);
+            }
+            let mut rel_target = PathBuf::new();
+            rel_target.push("..");
+            if winner.pkg_name.contains('/') {
                 rel_target.push("..");
-                if winner.pkg_name.contains('/') {
-                    rel_target.push("..");
-                }
-                rel_target.push(&winner.key_dir);
-                rel_target.push("node_modules");
-                rel_target.push(&winner.pkg_name);
-                let abs_target = local_store
-                    .join(&winner.key_dir)
-                    .join("node_modules")
-                    .join(&winner.pkg_name);
-                (winner.pkg_name, rel_target, abs_target)
-            })
-            .collect();
-        if !entries.is_empty() || hidden_nm.symlink_metadata().is_ok() {
-            let _ = write_hidden_fallback_entries(&hidden_nm, &entries, true, true)?;
-        }
+            }
+            rel_target.push(&winner.key_dir);
+            rel_target.push("node_modules");
+            rel_target.push(&winner.pkg_name);
+            (winner.pkg_name, rel_target, abs_target)
+        })
+        .collect();
+    if !entries.is_empty() || hidden_nm.symlink_metadata().is_ok() {
+        let _ = write_hidden_fallback_entries(&hidden_nm, &entries, true, true)?;
     }
     Ok(())
 }
@@ -4498,6 +4658,9 @@ pub(super) fn reconcile_project_node_modules_with_ownership(
         };
         let is_real_dir = meta.is_dir() && !is_symlink_or_junction(&meta);
         if name_str == PROJECT_VIRTUAL_STORE_DIR && is_real_dir {
+            continue;
+        }
+        if is_lpm_modules_yaml(&nm, &name_str) {
             continue;
         }
         if FOREIGN_MANAGER_MARKERS.contains(&name_str.as_ref()) {

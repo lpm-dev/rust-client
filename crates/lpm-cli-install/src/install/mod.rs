@@ -32,6 +32,7 @@ mod diff_util;
 mod fetch;
 mod fetch_overlap;
 mod firewall;
+mod framework_hints;
 mod github_source;
 mod gitignore;
 pub mod host;

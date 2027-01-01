@@ -8061,15 +8061,47 @@ fn switching_local_to_global_prunes_orphaned_project_local_entries() {
         !project.join("node_modules/.lpm/.store-id").exists(),
         "switching local -> global must remove orphaned .store-id"
     );
+    for link in [
+        "node_modules/switch-pkg",
+        "node_modules/.lpm/node_modules/switch-pkg",
+    ] {
+        assert_eq!(
+            project.join(link).canonicalize().unwrap(),
+            store.paths().link_package_dir(&key).canonicalize().unwrap(),
+            "switching local -> global must point {link} into the global store"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rebuilt_global_store_bin_keeps_the_project_hidden_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join(".lpm");
+    let pkg_dir = home.join("store/v2/links/tool@1.0.0+00000000/node_modules/tool");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::create_dir_all(home.join("node_modules")).unwrap();
+    std::fs::write(
+        pkg_dir.join("package.json"),
+        r#"{"name":"tool","version":"1.0.0","bin":"tool.js"}"#,
+    )
+    .unwrap();
+    std::fs::write(pkg_dir.join("tool.js"), "#!/usr/bin/env node\n").unwrap();
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(project.join("node_modules/.lpm/node_modules")).unwrap();
+
+    let linked = crate::v2::reconcile_rebuilt_package_bins(
+        &project,
+        &[("tool".to_string(), pkg_dir)],
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(linked, 1);
+    let shim = std::fs::read_to_string(project.join("node_modules/.bin/tool")).unwrap();
+    let home_fallback = home.join("node_modules").display().to_string();
     assert!(
-        !project.join("node_modules/.lpm/node_modules").exists(),
-        "switching local -> global must remove orphaned hidden fallback node_modules"
-    );
-    assert_eq!(
-        project
-            .join("node_modules/switch-pkg")
-            .canonicalize()
-            .unwrap(),
-        store.paths().link_package_dir(&key).canonicalize().unwrap(),
+        shim.contains(".lpm/node_modules") && !shim.contains(&home_fallback),
+        "the shim must name the project's fallback, not {home_fallback}: {shim}"
     );
 }
