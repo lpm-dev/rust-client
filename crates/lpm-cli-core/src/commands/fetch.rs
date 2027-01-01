@@ -360,6 +360,12 @@ pub async fn run(
         .buffer_unordered(concurrency)
         .try_collect()
         .await?;
+    if let Some(store_v2) = store_v2.as_ref()
+        && store_v2.has_pending_object_meta_index_updates()
+    {
+        let store_v2 = Arc::clone(store_v2);
+        let _ = tokio::task::spawn_blocking(move || store_v2.flush_object_meta_index()).await;
+    }
     results.extend(fetched.into_iter().flatten());
     let firewall_json = firewall_verdict.settle(json_output).await?;
 

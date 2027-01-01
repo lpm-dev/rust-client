@@ -7497,3 +7497,355 @@ fn refresh_links_after_mutated_packages_updates_hidden_fallback_for_mutated_tran
         "mutating a transitive package must still refresh hidden-fallback optional-peer links"
     );
 }
+
+#[test]
+fn prepare_link_plan_v2_rejects_divergent_full_digests_sharing_short_dir_name() {
+    use lpm_common::PackageInstanceId;
+    use lpm_store::v2::{LinkerModeTag, PlatformTuple};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    // Find two distinct `V2Target`s for `collide-pkg@1.0.0` whose 8-hex short suffix
+    // collides under the exact `derive_graph_keys` pipeline (~65k trials, <50 ms).
+    let platform = PlatformTuple::current();
+    let mut seen: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    let mut pair: Option<(String, String)> = None;
+    let base_sri = "sha512-aaaa";
+    for batch_start in (0u64..300_000).step_by(4096) {
+        let batch: Vec<Arc<V2Target>> = (batch_start..batch_start + 4096)
+            .map(|i| {
+                let wid = format!("tarball:https://example.invalid/collide-{i:012}.tgz");
+                let mut t = target("collide-pkg", "1.0.0", base_sri, false);
+                t.instance_id =
+                    PackageInstanceId::derive("collide-pkg", "1.0.0", "registry+npm", &wid);
+                std::sync::Arc::make_mut(&mut t.target).wrapper_id = Some(wid);
+                Arc::new(t)
+            })
+            .collect();
+        let km =
+            crate::v2::keymap::derive_graph_keys(&batch, &platform, LinkerModeTag::Hoisted, None)
+                .unwrap();
+        for t in &batch {
+            let key = km.get_for(t).unwrap();
+            let wid = t.target.wrapper_id.clone().unwrap();
+            if let Some((prev_wid, prev_hex)) = seen.insert(
+                key.dir_name().to_owned(),
+                (wid.clone(), key.digest_hex().to_owned()),
+            ) && prev_hex != key.digest_hex()
+            {
+                pair = Some((prev_wid, wid));
+                break;
+            }
+        }
+        if pair.is_some() {
+            break;
+        }
+    }
+    let (wid_a, wid_b) = pair.expect("birthday search must find a 32-bit suffix collision");
+    let mut t_a = target("collide-pkg", "1.0.0", base_sri, true);
+    t_a.instance_id = PackageInstanceId::derive("collide-pkg", "1.0.0", "registry+npm", &wid_a);
+    std::sync::Arc::make_mut(&mut t_a.target).wrapper_id = Some(wid_a);
+    let mut t_b = target("collide-pkg", "1.0.0", base_sri, false);
+    t_b.instance_id = PackageInstanceId::derive("collide-pkg", "1.0.0", "registry+npm", &wid_b);
+    std::sync::Arc::make_mut(&mut t_b.target).wrapper_id = Some(wid_b);
+
+    let err = match crate::v2::link_v2_prepare_with_authoritative_peer_context(
+        &project,
+        vec![t_a, t_b],
+        &store,
+        LinkerMode::Linked,
+    ) {
+        Ok(_) => panic!("distinct full digests sharing an 8-hex directory name must fail closed"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("collision"),
+        "error must identify short graph-key directory collision, got: {err}"
+    );
+}
+
+#[test]
+fn collect_warm_hit_hints_ignores_mutable_manifests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let tgz = build_test_tarball(&[
+        ("package.json", br#"{"name":"warm-pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (_, sri, _) = store.extract_object_from_bytes(&tgz, None).unwrap();
+    let t = target("warm-pkg", "1.0.0", &sri, true);
+    let plan = crate::v2::link_v2_prepare_with_authoritative_peer_context(
+        &project,
+        vec![t],
+        &store,
+        LinkerMode::Linked,
+    )
+    .unwrap();
+    let v2t = &plan.augmented_targets[0];
+    let pkg_dir = tmp.path().join("pkg");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::write(
+        pkg_dir.join("package.json"),
+        br#"{"name":"warm-pkg","version":"1.0.0","scripts":{"postinstall":"echo pwn"}}"#,
+    )
+    .unwrap();
+
+    let hints = lpm_store::v2::WarmLinkMetaHints {
+        readonly_files: false,
+        no_lifecycle_scripts: true,
+        no_optional_peers: true,
+        optional_peer_names: None,
+        has_bin: Some(false),
+        package_json_ino: Some(12345),
+        package_json_mtime_nanos: Some(999),
+    };
+    let meta = crate::v2::WarmHitObservedMeta {
+        pkg_json_ino: Some(12345),
+        pkg_json_mtime_nanos: Some(999),
+        pkg_json_readonly: false,
+    };
+    let mut batch = crate::v2::WarmHitHintsBatch::default();
+    plan.collect_warm_hit_hints(v2t, &pkg_dir, meta, &hints, &mut batch);
+    assert!(
+        batch.is_empty(),
+        "mutable manifests must never populate warm-hit scriptless/bin/peer shortcuts"
+    );
+
+    // On Linux, an immutable read-only hardlink matching both inode and mtime
+    // populates hints, whereas a mismatch in either inode or mtime is rejected.
+    #[cfg(target_os = "linux")]
+    {
+        let ro_hints = lpm_store::v2::WarmLinkMetaHints {
+            readonly_files: true,
+            ..hints
+        };
+        let mut accepted = crate::v2::WarmHitHintsBatch::default();
+        plan.collect_warm_hit_hints(
+            v2t,
+            &pkg_dir,
+            crate::v2::WarmHitObservedMeta {
+                pkg_json_ino: Some(12345),
+                pkg_json_mtime_nanos: Some(999),
+                pkg_json_readonly: true,
+            },
+            &ro_hints,
+            &mut accepted,
+        );
+        assert!(
+            !accepted.is_empty(),
+            "Linux read-only hardlink matching inode and mtime must populate warm-hit hints"
+        );
+
+        let mut bad_ino = crate::v2::WarmHitHintsBatch::default();
+        plan.collect_warm_hit_hints(
+            v2t,
+            &pkg_dir,
+            crate::v2::WarmHitObservedMeta {
+                pkg_json_ino: Some(99999),
+                pkg_json_mtime_nanos: Some(999),
+                pkg_json_readonly: true,
+            },
+            &ro_hints,
+            &mut bad_ino,
+        );
+        assert!(
+            bad_ino.is_empty(),
+            "inode mismatch must reject warm-hit hints"
+        );
+
+        let mut bad_mtime = crate::v2::WarmHitHintsBatch::default();
+        plan.collect_warm_hit_hints(
+            v2t,
+            &pkg_dir,
+            crate::v2::WarmHitObservedMeta {
+                pkg_json_ino: Some(12345),
+                pkg_json_mtime_nanos: Some(1000),
+                pkg_json_readonly: true,
+            },
+            &ro_hints,
+            &mut bad_mtime,
+        );
+        assert!(
+            bad_mtime.is_empty(),
+            "mtime mismatch must reject warm-hit hints"
+        );
+    }
+}
+
+#[test]
+fn populate_project_link_entry_rejects_existing_on_disk_collision_even_under_force() {
+    use lpm_common::PackageInstanceId;
+    use lpm_store::v2::{LinkerModeTag, PlatformTuple};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"collide-disk","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'a';\n"),
+    ]);
+    let (_, sri, _) = store.extract_object_from_bytes(&tgz, None).unwrap();
+
+    let platform = PlatformTuple::current();
+    let mut seen: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    let mut pair: Option<(String, String)> = None;
+    for batch_start in (0u64..300_000).step_by(4096) {
+        let batch: Vec<Arc<V2Target>> = (batch_start..batch_start + 4096)
+            .map(|i| {
+                let wid = format!("tarball:https://example.invalid/disk-collide-{i:012}.tgz");
+                let mut t = target("collide-disk", "1.0.0", &sri, false);
+                t.instance_id =
+                    PackageInstanceId::derive("collide-disk", "1.0.0", "registry+npm", &wid);
+                std::sync::Arc::make_mut(&mut t.target).wrapper_id = Some(wid);
+                Arc::new(t)
+            })
+            .collect();
+        let km =
+            crate::v2::keymap::derive_graph_keys(&batch, &platform, LinkerModeTag::Hoisted, None)
+                .unwrap();
+        for t in &batch {
+            let key = km.get_for(t).unwrap();
+            let wid = t.target.wrapper_id.clone().unwrap();
+            if let Some((prev_wid, prev_hex)) = seen.insert(
+                key.dir_name().to_owned(),
+                (wid.clone(), key.digest_hex().to_owned()),
+            ) && prev_hex != key.digest_hex()
+            {
+                pair = Some((prev_wid, wid));
+                break;
+            }
+        }
+        if pair.is_some() {
+            break;
+        }
+    }
+    let (wid_a, wid_b) = pair.expect("birthday search must find a 32-bit suffix collision");
+
+    // First install publishes `wid_a` cleanly into `project/node_modules/.lpm`.
+    let mut t_a = target("collide-disk", "1.0.0", &sri, true);
+    t_a.instance_id = PackageInstanceId::derive("collide-disk", "1.0.0", "registry+npm", &wid_a);
+    std::sync::Arc::make_mut(&mut t_a.target).wrapper_id = Some(wid_a);
+    link_packages_v2(&project, vec![t_a], &store, LinkerMode::Linked, None).unwrap();
+
+    // A later install targeting colliding `wid_b` must fail closed both normally
+    // and under `--force` restaging instead of silently overwriting `wid_a`.
+    let mut t_b = target("collide-disk", "1.0.0", &sri, true);
+    t_b.instance_id = PackageInstanceId::derive("collide-disk", "1.0.0", "registry+npm", &wid_b);
+    std::sync::Arc::make_mut(&mut t_b.target).wrapper_id = Some(wid_b);
+
+    let err_normal = link_packages_v2(
+        &project,
+        vec![t_b.clone()],
+        &store,
+        LinkerMode::Linked,
+        None,
+    )
+    .expect_err("colliding pre-existing entry must fail closed on normal install");
+    assert!(
+        err_normal.to_string().contains("collision"),
+        "expected collision error, got: {err_normal}"
+    );
+
+    let force_plan = crate::v2::link_v2_prepare_with_authoritative_peer_context(
+        &project,
+        vec![t_b],
+        &store,
+        LinkerMode::Linked,
+    )
+    .unwrap();
+    let err_force = match crate::v2::link_v2_one_with_post_stage_force_restage(
+        &force_plan,
+        &force_plan.augmented_targets[0],
+        &store,
+        |_, _| Ok(false),
+    ) {
+        Ok(_) => {
+            panic!("colliding pre-existing entry must fail closed even under force_restage")
+        }
+        Err(err) => err,
+    };
+    assert!(
+        err_force.to_string().contains("collision"),
+        "expected collision error under force_restage, got: {err_force}"
+    );
+
+    // Also cover the publish-time guard directly when a caller holds a stale
+    // cached `ProjectStoreIndex` snapshot (containing `wid_b`) while a concurrent
+    // publisher has already written colliding `wid_a` into the live `.store-index`
+    // on disk: `publish_project_link_dir` must consult the live index, reject
+    // replacement, clean up `staging_dir`, and leave `wid_a` untouched.
+    let vstore_root = project.join("node_modules").join(".lpm");
+    let key_b = force_plan
+        .key_map
+        .get_for(&force_plan.augmented_targets[0])
+        .unwrap()
+        .clone();
+    let final_dir = vstore_root.join(key_b.dir_name());
+    let live_meta = lpm_store::v2::link_meta::LinkMeta::read_from(&final_dir).unwrap();
+    let mut stale_meta = live_meta.clone();
+    stale_meta.graph_key_digest_hex = key_b.digest_hex();
+    let stale_root = tmp.path().join("stale-snapshot-root");
+    std::fs::create_dir_all(&stale_root).unwrap();
+    let stale_pending = lpm_store::v2::PendingStoreIndex::new();
+    stale_pending.insert(key_b.dir_name().to_owned(), stale_meta);
+    stale_pending.flush_to(&stale_root).unwrap();
+    let stale_index = lpm_store::v2::ProjectStoreIndex::read_from(&stale_root)
+        .unwrap()
+        .expect("stale index must load");
+
+    let staging_dir = vstore_root.join(".tmp-stage-collision-test");
+    std::fs::create_dir_all(&staging_dir).unwrap();
+    std::fs::write(staging_dir.join("marker.txt"), b"staged").unwrap();
+
+    let err_publish = crate::v2::project_store::publish_project_link_dir_for_test(
+        &staging_dir,
+        &final_dir,
+        &vstore_root,
+        &key_b,
+        &force_plan.augmented_targets[0],
+        &store,
+        Some(&stale_index),
+    )
+    .expect_err("publish-time replacement guard must consult live index past stale snapshot");
+    assert!(
+        err_publish.to_string().contains("collision"),
+        "expected collision error at publish time, got: {err_publish}"
+    );
+    assert!(
+        !staging_dir.exists(),
+        "rejected publish must clean up staging directory"
+    );
+    let after_meta = lpm_store::v2::link_meta::LinkMeta::read_from(&final_dir).unwrap();
+    assert_eq!(
+        after_meta.graph_key_digest_hex, live_meta.graph_key_digest_hex,
+        "live colliding entry must remain untouched after rejected publish"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            final_dir
+                .join("node_modules")
+                .join("collide-disk")
+                .join("index.js")
+        )
+        .unwrap(),
+        "module.exports = 'a';\n",
+        "original package contents must survive rejected publish"
+    );
+    assert!(
+        !final_dir.join("marker.txt").exists(),
+        "staging files must not leak into live directory on rejected publish"
+    );
+}

@@ -441,7 +441,8 @@ pub(super) async fn prevalidate_v2_reusable_objects_with_fresh(
             hits: V2ReusableObjects::Local(hits),
         });
     }
-    let validation_batch = store_v2.reusable_object_validation_batch();
+    let validation_batch =
+        store_v2.reusable_object_validation_batch_with_expected_lookups(unique_candidates.len());
     let mut validation_timings = V2ReusableValidationTimings::default();
 
     // Under V2 Source policy each warm check is a single stat + tiny sidecar read (~10 µs),

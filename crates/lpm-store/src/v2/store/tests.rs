@@ -17362,3 +17362,164 @@ fn lazy_readonly_conversion_strips_only_unshipped_root_junk_and_evicts_tampered_
         "evicted tampered object directory must be removed"
     );
 }
+
+#[test]
+fn object_meta_index_serves_warm_reuse_and_detects_sidecar_updates_and_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"indexed-pkg","version":"1.2.3"}"#,
+        ),
+        ("index.js", b"module.exports = 42;\n"),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tgz, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    store.flush_object_meta_index();
+
+    let meta_dir = store.paths().objects_root().join(".lpm-object-meta");
+    assert!(
+        meta_dir.join(".index").is_file(),
+        "flush_object_meta_index must write objects/.lpm-object-meta/.index"
+    );
+
+    // Fresh store instance with a new batch validates through `.index`.
+    let reopened = Store::at(dir.path());
+    let batch = reopened.reusable_object_validation_batch();
+    let (reused, _) = reopened
+        .reusable_object_with_timings_in_batch(&sri, &batch)
+        .unwrap();
+    let reused = reused.expect("object must be reusable via .index");
+    assert_eq!(reused.path, extracted.path);
+    assert_eq!(reused.manifest_name.as_deref(), Some("indexed-pkg"));
+    assert_eq!(reused.manifest_version.as_deref(), Some("1.2.3"));
+    assert!(reused.no_optional_peers);
+    assert!(reused.no_lifecycle_scripts);
+
+    // Appending `verified_for` to `<sri>.json` WITHOUT flushing `.index` must
+    // still be visible immediately to batched validation (via live sidecar stamp check).
+    assert!(store.record_verified_for(&sri, "alias-pkg", "1.2.3"));
+    let batch_after_alias = reopened.reusable_object_validation_batch();
+    let (reused_alias, _) = reopened
+        .reusable_object_with_timings_in_batch(&sri, &batch_after_alias)
+        .unwrap();
+    let reused_alias = reused_alias.expect("object must remain reusable after verified_for update");
+    assert!(
+        reused_alias
+            .warm_manifest_identity()
+            .matches_requested_identity("alias-pkg", "1.2.3"),
+        "batched validation must observe newly appended verified_for even when .index is unflushed"
+    );
+
+    // Removing the authoritative `<sri>.json` sidecar while `.index` still holds
+    // the entry must fail closed and reject the object rather than vouching for it.
+    let seg = sri_to_segment(&sri).unwrap();
+    std::fs::remove_file(meta_dir.join(format!("{seg}.json"))).unwrap();
+    let batch_after_revoke = reopened.reusable_object_validation_batch();
+    let (reused_revoked, _) = reopened
+        .reusable_object_with_timings_in_batch(&sri, &batch_after_revoke)
+        .unwrap();
+    assert!(
+        reused_revoked.is_none(),
+        "deleting authoritative <sri>.json must prevent reuse even while .index exists"
+    );
+
+    // Invalidate removes `.index` cleanly.
+    reopened.invalidate_object_meta_index();
+    assert!(!meta_dir.join(".index").exists());
+}
+
+#[test]
+fn stale_indexed_anchor_retries_disk_sidecar_instead_of_evicting_valid_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"restored-pkg","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 7;\n"),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tgz, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+
+    // Synthesize a stale indexed ObjectRecord whose mtime anchor drifted and
+    // whose expected_file_count is stale (999 instead of 2): validation must
+    // retry the authoritative disk sidecar instead of evicting the valid object.
+    let mut stale_rec = super::super::object_record::read_object_record(&extracted.path).unwrap();
+    stale_rec.expected_file_count = Some(999);
+    stale_rec.object_dir_mtime_nanos = Some(1);
+
+    let mut timings = ReusableObjectCheckTimings::default();
+    let hints = super::super::integrity::ObjectValidationHints {
+        indexed_record: Some(stale_rec),
+        ..Default::default()
+    };
+    let details = super::super::integrity::object_integrity_with_flags_or_remove_with_timings(
+        &extracted.path,
+        "stale indexed anchor test",
+        &sri,
+        &mut timings,
+        ObjectIntegrityPolicy::Source,
+        hints,
+    )
+    .unwrap()
+    .expect("stale indexed anchor must retry authoritative disk sidecar instead of evicting");
+    assert_eq!(
+        details.expected_file_count,
+        Some(2),
+        "retry must return the authoritative disk sidecar file count"
+    );
+    assert!(
+        details.loaded_from_disk_sidecar,
+        "retry must have loaded the authoritative disk sidecar"
+    );
+    assert_eq!(
+        timings.object_sidecar_read_count, 1,
+        "retry must not double-count object_sidecar_read_count"
+    );
+    assert!(
+        extracted.path.is_dir(),
+        "valid object directory must remain intact"
+    );
+}
+
+#[test]
+fn gated_object_meta_index_lookups_do_not_mark_pending_index_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tgz = build_test_tarball(&[
+        ("package.json", br#"{"name":"gated-pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (_, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tgz, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    store.flush_object_meta_index();
+
+    // A fresh store using a small batch (`expected_lookups = 4 < 32`) intentionally
+    // bypasses `.index`, reads the disk sidecar directly, and must NOT enqueue
+    // dirty index updates that would force a full-index flush later.
+    let reopened = Store::at(dir.path());
+    let small_batch = reopened.reusable_object_validation_batch_with_expected_lookups(4);
+    let (reused, _) = reopened
+        .reusable_object_with_timings_in_batch(&sri, &small_batch)
+        .unwrap();
+    assert!(reused.is_some());
+    assert!(
+        !reopened.has_pending_object_meta_index_updates(),
+        "bypassed lookup batch must not enqueue no-op .index dirty updates"
+    );
+
+    // Unbatched `reusable_object` read (e.g. cached `lpm fetch`) also leaves
+    // pending updates empty when no sidecar mutation occurred.
+    let unbatched = Store::at(dir.path());
+    assert!(unbatched.reusable_object(&sri).unwrap().is_some());
+    assert!(
+        !unbatched.has_pending_object_meta_index_updates(),
+        "unbatched warm read must not enqueue no-op .index dirty updates"
+    );
+}

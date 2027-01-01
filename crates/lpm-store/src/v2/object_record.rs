@@ -105,6 +105,21 @@ pub struct WarmManifestIdentity {
     pub verified_for: Vec<String>,
 }
 
+/// Advisory per-object manifest flags extracted from `ObjectRecord` alongside
+/// [`WarmManifestIdentity`] so warm-hit link targets can skip redundant
+/// `package.json` reads during finalization and script-blocking once live
+/// `package.json` mtime matches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WarmLinkMetaHints {
+    pub readonly_files: bool,
+    pub no_lifecycle_scripts: bool,
+    pub no_optional_peers: bool,
+    pub optional_peer_names: Option<Vec<String>>,
+    pub has_bin: Option<bool>,
+    pub package_json_ino: Option<u64>,
+    pub package_json_mtime_nanos: Option<i128>,
+}
+
 impl WarmManifestIdentity {
     pub fn matches_requested_identity(&self, name: &str, version: &str) -> bool {
         identity_matches_requested(
@@ -119,7 +134,7 @@ impl WarmManifestIdentity {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ObjectRecord {
-    schema: u32,
+    pub(crate) schema: u32,
     pub(crate) source_sri: String,
     pub(crate) object_integrity: String,
     pub(crate) tree_snapshot: TreeSnapshot,
@@ -528,7 +543,7 @@ impl ObjectRecord {
         true
     }
 
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         self.schema == OBJECT_RECORD_SCHEMA
             && !self.source_sri.is_empty()
             && self.source_sri.len() <= SOURCE_SRI_MAX_BYTES
@@ -1166,11 +1181,11 @@ pub(crate) struct PendingTimestampRefresh {
 pub(crate) fn refresh_timestamps_if_unchanged(
     object_dir: &Path,
     pending: &PendingTimestampRefresh,
-) {
+) -> bool {
     if pending.expected_record.adopted_link_pkg_dir.is_some()
         || !super::integrity::is_real_directory(object_dir)
     {
-        return;
+        return false;
     }
     #[cfg(unix)]
     if let Ok(record_path) = object_record_path(object_dir)
@@ -1179,14 +1194,14 @@ pub(crate) fn refresh_timestamps_if_unchanged(
     {
         use std::os::unix::fs::PermissionsExt as _;
         if (meta.permissions().mode() & 0o200) == 0 {
-            return;
+            return false;
         }
     }
     let Some(mut current) = read_object_record(object_dir) else {
-        return;
+        return false;
     };
     if current != pending.expected_record || current.adopted_link_pkg_dir.is_some() {
-        return;
+        return false;
     }
     if let Some(m) = pending.object_dir_mtime_nanos {
         current.object_dir_mtime_nanos = Some(m);
@@ -1210,9 +1225,9 @@ pub(crate) fn refresh_timestamps_if_unchanged(
         current.readonly_files = false;
     }
     if current == pending.expected_record || !current.is_valid() {
-        return;
+        return false;
     }
-    let _ = replace_object_record(object_dir, &current);
+    replace_object_record(object_dir, &current).is_ok()
 }
 
 /// Caller must hold both `object_move_lock(sri)` exclusively and the

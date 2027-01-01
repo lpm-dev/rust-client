@@ -1316,9 +1316,10 @@ pub(crate) struct VerifiedObjectDetails {
     pub(crate) pending_timestamp_refresh: Option<super::object_record::PendingTimestampRefresh>,
     pub(crate) expected_file_count: Option<u64>,
     pub(crate) expected_total_bytes: Option<u64>,
+    pub(crate) loaded_from_disk_sidecar: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ObjectValidationHints {
     /// Caller already confirmed `dir` is a real non-symlink directory via `symlink_metadata`.
     pub(crate) dir_verified_real: bool,
@@ -1339,6 +1340,10 @@ pub(crate) struct ObjectValidationHints {
     /// Cached open directory fd for `objects/.lpm-object-meta`.
     #[cfg(unix)]
     pub(crate) meta_dir_fd: Option<std::os::fd::RawFd>,
+    /// Advisory `ObjectRecord` preloaded from `objects/.lpm-object-meta/.index`.
+    /// Any anchor drift or verification failure transparently retries against
+    /// the authoritative per-object `<sri>.json` file on disk.
+    pub(crate) indexed_record: Option<super::object_record::ObjectRecord>,
 }
 
 fn metadata_mtime_nanos(meta: &std::fs::Metadata) -> Option<i128> {
@@ -1379,34 +1384,50 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
     policy: ObjectIntegrityPolicy,
     hints: ObjectValidationHints,
 ) -> Result<Option<VerifiedObjectDetails>, LpmError> {
+    let mut hints = hints;
     if !hints.tier_already_hardened {
         harden_tier_of(dir, "objects")?;
+        hints.tier_already_hardened = true;
     }
+    let indexed_candidate = hints
+        .indexed_record
+        .take()
+        .filter(|rec| rec.source_sri == source_sri && rec.is_valid());
+    let used_indexed_record =
+        matches!(policy, ObjectIntegrityPolicy::Source) && indexed_candidate.is_some();
+    let timings_before_indexed = used_indexed_record.then_some(*timings);
+    let mut loaded_from_disk_sidecar = false;
     let (uses_source_integrity, preloaded_record) =
         if matches!(policy, ObjectIntegrityPolicy::Source) {
-            let record = {
-                #[cfg(unix)]
-                {
-                    match hints.meta_dir_fd {
-                        Some(fd) => {
-                            super::object_record::read_object_record_from_meta_dir_fd(fd, dir)
-                        }
-                        None => {
-                            read_object_record_with_parent_check(dir, !hints.meta_parent_verified)
+            if let Some(record) = indexed_candidate {
+                (true, Some(Some(record)))
+            } else {
+                let record = {
+                    #[cfg(unix)]
+                    {
+                        match hints.meta_dir_fd {
+                            Some(fd) => {
+                                super::object_record::read_object_record_from_meta_dir_fd(fd, dir)
+                            }
+                            None => read_object_record_with_parent_check(
+                                dir,
+                                !hints.meta_parent_verified,
+                            ),
                         }
                     }
+                    #[cfg(not(unix))]
+                    {
+                        read_object_record_with_parent_check(dir, !hints.meta_parent_verified)
+                    }
+                };
+                if let Some(rec) = record {
+                    loaded_from_disk_sidecar = true;
+                    (true, Some(Some(rec)))
+                } else {
+                    // Always verify the local-source sentinel when no ObjectRecord exists so
+                    // local-source snapshots can never be promoted to Source integrity.
+                    (!has_local_source_sentinel(dir), Some(None))
                 }
-                #[cfg(not(unix))]
-                {
-                    read_object_record_with_parent_check(dir, !hints.meta_parent_verified)
-                }
-            };
-            if record.is_some() {
-                (true, Some(record))
-            } else {
-                // Always verify the local-source sentinel when no ObjectRecord exists so
-                // local-source snapshots can never be promoted to Source integrity.
-                (!has_local_source_sentinel(dir), Some(None))
             }
         } else {
             (false, None)
@@ -1558,6 +1579,14 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                         || dir_nlink_drifted
                         || pkg_ino_drifted
                         || pkg_mtime_drifted;
+                    if used_indexed_record && any_anchor_drifted {
+                        if let Some(prev) = timings_before_indexed {
+                            *timings = prev;
+                        }
+                        return object_integrity_with_flags_or_remove_with_timings(
+                            dir, context, source_sri, timings, policy, hints,
+                        );
+                    }
                     let anchors_present = all_expected_anchors_present(
                         completeness.object_dir_mtime_nanos,
                         completeness.object_dir_ctime_nanos,
@@ -1601,6 +1630,14 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                         match status {
                             super::tree_hash::StructuralCompleteness::Complete => {
                                 if readonly_files && !all_files_readonly {
+                                    if used_indexed_record {
+                                        if let Some(prev) = timings_before_indexed {
+                                            *timings = prev;
+                                        }
+                                        return object_integrity_with_flags_or_remove_with_timings(
+                                            dir, context, source_sri, timings, policy, hints,
+                                        );
+                                    }
                                     readonly_files = false;
                                     clear_readonly_files = true;
                                 }
@@ -1617,6 +1654,14 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                                 walked_root_identity,
                             } => {
+                                if used_indexed_record {
+                                    if let Some(prev) = timings_before_indexed {
+                                        *timings = prev;
+                                    }
+                                    return object_integrity_with_flags_or_remove_with_timings(
+                                        dir, context, source_sri, timings, policy, hints,
+                                    );
+                                }
                                 let remove_start = std::time::Instant::now();
                                 let evicted = evict_incomplete_object_if_identity_matches(
                                     dir,
@@ -1675,9 +1720,18 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                     pending_timestamp_refresh,
                     expected_file_count: completeness.expected_file_count,
                     expected_total_bytes: completeness.expected_total_bytes,
+                    loaded_from_disk_sidecar,
                 }))
             }
             Err(err) => {
+                if used_indexed_record {
+                    if let Some(prev) = timings_before_indexed {
+                        *timings = prev;
+                    }
+                    return object_integrity_with_flags_or_remove_with_timings(
+                        dir, context, source_sri, timings, policy, hints,
+                    );
+                }
                 if !object_has_identity(dir) {
                     let remove_start = std::time::Instant::now();
                     remove_unusable_object_dir(dir, context)?;
@@ -1765,6 +1819,7 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                                 pending_timestamp_refresh: None,
                                 expected_file_count,
                                 expected_total_bytes,
+                                loaded_from_disk_sidecar: false,
                             }));
                         }
                         Ok(None) => {}
@@ -1886,6 +1941,7 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                 pending_timestamp_refresh: None,
                 expected_file_count,
                 expected_total_bytes,
+                loaded_from_disk_sidecar: false,
             }))
         }
         Err(err) => {

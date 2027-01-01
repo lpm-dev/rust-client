@@ -2416,9 +2416,13 @@ pub(super) async fn run_online_fetch_phase(
         if !probe_targets.is_empty() {
             let store_v2_bg = std::sync::Arc::clone(store_v2);
             let plan_bg = std::sync::Arc::clone(plan);
+            let warm_identity_batch = store_v2
+                .reusable_object_validation_batch_with_expected_lookups(probe_targets.len());
             let meta_parent_verified = store_v2.verify_object_meta_parent();
             let probe_one = move |plan_ref: &lpm_linker::v2::LinkPlanV2,
                                   store_ref: &lpm_store::v2::Store,
+                                  batch_ref: &lpm_store::v2::ReusableObjectValidationBatch,
+                                  hints_batch: &mut lpm_linker::v2::WarmHitHintsBatch,
                                   target: &Arc<lpm_linker::v2::V2Target>,
                                   is_registry: bool|
                   -> Result<
@@ -2432,14 +2436,30 @@ pub(super) async fn run_online_fetch_phase(
                 if plan_ref.requires_reuse_detach(target) {
                     return Ok(None);
                 }
-                match lpm_linker::v2::link_v2_try_warm_hit(plan_ref, target, store_ref)? {
-                    Some((materialized, timings)) => {
+                match lpm_linker::v2::link_v2_try_warm_hit_with_meta(plan_ref, target, store_ref)? {
+                    Some((materialized, timings, meta)) => {
                         let manifest_identity = if is_registry || !target.source_sri.is_empty() {
-                            store_ref.read_warm_manifest_identity(
-                                &target.source_sri,
-                                &materialized.destination,
-                                meta_parent_verified,
-                            )
+                            let (identity, hints) = store_ref
+                                .read_warm_manifest_identity_and_hints_in_batch(
+                                    &target.source_sri,
+                                    &materialized.destination,
+                                    meta_parent_verified,
+                                    Some((
+                                        target.target.name.as_str(),
+                                        target.target.version.as_str(),
+                                    )),
+                                    batch_ref,
+                                );
+                            if let Some(ref hints) = hints {
+                                plan_ref.collect_warm_hit_hints(
+                                    target,
+                                    &materialized.destination,
+                                    meta,
+                                    hints,
+                                    hints_batch,
+                                );
+                            }
+                            identity
                         } else {
                             lpm_store::v2::WarmManifestIdentity::default()
                         };
@@ -2472,52 +2492,67 @@ pub(super) async fn run_online_fetch_phase(
             } else {
                 1
             };
-            let probed: Vec<(lpm_common::PackageInstanceId, V2LinkTaskResult)> = if worker_count
-                <= 1
-            {
-                tokio::task::spawn_blocking(move || -> Result<Vec<_>, LpmError> {
-                    let mut hits = Vec::with_capacity(probe_targets.len());
-                    for (target, is_registry) in &probe_targets {
-                        if let Some(hit) = probe_one(&plan_bg, &store_v2_bg, target, *is_registry)?
-                        {
-                            hits.push(hit);
-                        }
-                    }
-                    Ok(hits)
-                })
-                .await
-                .map_err(|e| LpmError::Store(format!("warm link probe task failed: {e}")))??
-            } else {
-                let probe_targets = Arc::new(probe_targets);
-                let total = probe_targets.len();
-                let chunk_size = total.div_ceil(worker_count);
-                let mut join_set = tokio::task::JoinSet::new();
-                for start_idx in (0..total).step_by(chunk_size) {
-                    let end_idx = (start_idx + chunk_size).min(total);
-                    let targets_chunk = Arc::clone(&probe_targets);
-                    let plan_chunk = Arc::clone(&plan_bg);
-                    let store_chunk = Arc::clone(&store_v2_bg);
-                    join_set.spawn_blocking(move || -> Result<Vec<_>, LpmError> {
-                        let mut hits = Vec::with_capacity(end_idx - start_idx);
-                        for (target, is_registry) in &targets_chunk[start_idx..end_idx] {
-                            if let Some(hit) =
-                                probe_one(&plan_chunk, &store_chunk, target, *is_registry)?
-                            {
+            let probed: Vec<(lpm_common::PackageInstanceId, V2LinkTaskResult)> =
+                if worker_count <= 1 {
+                    tokio::task::spawn_blocking(move || -> Result<Vec<_>, LpmError> {
+                        let mut hits = Vec::with_capacity(probe_targets.len());
+                        let mut hints_batch = lpm_linker::v2::WarmHitHintsBatch::default();
+                        for (target, is_registry) in &probe_targets {
+                            if let Some(hit) = probe_one(
+                                &plan_bg,
+                                &store_v2_bg,
+                                &warm_identity_batch,
+                                &mut hints_batch,
+                                target,
+                                *is_registry,
+                            )? {
                                 hits.push(hit);
                             }
                         }
+                        plan_bg.apply_warm_hit_hints_batch(hints_batch, &store_v2_bg);
                         Ok(hits)
-                    });
-                }
-                let mut all_hits = Vec::with_capacity(total);
-                while let Some(joined) = join_set.join_next().await {
-                    let chunk_hits = joined.map_err(|e| {
-                        LpmError::Store(format!("warm link probe task failed: {e}"))
-                    })??;
-                    all_hits.extend(chunk_hits);
-                }
-                all_hits
-            };
+                    })
+                    .await
+                    .map_err(|e| LpmError::Store(format!("warm link probe task failed: {e}")))??
+                } else {
+                    let probe_targets = Arc::new(probe_targets);
+                    let total = probe_targets.len();
+                    let chunk_size = total.div_ceil(worker_count);
+                    let mut join_set = tokio::task::JoinSet::new();
+                    for start_idx in (0..total).step_by(chunk_size) {
+                        let end_idx = (start_idx + chunk_size).min(total);
+                        let targets_chunk = Arc::clone(&probe_targets);
+                        let plan_chunk = Arc::clone(&plan_bg);
+                        let store_chunk = Arc::clone(&store_v2_bg);
+                        let batch_chunk = warm_identity_batch.clone();
+                        join_set.spawn_blocking(move || -> Result<Vec<_>, LpmError> {
+                            let mut hits = Vec::with_capacity(end_idx - start_idx);
+                            let mut hints_batch = lpm_linker::v2::WarmHitHintsBatch::default();
+                            for (target, is_registry) in &targets_chunk[start_idx..end_idx] {
+                                if let Some(hit) = probe_one(
+                                    &plan_chunk,
+                                    &store_chunk,
+                                    &batch_chunk,
+                                    &mut hints_batch,
+                                    target,
+                                    *is_registry,
+                                )? {
+                                    hits.push(hit);
+                                }
+                            }
+                            plan_chunk.apply_warm_hit_hints_batch(hints_batch, &store_chunk);
+                            Ok(hits)
+                        });
+                    }
+                    let mut all_hits = Vec::with_capacity(total);
+                    while let Some(joined) = join_set.join_next().await {
+                        let chunk_hits = joined.map_err(|e| {
+                            LpmError::Store(format!("warm link probe task failed: {e}"))
+                        })??;
+                        all_hits.extend(chunk_hits);
+                    }
+                    all_hits
+                };
             warm_index_hit_count = probed.len();
             for (id, result) in probed {
                 warm_link_hits.insert(id, result);
@@ -5282,6 +5317,13 @@ pub(super) async fn run_online_fetch_phase(
         }
         packages = kept_packages;
         link_targets = kept_targets;
+    }
+
+    if let Some(store_v2) = store_v2_handle.as_ref()
+        && store_v2.has_pending_object_meta_index_updates()
+    {
+        let store_bg = Arc::clone(store_v2);
+        let _ = tokio::task::spawn_blocking(move || store_bg.flush_object_meta_index()).await;
     }
 
     Ok(OnlineFetchPhaseResult {

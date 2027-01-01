@@ -1092,13 +1092,28 @@ fn link_v2_prepare_inner(
     } else {
         let key_map =
             derive_graph_keys(&augmented_targets, &platform, linker_tag, graph_key_cache)?;
-        let mut seen_keys: HashSet<&str> = HashSet::with_capacity(augmented_targets.len());
+        let mut seen_keys: HashMap<&str, &[u8; 32]> =
+            HashMap::with_capacity(augmented_targets.len());
         let mut duplicate_graph_keys: HashSet<String> = HashSet::new();
         for v2t in &augmented_targets {
-            if let Some(key) = key_map.get_for(v2t)
-                && !seen_keys.insert(key.dir_name())
-            {
-                duplicate_graph_keys.insert(key.dir_name().to_owned());
+            if let Some(key) = key_map.get_for(v2t) {
+                let digest = key.digest();
+                match seen_keys.get(key.dir_name()) {
+                    Some(&existing_digest) if existing_digest != digest => {
+                        return Err(LpmError::Store(format!(
+                            "virtual-store linker: short graph-key directory collision for '{}' ({} vs {})",
+                            key.dir_name(),
+                            hex::encode(existing_digest),
+                            key.digest_hex()
+                        )));
+                    }
+                    Some(_) => {
+                        duplicate_graph_keys.insert(key.dir_name().to_owned());
+                    }
+                    None => {
+                        seen_keys.insert(key.dir_name(), digest);
+                    }
+                }
             }
         }
         (key_map, duplicate_graph_keys)
@@ -1322,6 +1337,15 @@ fn link_v2_one_inner(
     Ok((mat, entry.freshly_populated, entry.timings))
 }
 
+/// Observed `package.json` metadata captured during a warm hit without extra
+/// `stat` calls.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WarmHitObservedMeta {
+    pub pkg_json_ino: Option<u64>,
+    pub pkg_json_mtime_nanos: Option<i128>,
+    pub pkg_json_readonly: bool,
+}
+
 /// Fast warm check for a single `V2Target` already materialized inside
 /// `plan.virtual_store_root`.
 pub fn link_v2_try_warm_hit(
@@ -1329,6 +1353,26 @@ pub fn link_v2_try_warm_hit(
     target: &V2Target,
     store: &Store,
 ) -> Result<Option<(MaterializedPackage, lpm_store::v2::LinkEntryTimings)>, LpmError> {
+    Ok(
+        link_v2_try_warm_hit_with_meta(plan, target, store)?
+            .map(|(mat, timings, _)| (mat, timings)),
+    )
+}
+
+/// Variant of [`link_v2_try_warm_hit`] that also returns the live `package.json`
+/// metadata already observed during reuse validation.
+pub fn link_v2_try_warm_hit_with_meta(
+    plan: &LinkPlanV2,
+    target: &V2Target,
+    store: &Store,
+) -> Result<
+    Option<(
+        MaterializedPackage,
+        lpm_store::v2::LinkEntryTimings,
+        WarmHitObservedMeta,
+    )>,
+    LpmError,
+> {
     let start = std::time::Instant::now();
     let ready_state = plan.virtual_store_ready_fast.get().cloned().or_else(|| {
         plan.virtual_store_ready
@@ -1339,7 +1383,7 @@ pub fn link_v2_try_warm_hit(
     if plan.import_method_tightened && !plan.package_import_method.allows_reflink() {
         return Ok(None);
     }
-    let Some(pkg_dir) = project_store::try_warm_project_link_hit(
+    let Some((pkg_dir, meta)) = project_store::try_warm_project_link_hit(
         &plan.virtual_store_root,
         target,
         store,
@@ -1372,7 +1416,114 @@ pub fn link_v2_try_warm_hit(
             reuse_check_ms: elapsed_ms,
             ..Default::default()
         },
+        WarmHitObservedMeta {
+            pkg_json_ino: meta.pkg_json_ino,
+            pkg_json_mtime_nanos: meta.pkg_json_mtime_nanos,
+            pkg_json_readonly: meta.pkg_json_readonly,
+        },
     )))
+}
+
+/// Local per-worker accumulator for verified warm-hit manifest hints so
+/// parallel probe workers merge into [`LinkPlanV2`] and [`Store`] once per
+/// chunk instead of locking per package.
+#[derive(Debug, Default)]
+pub struct WarmHitHintsBatch {
+    no_optional_peers: Vec<String>,
+    optional_peer_names: Vec<(String, Vec<String>)>,
+    no_bin: Vec<String>,
+    scriptless_pkg_dirs: Vec<PathBuf>,
+}
+
+impl WarmHitHintsBatch {
+    pub fn is_empty(&self) -> bool {
+        self.no_optional_peers.is_empty()
+            && self.optional_peer_names.is_empty()
+            && self.no_bin.is_empty()
+            && self.scriptless_pkg_dirs.is_empty()
+    }
+}
+
+impl LinkPlanV2 {
+    /// Collects verified `ObjectRecord` manifest hints for a warm-hit target
+    /// into a worker-local [`WarmHitHintsBatch`].
+    ///
+    /// Security invariant: only trusts immutable Linux read-only hardlink
+    /// manifests whose live `(ino, readonly_mode, mtime)` still match the
+    /// authoritative object store record verbatim. Mutable materialized
+    /// manifests (macOS reflinks, Windows, writable Linux stores) always fall
+    /// through to live manifest inspection.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    pub fn collect_warm_hit_hints(
+        &self,
+        target: &V2Target,
+        pkg_dir: &Path,
+        meta: WarmHitObservedMeta,
+        hints: &lpm_store::v2::WarmLinkMetaHints,
+        out: &mut WarmHitHintsBatch,
+    ) {
+        #[cfg(target_os = "linux")]
+        {
+            if !hints.no_lifecycle_scripts
+                || !hints.readonly_files
+                || !meta.pkg_json_readonly
+                || target.target.patch_fingerprint.is_some()
+                || target.target.materialization != Materialization::CasBacked
+                || hints.package_json_ino.is_none()
+                || hints.package_json_ino != meta.pkg_json_ino
+                || hints.package_json_mtime_nanos.is_none()
+                || hints.package_json_mtime_nanos != meta.pkg_json_mtime_nanos
+            {
+                return;
+            }
+            let Some(key) = self.key_map.get_for(target) else {
+                return;
+            };
+            if hints.no_optional_peers {
+                out.no_optional_peers.push(key.dir_name().to_owned());
+            } else if let Some(names) = hints.optional_peer_names.as_ref() {
+                out.optional_peer_names
+                    .push((key.dir_name().to_owned(), names.clone()));
+            }
+            if reconcile::is_direct(&target.target) && hints.has_bin == Some(false) {
+                out.no_bin.push(key.dir_name().to_owned());
+            }
+            if pkg_dir
+                .join("binding.gyp")
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                out.scriptless_pkg_dirs.push(pkg_dir.to_path_buf());
+            }
+        }
+    }
+
+    /// Merges a worker-local [`WarmHitHintsBatch`] into this plan and store
+    /// with at most one lock acquisition per map.
+    pub fn apply_warm_hit_hints_batch(&self, batch: WarmHitHintsBatch, store: &Store) {
+        if batch.is_empty() {
+            return;
+        }
+        if !batch.no_optional_peers.is_empty() {
+            self.observed_no_optional_peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(batch.no_optional_peers);
+        }
+        if !batch.optional_peer_names.is_empty() {
+            self.observed_optional_peer_names
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(batch.optional_peer_names);
+        }
+        if !batch.no_bin.is_empty() {
+            self.observed_no_bin
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(batch.no_bin);
+        }
+        store.mark_verified_scriptless_pkg_dirs(batch.scriptless_pkg_dirs);
+    }
 }
 
 /// Result handle for [`link_v2_finalize`] — separated from

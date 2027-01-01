@@ -47,6 +47,7 @@ pub mod link_meta;
 #[cfg(unix)]
 pub(crate) mod link_preclone;
 pub(crate) mod local_source;
+pub(crate) mod object_meta_index;
 pub(crate) mod object_record;
 pub mod platform;
 pub mod store;
@@ -80,7 +81,7 @@ pub use link_meta::{
     PROJECT_STORE_INDEX_SCHEMA_VERSION, PendingStoreIndex, ProjectStoreIndex,
 };
 pub use local_source::local_source_fingerprint;
-pub use object_record::{RecordFileIdentity, WarmManifestIdentity};
+pub use object_record::{RecordFileIdentity, WarmLinkMetaHints, WarmManifestIdentity};
 pub use platform::PlatformTuple;
 pub use store::{
     COMPAT_ISLAND_COMPLETE_FILENAME, CompatIslandKeyEntry, DepLink, ENV_TRUST_RESTORED_STORE,

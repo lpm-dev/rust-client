@@ -45,7 +45,7 @@
 //! # Output shape
 //!
 //! `<safe_name>@<version>+<short_hash>` where `<short_hash>` is the
-//! first 16 hex chars of the BLAKE3 digest. Human-readable so directory
+//! first 8 hex chars of the BLAKE3 digest. Human-readable so directory
 //! listings under `links/` are debuggable; collision-resistant because
 //! the full 256-bit digest still uniquely identifies the inputs in the
 //! sidecar metadata (see [`crate::v2::link_meta::LinkMeta::graph_key_digest_hex`]).
@@ -336,11 +336,16 @@ impl GraphKey {
     /// changes — older wrappers will produce different keys and naturally
     /// GC. An install records it as what the project was last linked with,
     /// since an entry written under another schema is not found again.
-    pub const SCHEMA_VERSION: &'static str = "7";
+    pub const SCHEMA_VERSION: &'static str = "8";
 
-    /// Length of the directory-name suffix in hex chars (16 = 64 bits
-    /// of the BLAKE3 digest, ~10⁻¹⁹ collision probability for 10⁹ keys).
-    pub const SHORT_HEX_LEN: usize = 16;
+    /// Length of the directory-name suffix in hex chars (8 = 32 bits of the
+    /// BLAKE3 digest per `(name, version)` pair, keeping virtual-store
+    /// relative symlinks under ext4's 59-byte inline fast-symlink ceiling
+    /// while full 256-bit digests stay recorded in link metadata).
+    pub const SHORT_HEX_LEN: usize = 8;
+    /// Legacy short-hex suffix length from schema v7 and earlier, accepted when
+    /// stripping suffixes from pre-existing project stores during upgrade/prune.
+    pub const LEGACY_SHORT_HEX_LEN: usize = 16;
 
     /// Compute the graph key from a complete [`GraphKeyInputs`] struct.
     ///
@@ -701,8 +706,7 @@ impl GraphKey {
         hex::encode(self.digest)
     }
 
-    /// First [`Self::SHORT_HEX_LEN`] hex chars of the digest — short enough
-    /// for a directory suffix while keeping ~64 bits of collision resistance.
+    /// First [`Self::SHORT_HEX_LEN`] hex chars of the digest.
     pub fn short_hex(&self) -> String {
         hex::encode(&self.digest[..Self::SHORT_HEX_LEN / 2])
     }
@@ -714,7 +718,26 @@ impl GraphKey {
         version: &str,
         digest_hex: &str,
     ) -> Option<String> {
-        if digest_hex.len() < Self::SHORT_HEX_LEN || !digest_hex.is_ascii() {
+        Self::canonical_dir_name_with_len(name, version, digest_hex, Self::SHORT_HEX_LEN)
+    }
+
+    /// Pre-compute the legacy 16-hex `<safe_name>@<version>+<legacy_hex>`
+    /// directory name written by schema v7 and earlier.
+    pub fn canonical_legacy_dir_name_from_hex(
+        name: &str,
+        version: &str,
+        digest_hex: &str,
+    ) -> Option<String> {
+        Self::canonical_dir_name_with_len(name, version, digest_hex, Self::LEGACY_SHORT_HEX_LEN)
+    }
+
+    fn canonical_dir_name_with_len(
+        name: &str,
+        version: &str,
+        digest_hex: &str,
+        hex_len: usize,
+    ) -> Option<String> {
+        if digest_hex.len() < hex_len || !digest_hex.is_ascii() {
             return None;
         }
         let safe_name: Cow<str> = if name.contains(['/', '\\']) {
@@ -722,10 +745,56 @@ impl GraphKey {
         } else {
             Cow::Borrowed(name)
         };
-        Some(format!(
-            "{safe_name}@{version}+{}",
-            &digest_hex[..Self::SHORT_HEX_LEN]
-        ))
+        Some(format!("{safe_name}@{version}+{}", &digest_hex[..hex_len]))
+    }
+
+    /// Returns `true` if `dir_name` matches either the current canonical 8-hex
+    /// or legacy 16-hex directory name for `(name, version, digest_hex)` with
+    /// zero heap allocations.
+    pub fn matches_canonical_dir_name_from_hex(
+        dir_name: &str,
+        name: &str,
+        version: &str,
+        digest_hex: &str,
+    ) -> bool {
+        if !digest_hex.is_ascii() || digest_hex.len() < Self::SHORT_HEX_LEN {
+            return false;
+        }
+        let dir_bytes = dir_name.as_bytes();
+        let name_bytes = name.as_bytes();
+        let ver_bytes = version.as_bytes();
+        let prefix_len = name_bytes.len() + 1 + ver_bytes.len() + 1;
+        if dir_bytes.len() <= prefix_len {
+            return false;
+        }
+        for (&db, &nb) in dir_bytes[..name_bytes.len()].iter().zip(name_bytes.iter()) {
+            let expected = if nb == b'/' || nb == b'\\' { b'+' } else { nb };
+            if db != expected {
+                return false;
+            }
+        }
+        if dir_bytes[name_bytes.len()] != b'@' {
+            return false;
+        }
+        let ver_start = name_bytes.len() + 1;
+        let ver_end = ver_start + ver_bytes.len();
+        if &dir_bytes[ver_start..ver_end] != ver_bytes || dir_bytes[ver_end] != b'+' {
+            return false;
+        }
+        let suffix = &dir_bytes[ver_end + 1..];
+        let digest_bytes = digest_hex.as_bytes();
+        (suffix.len() == Self::SHORT_HEX_LEN && suffix == &digest_bytes[..Self::SHORT_HEX_LEN])
+            || (suffix.len() == Self::LEGACY_SHORT_HEX_LEN
+                && digest_bytes.len() >= Self::LEGACY_SHORT_HEX_LEN
+                && suffix == &digest_bytes[..Self::LEGACY_SHORT_HEX_LEN])
+    }
+
+    /// Legacy 16-hex directory name (`<safe_name>@<version>+<16-hex>`) used to
+    /// validate pre-existing store entries during upgrade and pruning.
+    pub fn legacy_dir_name(&self) -> String {
+        let safe_name = self.name.replace(['/', '\\'], "+");
+        let legacy_hex = hex::encode(&self.digest[..Self::LEGACY_SHORT_HEX_LEN / 2]);
+        format!("{safe_name}@{}+{legacy_hex}", self.version)
     }
 
     /// Filesystem-safe directory name under

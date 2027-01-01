@@ -134,7 +134,9 @@ pub(super) fn walk_link_entries(
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| LpmError::Store("cache prune: invalid object identity".into()))?;
-        if file_name != OsStr::new(key.dir_name())
+        let legacy_dir_name = key.legacy_dir_name();
+        let is_legacy_entry = file_name == OsStr::new(&legacy_dir_name);
+        if (file_name != OsStr::new(key.dir_name()) && !is_legacy_entry)
             || meta.object_path != format!("objects/{object_name}")
             || meta.deps.iter().any(|dep| {
                 dep.target_graph_key.len() != 64
@@ -220,9 +222,14 @@ pub(super) fn walk_link_entries(
             let mut link = path_from_components(&root, parent_components);
             link.push(dep_leaf);
 
+            let target_dir_name = if is_legacy_entry {
+                target.legacy_dir_name()
+            } else {
+                target.dir_name().to_owned()
+            };
             let mut expected_buf = [OsStr::new(""); 4];
             let mut expected_len = 0usize;
-            expected_buf[expected_len] = OsStr::new(target.dir_name());
+            expected_buf[expected_len] = OsStr::new(&target_dir_name);
             expected_len += 1;
             expected_buf[expected_len] = OsStr::new("node_modules");
             expected_len += 1;
@@ -231,7 +238,16 @@ pub(super) fn walk_link_entries(
                 expected_len += 1;
             }
             let expected_components = &expected_buf[..expected_len];
-            let expected_path = store.paths().link_package_dir(&target);
+            let expected_path = if is_legacy_entry {
+                store
+                    .paths()
+                    .links_root()
+                    .join(&target_dir_name)
+                    .join("node_modules")
+                    .join(&dependency.target_name)
+            } else {
+                store.paths().link_package_dir(&target)
+            };
 
             let parent_is_real = ensure_real_dir_chain(
                 &root,
