@@ -1112,13 +1112,35 @@ fn check_watched_subdirs(
     }
 }
 
+/// The folder whose change means that packages of a target may be gone.
+fn watched_store_stamp(
+    node_modules: &Path,
+    virtual_store: lpm_linker::VirtualStoreMode,
+) -> Option<NodeModulesDirStamp> {
+    match virtual_store {
+        lpm_linker::VirtualStoreMode::Local => {
+            NodeModulesDirStamp::from_dir(&node_modules.join(".lpm"))
+        }
+        lpm_linker::VirtualStoreMode::Global => {
+            crate::install_state::global_links_root(lpm_store::StoreVersion::from_env())
+                .and_then(|links| NodeModulesDirStamp::from_dir(&links))
+        }
+    }
+}
+
 fn verify_workspace_shared_store_intact(
     workspace_root: &Path,
     targets: &[WorkspaceSyncNoopTarget],
 ) -> bool {
-    let shared_store_canon = lpm_linker::v2::project_virtual_store_root(workspace_root)
-        .canonicalize()
-        .ok();
+    let shared_store_canon = if targets
+        .iter()
+        .any(|target| target.virtual_store == lpm_linker::VirtualStoreMode::Global)
+    {
+        crate::install_state::global_links_root(lpm_store::StoreVersion::from_env())
+    } else {
+        Some(lpm_linker::v2::project_virtual_store_root(workspace_root))
+    }
+    .and_then(|store| store.canonicalize().ok());
     let mut verified_shared_keys = std::collections::HashSet::new();
     for target in targets {
         if !target.has_node_modules {
@@ -1199,6 +1221,14 @@ pub struct WorkspaceSyncNoopTarget {
     script_policy: Option<RecordedTargetScriptPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     package_import_method: Option<String>,
+}
+
+impl WorkspaceSyncNoopTarget {
+    /// Whether the target is checked on its own when its store changes. The
+    /// root's store and the global one are checked once for all targets.
+    fn has_own_store(&self) -> bool {
+        self.rel_path != "." && self.virtual_store == lpm_linker::VirtualStoreMode::Local
+    }
 }
 
 /// Layout-aware O(1) store/layout identity reader for a project or workspace
@@ -2111,7 +2141,7 @@ fn check_workspace_fresh_fast_inner(
                 }
                 let (store_changed, store_same_tick) =
                     if let Some(rec_store) = target.local_store_dir_stamp {
-                        let cur_store = NodeModulesDirStamp::from_dir(&target_nm.join(".lpm"));
+                        let cur_store = watched_store_stamp(&target_nm, target.virtual_store);
                         (
                             cur_store != Some(rec_store),
                             cur_store.is_some_and(|cur| !cur.is_strictly_older_than(state_stamp)),
@@ -2130,14 +2160,14 @@ fn check_workspace_fresh_fast_inner(
                     || manifest_metadata_drifted
                     || subdirs_check.changed
                     || subdirs_check.same_tick
-                    || ((store_changed || store_same_tick) && target.rel_path != "."))
+                    || ((store_changed || store_same_tick) && target.has_own_store()))
                     && !crate::install_state::node_modules_entries_intact_after_cache_write(
                         &dir_buf, &target_nm, None,
                     )
                 {
                     return None;
                 }
-                if (store_changed || store_same_tick) && target.rel_path == "." {
+                if (store_changed || store_same_tick) && !target.has_own_store() {
                     root_store_changed = true;
                 }
             } else {
@@ -3334,7 +3364,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 .then(|| NodeModulesDirStamp::from_dir(&target_nm))
                 .flatten();
             let local_store_dir_stamp = has_node_modules
-                .then(|| NodeModulesDirStamp::from_dir(&target_nm.join(".lpm")))
+                .then(|| watched_store_stamp(&target_nm, target_virtual_store))
                 .flatten();
             let manifest_stamp = has_node_modules
                 .then(|| capture_target_manifest_stamp(input.path, target_linker))
@@ -3728,7 +3758,7 @@ pub fn try_workspace_up_to_date(
             }
             let (cur_store_stamp, store_changed, store_same_tick) =
                 if let Some(rec_store) = target.local_store_dir_stamp {
-                    let cur = NodeModulesDirStamp::from_dir(&target_nm.join(".lpm"));
+                    let cur = watched_store_stamp(&target_nm, target.virtual_store);
                     (
                         cur,
                         cur != Some(rec_store),
@@ -3761,19 +3791,19 @@ pub fn try_workspace_up_to_date(
                 || manifest_metadata_drifted
                 || subdirs_check.changed
                 || subdirs_check.same_tick
-                || ((store_changed || store_same_tick) && target.rel_path != ".");
+                || ((store_changed || store_same_tick) && target.has_own_store());
             let needs_target_refresh = stamps_not_future
                 && (nm_changed
                     || manifest_metadata_drifted
-                    || (store_changed && target.rel_path != ".")
+                    || (store_changed && target.has_own_store())
                     || subdirs_check.changed
                     || ((nm_same_tick
                         || subdirs_check.same_tick
-                        || (store_same_tick && target.rel_path != "."))
+                        || (store_same_tick && target.has_own_store()))
                         && wall_past_state));
             let pre_check_subdirs = (needs_target_refresh
                 || ((store_changed || store_same_tick)
-                    && target.rel_path == "."
+                    && !target.has_own_store()
                     && stamps_not_future))
                 .then(|| {
                     capture_target_watched_subdirs(
@@ -3807,7 +3837,7 @@ pub fn try_workspace_up_to_date(
                     });
                 }
             }
-            if (store_changed || store_same_tick) && target.rel_path == "." {
+            if (store_changed || store_same_tick) && !target.has_own_store() {
                 root_store_changed = true;
                 let should_refresh_root =
                     stamps_not_future && (store_changed || (store_same_tick && wall_past_state));

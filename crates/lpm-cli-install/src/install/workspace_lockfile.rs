@@ -1292,7 +1292,8 @@ impl WorkspaceLockfileCoordinator {
         importers: &[(String, PathBuf)],
     ) -> std::collections::HashMap<String, lpm_store::v2::FusedLinkSpec> {
         let mut specs = std::collections::HashMap::new();
-        if !store_v2.uses_direct_link_rename()
+        if virtual_store_mode == lpm_linker::VirtualStoreMode::Global
+            || !store_v2.uses_direct_link_rename()
             || store_v2.uses_file_cas()
             || store_v2.object_integrity_policy() != lpm_store::v2::ObjectIntegrityPolicy::Source
             || store_v2.security_analysis_policy().is_enabled()
@@ -1437,6 +1438,7 @@ impl WorkspaceLockfileCoordinator {
                         peer_targets: p.peer_targets.clone(),
                         source_sri,
                         runtime_abi: member_runtime_abi.clone(),
+                        script_scope: None,
                         project_scope,
                         project_scope_writes_beside_only,
                         verified_object_integrity: None,

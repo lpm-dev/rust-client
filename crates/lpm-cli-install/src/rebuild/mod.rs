@@ -2664,6 +2664,9 @@ fn execute_rebuild_packages(
     preflighted: Option<PreflightedExecution>,
 ) -> Result<MemberExecutionSummary, LpmError> {
     let total_to_build: usize = to_build_layers.iter().map(Vec::len).sum();
+    // A build is recorded under the policy the next install checks it with.
+    let object_integrity_policy =
+        lpm_cli_config::resolve_object_integrity_policy(&lpm_cli_config::GlobalConfig::load())?;
     let mut successes = 0usize;
     let mut failures = Vec::new();
     let mut optional_failures = Vec::new();
@@ -3056,10 +3059,12 @@ fn execute_rebuild_packages(
                                 return result;
                             }
                         };
-                        let virtual_store = lpm_store::v2::Store::from_lpm_root_for_version(
-                            lpm_root,
-                            package_store_version,
-                        );
+                        let virtual_store =
+                            lpm_store::v2::Store::from_lpm_root_for_version_with_object_integrity_policy(
+                                lpm_root,
+                                package_store_version,
+                                object_integrity_policy,
+                            );
                         let _build_entry_lock =
                             if let Some(graph_key_digest) = pkg.graph_key_digest.as_deref() {
                                 match virtual_store.acquire_build_entry_lock(graph_key_digest) {
@@ -3141,19 +3146,19 @@ fn execute_rebuild_packages(
                             .ok()
                             .zip(project_links_root.canonicalize().ok())
                             .is_some_and(|(live, root)| live.starts_with(root));
-                        let is_shared_between_projects = live_pkg_dir
+                        let is_global_entry = live_pkg_dir
                             .canonicalize()
                             .ok()
                             .zip(virtual_store.paths().links_root().canonicalize().ok())
                             .is_some_and(|(live, root)| live.starts_with(root));
-                        // Without a record of the files a build leaves, the next
-                        // install of any project takes them for damage and puts
-                        // the published ones back.
-                        let record_shared_build = || {
+                        // Without a record of the files a build leaves, an
+                        // install that compares whole trees takes them for
+                        // damage and puts the published ones back.
+                        let record_global_build = || {
                             let link_dir = live_pkg_dir
                                 .ancestors()
                                 .nth(pkg.name.split('/').count() + 1);
-                            if is_shared_between_projects
+                            if is_global_entry
                                 && let (Some(link_dir), Some(integrity)) =
                                     (link_dir, pkg.integrity.as_deref())
                                 && let Err(error) = virtual_store.record_patched_link_snapshot(
@@ -3381,7 +3386,7 @@ fn execute_rebuild_packages(
                                                 ));
                                                 return result;
                                             }
-                                            record_shared_build();
+                                            record_global_build();
                                             if !json_output {
                                                 let label = format!(
                                                     "{:<package_label_width$}",
@@ -3763,7 +3768,7 @@ fn execute_rebuild_packages(
                         }
 
                         if (optional_script_failed || script_failure.is_some())
-                            && is_shared_between_projects
+                            && is_global_entry
                             && pkg.pristine_path != live_pkg_dir
                             && pkg.pristine_path.is_dir()
                             && let Err(error) = restore_pristine_and_reapply_lockfile_patches(
@@ -3777,12 +3782,12 @@ fn execute_rebuild_packages(
                                 &lockfile_patch_index.all_matching(&pkg.name, &pkg.version),
                             )
                         {
-                            // Other projects load these files, and the script
-                            // may have left them half written.
+                            // The script may have left the files half written,
+                            // and no later install compares them.
                             result.failures.push(failed.package(
                                 pkg,
                                 &format_args!(
-                                    "failed to undo the failed build in the shared store: {error}"
+                                    "failed to undo the failed build in the global store: {error}"
                                 ),
                             ));
                             return result;
@@ -3830,7 +3835,7 @@ fn execute_rebuild_packages(
                                 ));
                                 return result;
                             }
-                            record_shared_build();
+                            record_global_build();
                             result.successes += 1;
                             result.built_packages.push((
                                 pkg.name.clone(),

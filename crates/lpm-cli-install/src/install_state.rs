@@ -5050,6 +5050,17 @@ fn verify_install_subdir_stamp(
     }
 }
 
+/// The folder of the global store that holds its link entries.
+pub(crate) fn global_links_root(
+    store_version: lpm_store::StoreVersion,
+) -> Option<std::path::PathBuf> {
+    let lpm_root = lpm_common::LpmRoot::from_env().ok()?;
+    Some(
+        lpm_store::v2::StoreV2Paths::from_lpm_root_for_version(&lpm_root, store_version)
+            .links_root(),
+    )
+}
+
 fn tracked_virtual_store_dir(
     project_dir: &Path,
     install_hash: &str,
@@ -5065,8 +5076,11 @@ fn tracked_virtual_store_dir(
         .find_map(|line| line.strip_prefix("vs:"))
         && let Some((rel, _id)) = vs_line.rsplit_once(':')
     {
-        if rel == "flat" || rel == "global" {
+        if rel == "flat" {
             return None;
+        }
+        if rel == "global" {
+            return global_links_root(store_version).filter(|links| links.is_dir());
         }
         if rel.is_empty() || rel == "." {
             return local_store.is_dir().then_some(local_store);
@@ -5837,7 +5851,12 @@ fn virtual_store_current_for_project_with_linker_and_strict(
     }
     match current_id.as_deref() {
         Some(id) => recorded_id == id,
-        None => recorded_id == "none",
+        // Without an id, a tree that should link to the global store doesn't.
+        None => {
+            recorded_id == "none"
+                && (current_rel != "global"
+                    || project_dir.join("node_modules").symlink_metadata().is_err())
+        }
     }
 }
 

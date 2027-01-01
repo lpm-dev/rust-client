@@ -1443,13 +1443,19 @@ pub(super) fn sync_modules_yaml(
 
 /// Name `global_store` at the workspace root, and settle the hidden fallback
 /// there, after a member was installed on its own, which no workspace-wide
-/// install follows up on.
-pub(super) fn settle_global_store_at_workspace_root(project_dir: &Path, global_store: &Path) {
+/// install follows up on. Leaves a root that another package manager installed
+/// as it is.
+pub(super) fn settle_global_store_at_workspace_root(
+    project_dir: &Path,
+    global_store: &Path,
+    shares_root_fallback: bool,
+) {
     let Ok(Some(location)) = lpm_workspace::find_workspace_location(project_dir) else {
         return;
     };
     if location.undeclared_project.is_some()
         || lpm_workspace::is_same_directory(&location.root, project_dir)
+        || detect_foreign_package_manager(&location.root).is_some()
     {
         return;
     }
@@ -1458,7 +1464,9 @@ pub(super) fn settle_global_store_at_workspace_root(project_dir: &Path, global_s
     {
         tracing::warn!("failed to update the workspace root .modules.yaml: {error}");
     }
-    if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(&location.root) {
+    if shares_root_fallback
+        && let Ok(Some(workspace)) = lpm_workspace::discover_workspace(&location.root)
+    {
         let member_dirs: Vec<PathBuf> = workspace.members.into_iter().map(|m| m.path).collect();
         if let Err(error) = reconcile_global_workspace_hidden_fallback(&location.root, &member_dirs)
         {
@@ -1474,6 +1482,9 @@ pub fn sync_workspace_root_modules_yaml(
     workspace_root: &Path,
     member_dirs: &[PathBuf],
 ) -> Result<(), LpmError> {
+    if detect_foreign_package_manager(workspace_root).is_some() {
+        return Ok(());
+    }
     let global_store = ProjectOwnershipManifest::read_from(workspace_root)
         .filter(ProjectOwnershipManifest::is_global_virtual_store)
         .and_then(|manifest| manifest.resolve_virtual_store_root(workspace_root))
@@ -4228,8 +4239,7 @@ pub fn reconcile_global_hidden_fallback_from_manifest(project_dir: &Path) -> Res
         return remove_hidden_fallback(project_dir);
     }
     if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir)
-        && ProjectOwnershipManifest::read_from(&workspace.root)
-            .is_some_and(|root| root.is_global_virtual_store() && !root.strict_hoist)
+        && global_members_share_root_fallback(&workspace.root)
     {
         let member_dirs: Vec<PathBuf> = workspace.members.into_iter().map(|m| m.path).collect();
         return reconcile_global_workspace_hidden_fallback(&workspace.root, &member_dirs);
@@ -4238,6 +4248,33 @@ pub fn reconcile_global_hidden_fallback_from_manifest(project_dir: &Path) -> Res
         return Ok(());
     };
     reconcile_hidden_fallback_from_manifest(project_dir, &manifest, &store_root)
+}
+
+/// Whether the members of a workspace that link into the global store use the
+/// hidden fallback at its root. A root that was never installed itself has no
+/// manifest, and only what its members' installs left there.
+pub fn global_members_share_root_fallback(workspace_root: &Path) -> bool {
+    match ProjectOwnershipManifest::read_from(workspace_root) {
+        Some(root) => root.is_global_virtual_store() && !root.strict_hoist,
+        None => {
+            lpm_common::modules_yaml::read_lpm_modules_yaml(&workspace_root.join("node_modules"))
+                .is_some()
+                && project_hidden_node_modules_dir(workspace_root).is_dir()
+                && !project_virtual_store_root(workspace_root)
+                    .join(PROJECT_STORE_ID_FILENAME)
+                    .exists()
+        }
+    }
+}
+
+/// Whether a folder without an ownership manifest may hold packages.
+fn may_hold_unrecorded_packages(node_modules: &Path) -> bool {
+    match std::fs::read_dir(node_modules) {
+        Ok(mut entries) => entries.any(|entry| {
+            entry.is_ok_and(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        }),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Rebuild the hidden fallback at a workspace root whose importers link into
@@ -4267,7 +4304,7 @@ pub fn reconcile_global_workspace_hidden_fallback(
     );
     for (dir, manifest) in importers {
         let Some(manifest) = manifest else {
-            may_prune &= dir.join("node_modules").symlink_metadata().is_err();
+            may_prune &= !may_hold_unrecorded_packages(&dir.join("node_modules"));
             continue;
         };
         if !manifest.is_global_virtual_store() || manifest.strict_hoist {
@@ -4280,7 +4317,11 @@ pub fn reconcile_global_workspace_hidden_fallback(
             continue;
         }
         let node_modules = dir.join("node_modules");
-        let direct_tier = if dir == workspace_root { 2 } else { 1 };
+        let direct_tier = if lpm_workspace::is_same_directory(dir, workspace_root) {
+            2
+        } else {
+            1
+        };
         for entry in &manifest.root_entries {
             if let Some(key) = global_root_link_key_dir(&node_modules, entry, &store) {
                 let tier = tiers.entry(key).or_default();
@@ -4943,6 +4984,14 @@ fn is_lpm_managed_symlink_with_lazy_root<'a>(
         if target.starts_with(&store_dir) {
             return true;
         }
+        // A link outlives a store that was deleted, so the folder above it
+        // tells how the link spells the store.
+        if let Ok(root) = lpm_root.root().canonicalize()
+            && lpm_common::symlink::windows_plain_path(&target)
+                .starts_with(lpm_common::symlink::windows_plain_path(&root.join("store")))
+        {
+            return true;
+        }
         if let Ok(canon_store) = store_dir.canonicalize() {
             if target.starts_with(&canon_store) {
                 return true;
@@ -5493,6 +5542,7 @@ mod tests {
             peer_targets: HashMap::new(),
             source_sri: "sha512-test".to_string(),
             runtime_abi: None,
+            script_scope: None,
             project_scope: None,
             project_scope_writes_beside_only: false,
             verified_object_integrity: None,
@@ -7337,6 +7387,7 @@ mod tests {
                 project_scope: None,
                 project_scope_writes_beside_only: false,
                 runtime_abi: None,
+                script_scope: None,
                 verified_object_integrity: None,
                 fresh_object: None,
                 warm_object_hints: None,

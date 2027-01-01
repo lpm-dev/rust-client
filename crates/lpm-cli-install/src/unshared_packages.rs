@@ -265,7 +265,8 @@ impl UnsharedPackages {
                 .any(|pattern| crate::install::package_name_glob_matches(pattern, name))
     }
 
-    fn owner_id(&self) -> Result<Arc<str>, LpmError> {
+    /// The id of the project the copies belong to, given now if it has none.
+    pub fn owner_id(&self) -> Result<Arc<str>, LpmError> {
         if let Some(id) = self.owner_id.get() {
             return Ok(Arc::clone(id));
         }

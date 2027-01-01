@@ -11,6 +11,8 @@ macro_rules! before_unit_tests {
             extern "C" fn run() {
                 $init();
             }
+            // SAFETY: each section is the platform's list of functions to call
+            // before `main`, and `RUN` is one such `extern "C" fn()`.
             #[used]
             #[cfg_attr(
                 target_vendor = "apple",

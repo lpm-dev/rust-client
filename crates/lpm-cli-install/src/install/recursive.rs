@@ -2413,6 +2413,7 @@ fn spawn_workspace_target_install(
     let committed_approval_scope = crate::security_approval::current_committed_approval_scope();
     let target_platform_scope = lpm_common::platform::TargetPlatform::effective();
     let strict_hoist_scope = crate::linker_config::current_strict_hoist_override();
+    let virtual_store_scope = crate::linker_config::current_virtual_store_override();
     let linker_override_scope = options
         .linker_override
         .or_else(crate::linker_config::current_linker_override);
@@ -2447,24 +2448,27 @@ fn spawn_workspace_target_install(
                     linker_override_scope,
                     crate::linker_config::scope_strict_hoist_override(
                         strict_hoist_scope,
-                        async move {
-                            let install = async move {
-                                if let Some(committed_scope) = committed_approval_scope {
-                                    crate::security_approval::scope_committed_approval_options(
-                                        committed_scope,
-                                        install,
-                                    )
-                                    .await
+                        crate::linker_config::scope_virtual_store_override(
+                            virtual_store_scope,
+                            async move {
+                                let install = async move {
+                                    if let Some(committed_scope) = committed_approval_scope {
+                                        crate::security_approval::scope_committed_approval_options(
+                                            committed_scope,
+                                            install,
+                                        )
+                                        .await
+                                    } else {
+                                        install.await
+                                    }
+                                };
+                                if ci_subcommand_scope {
+                                    super::scope_ci_subcommand(install).await
                                 } else {
                                     install.await
                                 }
-                            };
-                            if ci_subcommand_scope {
-                                super::scope_ci_subcommand(install).await
-                            } else {
-                                install.await
-                            }
-                        },
+                            },
+                        ),
                     ),
                 ),
             );
@@ -4132,6 +4136,7 @@ async fn try_run_consolidated_workspace_warm_replay(
         let finalize_sem = mat_coord.link_finalize_semaphore();
         let trust_snapshot_scope = crate::trust_snapshot::capture_spawned_scope();
         let strict_hoist_scope = crate::linker_config::current_strict_hoist_override();
+        let virtual_store_scope = crate::linker_config::current_virtual_store_override();
         let linker_override_scope = options_for_run
             .linker_override
             .or_else(crate::linker_config::current_linker_override);
@@ -4174,7 +4179,7 @@ async fn try_run_consolidated_workspace_warm_replay(
                     linker_override_scope,
                     crate::linker_config::scope_strict_hoist_override(
                         strict_hoist_scope,
-                        super::replay::with_install_options(recorded_options, async move {
+                        crate::linker_config::scope_virtual_store_override(virtual_store_scope, super::replay::with_install_options(recorded_options, async move {
                             let target_started = Instant::now();
                             let PreparedConsolidatedTarget {
                                 index,
@@ -4555,7 +4560,7 @@ async fn try_run_consolidated_workspace_warm_replay(
                                     report,
                                 },
                             ))
-                        }),
+                        })),
                     ),
                 ),
             ));
@@ -5040,6 +5045,7 @@ fn reconcile_workspace_hidden_fallback_with_strict_hoist(
 ) -> Result<(bool, Option<lpm_linker::v2::SharedWorkspaceScan>), LpmError> {
     if lpm_linker::v2::ProjectOwnershipManifest::read_from(workspace_root)
         .is_some_and(|manifest| manifest.is_global_virtual_store())
+        || lpm_linker::v2::global_members_share_root_fallback(workspace_root)
     {
         if targets_changed_state {
             let member_dirs: Vec<PathBuf> = members.iter().map(|m| m.path.clone()).collect();

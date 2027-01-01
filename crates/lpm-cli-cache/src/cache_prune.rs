@@ -1422,6 +1422,13 @@ fn discover_prune_inputs(
                 "cache prune: --project {explicit} must be a directory"
             )));
         }
+        // A workspace's members may link into the store while its root doesn't.
+        if let Some(workspace) = lpm_workspace::discover_workspace(&project)
+            .map_err(|error| LpmError::Workspace(error.to_string()))?
+        {
+            projects.push(workspace.root);
+            projects.extend(workspace.members.into_iter().map(|member| member.path));
+        }
         projects.push(project);
     } else {
         match known_projects::try_load(&registry_path) {

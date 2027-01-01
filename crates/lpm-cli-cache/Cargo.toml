@@ -13,6 +13,7 @@ lpm-common = { workspace = true }
 lpm-global = { workspace = true }
 lpm-sandbox = { workspace = true }
 lpm-store = { workspace = true }
+lpm-workspace = { workspace = true }
 cap-fs-ext = { workspace = true }
 cap-std = "4.0.2"
 clap = { workspace = true }

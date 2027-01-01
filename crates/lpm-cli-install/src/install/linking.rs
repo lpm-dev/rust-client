@@ -311,6 +311,14 @@ impl<'a> ProjectScopes<'a> {
         )
     }
 
+    /// The project that owns the link entries of packages with install scripts,
+    /// or `None` when it links into a store of its own.
+    fn script_scope(&self, project_dir: &Path) -> Result<Option<Arc<str>>, LpmError> {
+        links_into_global_store(project_dir)?
+            .then(|| self.unshared.owner_id())
+            .transpose()
+    }
+
     /// Read-only variant of [`Self::scope`] for speculative background prefetch:
     /// returns `None` instead of mutating `copy-owners.json` when an unshared
     /// package has no previously claimed owner id.
@@ -348,6 +356,24 @@ impl<'a> ProjectScopes<'a> {
                 .chain(from_dependents),
         )
     }
+}
+
+/// Whether the project's virtual-store layouts link into the global store.
+pub(super) fn links_into_global_store(project_dir: &Path) -> Result<bool, LpmError> {
+    let manifest = lpm_common::read_text_file_capped(
+        &project_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .unwrap_or_default();
+    crate::linker_config::resolve_effective_virtual_store_for_linker_from_bytes(
+        lpm_linker::LinkerMode::Linked,
+        crate::linker_config::current_virtual_store_override(),
+        &manifest,
+        &lpm_cli_config::GlobalConfig::load(),
+        project_dir,
+    )
+    .map(|mode| mode == lpm_linker::VirtualStoreMode::Global)
+    .map_err(LpmError::Config)
 }
 
 struct WorkspaceRuntimeAbiMemo {
@@ -805,6 +831,11 @@ pub(super) fn build_v2_targets(
 
     let scopes = ProjectScopes::new(project_dir, packages);
     let member_runtime_abi = workspace_member_runtime_abi_scope(project_dir);
+    let script_scope = if packages.is_empty() {
+        None
+    } else {
+        scopes.script_scope(project_dir)?
+    };
     let mut v2_targets: Vec<lpm_linker::v2::V2Target> = Vec::with_capacity(link_targets.len());
     for (package, target) in packages.iter().zip(link_targets) {
         if package.name != target.name || package.version != target.version {
@@ -839,6 +870,7 @@ pub(super) fn build_v2_targets(
             peer_targets: package.peer_targets.clone(),
             source_sri: sri,
             runtime_abi: member_runtime_abi.clone(),
+            script_scope: script_scope.clone(),
             project_scope: scopes.scope(&instance_id, target)?,
             project_scope_writes_beside_only: scopes.writes_beside_only(&instance_id, target),
             verified_object_integrity: None,

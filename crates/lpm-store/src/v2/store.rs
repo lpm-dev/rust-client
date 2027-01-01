@@ -3495,22 +3495,6 @@ impl Store {
             .is_ok_and(|actual| actual.content == expected_layout)
     }
 
-    /// Whether an install script built in the shared entry at `link_dir`, and
-    /// its files are still the ones recorded after that build.
-    fn link_entry_holds_recorded_build(
-        &self,
-        link_dir: &Path,
-        key: &GraphKey,
-        source_sri: &str,
-    ) -> bool {
-        let package_dir = link_entry_package_dir(link_dir, key);
-        package_dir
-            .join(LINK_BUILD_MARKER)
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.is_file())
-            && self.verify_patched_link_snapshot(link_dir, &package_dir, source_sri)
-    }
-
     /// Verify that an unpatched project-local package directory's tree content
     /// matches the trusted immutable global store object for `source_sri`.
     pub fn verify_project_link_tree_matches_object(
@@ -6419,7 +6403,7 @@ impl Store {
         }
     }
 
-    fn acquire_build_entry_read_lock(
+    pub fn acquire_build_entry_read_lock(
         &self,
         graph_key_digest: &str,
     ) -> Result<lpm_common::SingleFileSharedLockHandle, LpmError> {
@@ -10560,12 +10544,7 @@ impl Store {
             .transpose()?;
         let require_layout_snapshot = post_stage.is_some();
         let keeps_tool_output = graph_key.is_unshared() && !self.bypass_warm_index;
-        // `--force` restages entries to repair them. One that an install script
-        // built in can't be staged again without that script, and other
-        // projects use it, so its files are compared with the build's instead.
-        let force_restage = force_restage
-            || (self.force_reverify
-                && !(self.link_entry_holds_recorded_build(&final_dir, &graph_key, &source_sri)));
+        let force_restage = force_restage || self.force_reverify;
 
         if force_restage {
             self.invalidate_warm_link_entry(&graph_key);

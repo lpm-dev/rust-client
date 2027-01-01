@@ -104,14 +104,14 @@ pub use self::project_store::{
     PROJECT_MANIFEST_FILENAME, PROJECT_STORE_ID_FILENAME, PROJECT_VIRTUAL_STORE_DIR,
     ProjectOwnershipManifest, SharedFallbackEntryMeta, SharedWorkspaceScan,
     detect_foreign_package_manager, ensure_virtual_store_id, finalize_deferred_isolated_store,
-    finalize_shared_workspace_store_prune, global_virtual_store_rel_tag, is_lpm_managed_symlink,
-    link_dir_in, link_package_dir_in, parse_global_virtual_store_rel_tag,
-    project_hidden_node_modules_dir, project_link_dir, project_link_package_dir,
-    project_manifest_path, project_virtual_store_root, prune_orphaned_local_store_entries,
-    prune_removed_packages_from_project_store, prune_shared_workspace_virtual_store,
-    prune_shared_workspace_virtual_store_with_scan, read_virtual_store_id,
-    reconcile_global_hidden_fallback_from_manifest, reconcile_global_workspace_hidden_fallback,
-    reconcile_shared_workspace_hidden_fallback,
+    finalize_shared_workspace_store_prune, global_members_share_root_fallback,
+    global_virtual_store_rel_tag, is_lpm_managed_symlink, link_dir_in, link_package_dir_in,
+    parse_global_virtual_store_rel_tag, project_hidden_node_modules_dir, project_link_dir,
+    project_link_package_dir, project_manifest_path, project_virtual_store_root,
+    prune_orphaned_local_store_entries, prune_removed_packages_from_project_store,
+    prune_shared_workspace_virtual_store, prune_shared_workspace_virtual_store_with_scan,
+    read_virtual_store_id, reconcile_global_hidden_fallback_from_manifest,
+    reconcile_global_workspace_hidden_fallback, reconcile_shared_workspace_hidden_fallback,
     reconcile_shared_workspace_hidden_fallback_with_cache,
     reconcile_shared_workspace_hidden_fallback_with_scan, reconcile_shared_workspace_virtual_store,
     resolve_installed_virtual_store_root, resolve_virtual_store_root,
@@ -171,6 +171,9 @@ pub struct V2Target {
     /// workspace's members declare heterogeneous Node.js selectors. `None`
     /// on single projects, uniform workspaces, and pure-JS packages.
     pub runtime_abi: Option<Arc<str>>,
+    /// The project that owns this package's link entry if the package has
+    /// install scripts, for a project that links into the global store.
+    pub script_scope: Option<Arc<str>>,
     /// The project that owns the package's link entry, when the project's
     /// tools write into it. `None` for a package whose entry every project
     /// with the same graph links to.
@@ -1102,40 +1105,47 @@ enum PeerContextMode {
     TrustTargets,
 }
 
-/// Keep `runtime_abi` only on scriptable/native targets so pure-JS packages
-/// continue sharing a single virtual-store entry even in heterogeneous-Node
-/// workspaces. Runs only when at least one target carries `runtime_abi`, so
-/// single projects and uniform workspaces perform zero extra checks.
-fn filter_runtime_abi_to_scriptable_targets(targets: &mut [V2Target], store: &Store) {
-    if !targets.iter().any(|t| t.runtime_abi.is_some()) {
-        return;
-    }
+/// Give scriptable/native targets their `runtime_abi` and `script_scope`, and
+/// take both off all others, so pure-JS packages continue sharing a single
+/// virtual-store entry. Runs only when at least one target carries either, so
+/// uniform projects on a local store perform zero extra checks.
+///
+/// A script writes into the entry it runs in. In an entry the global store
+/// shares, its output would reach projects that run another Node version or
+/// that don't allow the script.
+fn scope_scriptable_targets(targets: &mut [V2Target], store: &Store, linker_mode: LinkerMode) {
     for target in targets {
-        if target.runtime_abi.is_none() {
+        let script_scope = target
+            .script_scope
+            .take()
+            .filter(|_| linker_mode != LinkerMode::Hoisted);
+        if target.runtime_abi.is_none() && script_scope.is_none() {
             continue;
         }
-        if target.known_no_lifecycle_scripts() {
+        if !may_have_lifecycle_scripts(target, store) {
             target.runtime_abi = None;
-            continue;
-        }
-        if target.target.materialization == Materialization::CasBacked {
-            let source_dir = target
-                .warm_object_hints
-                .as_ref()
-                .and_then(|h| h.source_dir.clone())
-                .or_else(|| store.paths().resolved_object_dir(&target.source_sri).ok());
-            if let Some(dir) = source_dir
-                && dir.is_dir()
-                && !v2_target_has_lifecycle_scripts(&dir)
-            {
-                target.runtime_abi = None;
-            }
-        } else if target.target.store_path.is_dir()
-            && !v2_target_has_lifecycle_scripts(&target.target.store_path)
+        } else if target.target.materialization == Materialization::CasBacked
+            && target.project_scope.is_none()
         {
-            target.runtime_abi = None;
+            target.project_scope = script_scope;
         }
     }
+}
+
+fn may_have_lifecycle_scripts(target: &V2Target, store: &Store) -> bool {
+    if target.known_no_lifecycle_scripts() {
+        return false;
+    }
+    let source_dir = if target.target.materialization == Materialization::CasBacked {
+        target
+            .warm_object_hints
+            .as_ref()
+            .and_then(|h| h.source_dir.clone())
+            .or_else(|| store.paths().resolved_object_dir(&target.source_sri).ok())
+    } else {
+        Some(target.target.store_path.clone())
+    };
+    source_dir.is_none_or(|dir| !dir.is_dir() || v2_target_has_lifecycle_scripts(&dir))
 }
 
 fn v2_target_has_lifecycle_scripts(source_dir: &Path) -> bool {
@@ -1192,7 +1202,7 @@ fn link_v2_prepare_inner(
         ensure_peer_context(&mut augmented_targets, store)?;
     }
     ensure_exact_edge_targets(&mut augmented_targets)?;
-    filter_runtime_abi_to_scriptable_targets(&mut augmented_targets, store);
+    scope_scriptable_targets(&mut augmented_targets, store, linker_mode);
     let platform = PlatformTuple::current();
     let linker_tag = match linker_mode {
         LinkerMode::Isolated => LinkerModeTag::Isolated,
@@ -1362,12 +1372,13 @@ pub fn link_v2_one_with_files_of(
     let source_is_built = source_package.join(BUILD_MARKER).is_file();
     let own_is_built = own_package.join(BUILD_MARKER).is_file();
     if target.target.patch_fingerprint.is_none()
-        && own_package.is_dir()
         && (own_is_built || !source_is_built)
+        && (own_package.is_dir() || !existing.is_unshared())
     {
         return link_v2_one(plan, target, store).map(|_| ());
     }
 
+    let _source_unchanged = store.acquire_build_entry_read_lock(&existing.digest_hex())?;
     let source_node_modules = store.paths().link_dir(existing).join("node_modules");
     let depends_on_own_name = target
         .target
@@ -2233,13 +2244,23 @@ fn link_v2_finalize_inner(
     )?;
 
     if is_global && !plan.defer_store_pruning {
-        project_store::settle_global_store_at_workspace_root(project_dir, &plan.virtual_store_root);
+        project_store::settle_global_store_at_workspace_root(
+            project_dir,
+            &plan.virtual_store_root,
+            plan.workspace_fallback_root.is_some(),
+        );
     }
 
     // Remove flat hoisted metadata when converging back to a virtual-store layout.
     flat_hoist::remove_hoisted_v2_state(project_dir)?;
 
-    if (is_global || plan.is_shared_workspace_store) && !plan.defer_store_pruning {
+    if (is_global || plan.is_shared_workspace_store)
+        && !plan.defer_store_pruning
+        && !flat_hoist::workspace_members_reference_shared_store(
+            project_dir,
+            &project_store::project_virtual_store_root(project_dir),
+        )
+    {
         let _ = project_store::prune_orphaned_local_store_entries(
             project_dir,
             &plan.virtual_store_root,
@@ -2755,6 +2776,10 @@ fn populate_global_link_entry(
         });
     }
 
+    debug_assert!(
+        !force_restage || post_stage.is_some(),
+        "an entry is restaged to run a hook on it"
+    );
     let object_dir = store.paths().object_dir(&v2t.source_sri)?;
     let deps = collect_dep_links(v2t, key_map)?;
 

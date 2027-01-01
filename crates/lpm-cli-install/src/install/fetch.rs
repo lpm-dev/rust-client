@@ -2171,6 +2171,9 @@ pub(super) async fn run_online_fetch_phase(
     let v2_targets_pre: Vec<lpm_linker::v2::V2Target> = if v2_mode
         && !serial_link
         && member_runtime_abi.is_none()
+        // Which packages get an entry of the project's own depends on their
+        // install scripts, which are known once they are fetched.
+        && virtual_store_mode != lpm_linker::VirtualStoreMode::Global
     {
         let scopes = super::linking::ProjectScopes::new(project_dir, &packages);
         let mut acc: Vec<lpm_linker::v2::V2Target> = Vec::with_capacity(link_targets.len());
@@ -2186,6 +2189,7 @@ pub(super) async fn run_online_fetch_phase(
                         peer_targets: p.peer_targets.clone(),
                         source_sri: sri.to_string(),
                         runtime_abi: None,
+                        script_scope: None,
                         project_scope: scopes.scope(&instance_id, lt)?,
                         project_scope_writes_beside_only: scopes
                             .writes_beside_only(&instance_id, lt),
@@ -2207,6 +2211,7 @@ pub(super) async fn run_online_fetch_phase(
                         peer_targets: p.peer_targets.clone(),
                         source_sri: local_source_sri_for_target(lt),
                         runtime_abi: None,
+                        script_scope: None,
                         project_scope: scopes.scope(&instance_id, lt)?,
                         project_scope_writes_beside_only: scopes
                             .writes_beside_only(&instance_id, lt),

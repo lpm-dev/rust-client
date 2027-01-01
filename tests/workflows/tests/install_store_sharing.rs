@@ -2565,8 +2565,8 @@ async fn global_virtual_store_shares_links_across_projects_runs_bins_and_hits_no
         entries.sort();
         assert_eq!(
             entries,
-            vec![".manifest.json".to_string(), "node_modules".to_string()],
-            "global mode {proj}/node_modules/.lpm must hold only its manifest and hidden fallback, got {entries:?}"
+            vec![".manifest.json", ".package-copies", "node_modules"],
+            "global mode {proj}/node_modules/.lpm must hold only its manifest, its id and its hidden fallback, got {entries:?}"
         );
     }
     assert!(
@@ -2608,9 +2608,10 @@ async fn global_virtual_store_shares_links_across_projects_runs_bins_and_hits_no
         .dir("proj-a")
         .join("node_modules/.bin")
         .join(bin_name);
+    let ran = std::process::Command::new(&bin_path).output().unwrap();
     assert!(
-        bin_path.exists(),
-        "bin shim must exist at {}",
+        ran.status.success() && !ran.stdout.is_empty(),
+        "{}: {ran:?}",
         bin_path.display()
     );
 }
@@ -2686,7 +2687,7 @@ async fn global_virtual_store_roundtrips_cleanly_between_local_global_isolated_a
     local_lpm_entries.sort();
     assert_eq!(
         local_lpm_entries,
-        vec![".manifest.json".to_string(), "node_modules".to_string()],
+        vec![".manifest.json", ".package-copies", "node_modules"],
         "switching local -> global must clean up old local package dirs and .store-id, got {local_lpm_entries:?}"
     );
 
@@ -3359,7 +3360,7 @@ async fn global_virtual_store_detects_missing_global_link_entry_and_relinks() {
         .join("node_modules/gc-pkg")
         .canonicalize()
         .unwrap();
-    // Delete `<home>/.lpm/store/v2/links/<key>` to simulate `lpm store gc`.
+    // Delete `<home>/.lpm/store/v2/links/<key>` as a cleanup of the store would.
     let link_entry_dir = pkg_dir.parent().unwrap().parent().unwrap().to_path_buf();
     std::fs::remove_dir_all(&link_entry_dir).unwrap();
 
@@ -3822,4 +3823,435 @@ async fn global_virtual_store_members_find_a_plugin_another_member_declares_as_i
             );
         }
     }
+}
+
+/// A workspace without dependencies at its root, and one member per entry of
+/// `members` with the dependencies given for it. `lpm` is the root's setting.
+fn workspace(lpm: &str, members: &[(&str, &str)]) -> TempProject {
+    let ws = TempProject::empty(&format!(
+        r#"{{"name":"ws","private":true,"workspaces":["packages/*"],"lpm":{lpm}}}"#
+    ));
+    for (name, dependencies) in members {
+        ws.write_file(
+            &format!("packages/{name}/package.json"),
+            &format!(
+                r#"{{"name":"{name}","version":"1.0.0","scripts":{{"esm":"node esm.mjs"}},"dependencies":{dependencies}}}"#
+            ),
+        );
+    }
+    ws
+}
+
+const SLOPPY_DEPENDENCIES: &str = r#"{"honest-parent":"1.0.0","sloppy":"1.0.0"}"#;
+
+fn lpm_in(project: &TempProject, folder: &str, registry: &MockRegistry, args: &[&str]) -> String {
+    let output = lpm_with_registry(project, &registry.url())
+        .current_dir(project.path().join(folder))
+        .args(args)
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{folder}$ lpm {args:?}: {text}");
+    text
+}
+
+fn links_into_global_store(project: &TempProject, package: &str) -> bool {
+    let links = project.home().join(".lpm/store/v2/links");
+    links.canonicalize().is_ok_and(|links| {
+        project
+            .path()
+            .join(package)
+            .canonicalize()
+            .unwrap()
+            .starts_with(links)
+    })
+}
+
+fn global_entries(project: &TempProject) -> Vec<String> {
+    std::fs::read_dir(project.home().join(".lpm/store/v2/links"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+fn remove_global_entry(project: &TempProject, package: &str) {
+    let links = project.home().join(".lpm/store/v2/links");
+    let entry = global_entries(project)
+        .into_iter()
+        .find(|entry| entry.starts_with(&format!("{package}@")))
+        .unwrap();
+    std::fs::remove_dir_all(links.join(entry)).unwrap();
+}
+
+#[tokio::test]
+async fn a_workspace_install_follows_the_virtual_store_flag_every_time_it_changes() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let linked = "packages/app/node_modules/sloppy";
+
+    let unset = workspace("{}", &[("app", SLOPPY_DEPENDENCIES)]);
+    lpm_in(
+        &unset,
+        ".",
+        &registry,
+        &["install", "--virtual-store=global"],
+    );
+    assert!(links_into_global_store(&unset, linked), "a first install");
+
+    let declared = workspace(
+        r#"{"virtualStore":"global"}"#,
+        &[("app", SLOPPY_DEPENDENCIES)],
+    );
+    for (args, global) in [
+        (&["install"][..], true),
+        (&["install", "--virtual-store=local"], false),
+        (&["install"], true),
+        (&["install", "--virtual-store=local", "--force"], false),
+        (&["install", "--virtual-store=global"], true),
+    ] {
+        lpm_in(&declared, ".", &registry, args);
+        assert_eq!(
+            links_into_global_store(&declared, linked),
+            global,
+            "after {args:?}"
+        );
+        assert_eq!(
+            loads(&declared.path().join("packages/app"), "honest-parent"),
+            "1",
+            "after {args:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn moving_only_a_workspace_root_to_the_global_store_keeps_its_members_packages() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    for args in [
+        &["install", "--no-recursive", "--virtual-store=global"][..],
+        &[
+            "install",
+            "-w",
+            "honest-parent@1.0.0",
+            "--virtual-store=global",
+        ],
+    ] {
+        let ws = workspace("{}", &[("app", SLOPPY_DEPENDENCIES)]);
+        let app = ws.path().join("packages/app");
+        lpm_in(&ws, ".", &registry, &["install"]);
+        assert_eq!(loads(&app, "sloppy"), "found-undeclared");
+
+        lpm_in(&ws, ".", &registry, args);
+        assert_eq!(loads(&app, "sloppy"), "found-undeclared", "after {args:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_install_restores_a_transitive_package_missing_from_the_global_store() {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "leaf", "version": "1.0.0" }),
+            &[("index.js", b"module.exports = 'leaf';\n")],
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "top", "version": "1.0.0", "dependencies": { "leaf": "1.0.0" } }),
+            &[("index.js", b"module.exports = require('leaf');\n")],
+        )
+        .await;
+    let single = TempProject::empty(
+        r#"{"name":"single","version":"1.0.0","lpm":{"virtualStore":"global"},"dependencies":{"top":"1.0.0"}}"#,
+    );
+    let ws = workspace(
+        r#"{"virtualStore":"global"}"#,
+        &[("app", r#"{"top":"1.0.0"}"#)],
+    );
+    for (project, folder) in [(&single, "."), (&ws, "packages/app")] {
+        lpm_in(project, ".", &registry, &["install"]);
+        let again = lpm_in(project, ".", &registry, &["install", "--json"]);
+        assert!(again.contains(r#""up_to_date": true"#), "{again}");
+
+        remove_global_entry(project, "leaf");
+        lpm_in(project, ".", &registry, &["install"]);
+        assert_eq!(
+            loads(&project.path().join(folder), "top"),
+            "leaf",
+            "{folder}"
+        );
+        let again = lpm_in(project, ".", &registry, &["install", "--json"]);
+        assert!(again.contains(r#""up_to_date": true"#), "{again}");
+    }
+}
+
+#[tokio::test]
+async fn cache_prune_for_one_workspace_keeps_what_its_members_link_to() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let ws = workspace(
+        r#"{"virtualStore":"global"}"#,
+        &[("app", SLOPPY_DEPENDENCIES)],
+    );
+    let app = ws.path().join("packages/app");
+    lpm_in(&ws, ".", &registry, &["install"]);
+    for named in [ws.path(), app.as_path()] {
+        let named = named.to_str().unwrap();
+        lpm_in(
+            &ws,
+            ".",
+            &registry,
+            &["cache", "prune", "--project", named, "--apply"],
+        );
+        assert_eq!(loads(&app, "honest-parent"), "1", "--project {named}");
+    }
+}
+
+#[tokio::test]
+async fn cache_prune_removes_an_entry_an_interrupted_install_left_without_its_dependency() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    for (project, dependency) in [("abandoned", "honest-parent"), ("kept", "sloppy")] {
+        neighbours.write(
+            project,
+            "package.json",
+            &format!(
+                r#"{{"name":"{project}","version":"1.0.0","lpm":{{"virtualStore":"global"}},"dependencies":{{"{dependency}":"1.0.0"}}}}"#
+            ),
+        );
+        run_lpm(&neighbours, project, &registry, &["install"]);
+    }
+    remove_global_entry(&neighbours.holder, "undeclared-dep");
+    std::fs::remove_dir_all(neighbours.dir("abandoned")).unwrap();
+
+    run_lpm(
+        &neighbours,
+        "kept",
+        &registry,
+        &["cache", "prune", "--apply"],
+    );
+    let entries = global_entries(&neighbours.holder);
+    assert!(
+        entries.iter().any(|entry| entry.starts_with("sloppy@")),
+        "{entries:?}"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry.starts_with("honest-parent@")),
+        "{entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn deployed_commands_run_after_the_output_moves_whatever_the_configured_store() {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "tool", "version": "1.0.0", "bin": { "tool": "bin.js" } }),
+            &[("bin.js", b"#!/usr/bin/env node\nconsole.log('tool-ran');\n")],
+        )
+        .await;
+    let ws = workspace("{}", &[("app", r#"{"tool":"1.0.0"}"#)]);
+    let out = tempfile::tempdir().unwrap();
+    let built = out.path().join("built");
+    let output = lpm_with_registry(&ws, &registry.url())
+        .env("LPM_VIRTUAL_STORE", "global")
+        .args(["deploy", built.to_str().unwrap(), "--filter", "app"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let moved = out.path().join("moved");
+    std::fs::rename(&built, &moved).unwrap();
+
+    let shim = if cfg!(windows) { "tool.cmd" } else { "tool" };
+    let ran = std::process::Command::new(moved.join("node_modules/.bin").join(shim))
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&ran.stdout).contains("tool-ran"),
+        "{ran:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_member_install_leaves_a_pnpm_workspace_root_as_it_was() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let ws = workspace(
+        r#"{"virtualStore":"global"}"#,
+        &[("app", SLOPPY_DEPENDENCIES)],
+    );
+    let pnpm_state = "layoutVersion: 5\nvirtualStoreDir: .pnpm\n";
+    ws.write_file("node_modules/.pnpm/lock.yaml", "");
+    ws.write_file("node_modules/.modules.yaml", pnpm_state);
+    lpm_in(&ws, "packages/app", &registry, &["install"]);
+    assert_eq!(ws.read_file("node_modules/.modules.yaml"), pnpm_state);
+    assert_eq!(loads(&ws.path().join("packages/app"), "honest-parent"), "1");
+}
+
+#[tokio::test]
+async fn a_removed_dependency_leaves_the_fallback_of_a_root_that_was_never_installed() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    for step in ["uninstall", "reinstall", "filtered"] {
+        let ws = workspace(
+            r#"{"virtualStore":"global"}"#,
+            &[("app", SLOPPY_DEPENDENCIES)],
+        );
+        lpm_in(&ws, "packages/app", &registry, &["install"]);
+        let fallback = ws.path().join("node_modules/.lpm/node_modules");
+        assert!(fallback.join("honest-parent").exists(), "{step}");
+
+        if step == "uninstall" {
+            lpm_in(
+                &ws,
+                "packages/app",
+                &registry,
+                &["uninstall", "honest-parent"],
+            );
+        } else {
+            let manifest = ws.read_file("packages/app/package.json");
+            ws.write_file(
+                "packages/app/package.json",
+                &manifest.replace(r#""honest-parent":"1.0.0","#, ""),
+            );
+            if step == "reinstall" {
+                lpm_in(&ws, "packages/app", &registry, &["install"]);
+            } else {
+                lpm_in(&ws, ".", &registry, &["install", "--filter", "app"]);
+            }
+        }
+        assert!(
+            fallback.join("honest-parent").symlink_metadata().is_err(),
+            "{step}"
+        );
+        assert!(fallback.join("sloppy").exists(), "{step}");
+        assert!(
+            !ws.file_exists("packages/app/node_modules/.lpm/node_modules"),
+            "{step}: members share the fallback at the root"
+        );
+    }
+}
+
+#[tokio::test]
+async fn packages_import_undeclared_dependencies_when_node_path_already_names_the_fallback() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let project = sloppy_project();
+    install_global(&project, &registry, &[]);
+    let output = lpm_with_registry(&project, &registry.url())
+        .env(
+            "NODE_PATH",
+            project
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("node_modules/.lpm/node_modules"),
+        )
+        .args(["run", "esm"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("esm:found-undeclared"),
+        "{output:?}"
+    );
+}
+
+/// `native` loads what its install script wrote, and `uses-native` loads that.
+async fn mount_native_package(registry: &MockRegistry) {
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "native",
+                "version": "1.0.0",
+                "scripts": {
+                    "postinstall": "node -e \"const fs = require('fs'); if (fs.existsSync(process.env.INIT_CWD + '/fail-build')) process.exit(7); fs.writeFileSync('built.txt', 'built')\""
+                }
+            }),
+            &[(
+                "index.js",
+                b"const fs = require('fs');\nconst file = __dirname + '/built.txt';\nmodule.exports = fs.existsSync(file) ? 'built' : 'unbuilt';\n",
+            )],
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "uses-native", "version": "1.0.0", "dependencies": { "native": "1.0.0" } }),
+            &[("index.js", b"module.exports = 'uses ' + require('native');\n")],
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "plain", "version": "1.0.0" }),
+            &[("index.js", b"module.exports = 'plain';\n")],
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn what_an_install_script_builds_stays_in_the_project_that_ran_it() {
+    let registry = MockRegistry::start().await;
+    mount_native_package(&registry).await;
+    let neighbours = Neighbours::new();
+    for project in ["builder", "refuser"] {
+        neighbours.write(
+            project,
+            "package.json",
+            &format!(
+                r#"{{"name":"{project}","version":"1.0.0","lpm":{{"virtualStore":"global"}},"dependencies":{{"plain":"1.0.0","uses-native":"1.0.0"}}}}"#
+            ),
+        );
+    }
+    let (builder, refuser) = (neighbours.dir("builder"), neighbours.dir("refuser"));
+    write_signed_unlock_for(&neighbours.holder, &builder, &["scripts-allow"]);
+    let refuse = &["install", "--policy=deny"][..];
+    let build = &["install", "--policy=allow"][..];
+    for (project, args) in [
+        ("refuser", refuse),
+        ("builder", build),
+        ("refuser", refuse),
+        ("refuser", &["install", "--policy=deny", "--force"]),
+    ] {
+        run_lpm(&neighbours, project, &registry, args);
+    }
+    assert_eq!(loads(&builder, "uses-native"), "uses built");
+    assert_eq!(
+        loads(&refuser, "uses-native"),
+        "uses unbuilt",
+        "a project that denies scripts must not load what one built elsewhere"
+    );
+    let shared = |project: &Path| project.join("node_modules/plain").canonicalize().unwrap();
+    assert_eq!(
+        shared(&builder),
+        shared(&refuser),
+        "packages without scripts are still shared"
+    );
+}
+
+#[tokio::test]
+async fn a_build_survives_a_reinstall_that_checks_whole_package_trees() {
+    let registry = MockRegistry::start().await;
+    mount_native_package(&registry).await;
+    let project = TempProject::empty(
+        r#"{"name":"app","version":"1.0.0","lpm":{"virtualStore":"global"},"dependencies":{"native":"1.0.0"}}"#,
+    );
+    write_signed_unlock_for(&project, project.path(), &["scripts-allow"]);
+    std::fs::create_dir_all(project.home().join(".lpm")).unwrap();
+    let config = project.home().join(".lpm/config.toml");
+    let existing = std::fs::read_to_string(&config).unwrap_or_default();
+    std::fs::write(&config, format!("integrity = \"tree\"\n{existing}")).unwrap();
+    lpm_in(&project, ".", &registry, &["install", "--policy=allow"]);
+    assert_eq!(loads(project.path(), "native"), "built");
+
+    // Nothing of the record an install answers "Up to date" from.
+    std::fs::remove_dir_all(project.path().join(".lpm")).unwrap();
+    lpm_in(&project, ".", &registry, &["install", "--policy=deny"]);
+    assert_eq!(loads(project.path(), "native"), "built");
 }

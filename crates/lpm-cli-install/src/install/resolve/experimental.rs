@@ -656,6 +656,7 @@ pub(in crate::install) async fn run(
     let v2_event_plan = match store_v2_handle.as_ref() {
         Some(store_v2)
             if current_patches.is_empty()
+                && !crate::install::linking::links_into_global_store(project_dir)?
                 && stored_integrities_known(&install_packages, &link_targets) =>
         {
             let v2_targets_start = Instant::now();

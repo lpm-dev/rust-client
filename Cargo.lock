@@ -3788,6 +3788,7 @@ dependencies = [
  "lpm-global",
  "lpm-sandbox",
  "lpm-store",
+ "lpm-workspace",
  "rand 0.10.5",
  "serde",
  "serde_json",

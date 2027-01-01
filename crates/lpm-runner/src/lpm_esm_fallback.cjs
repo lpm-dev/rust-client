@@ -5,13 +5,16 @@
 // imports something it doesn't declare can't reach the project's hidden
 // fallback. This retries such an import from inside the project's
 // node_modules/.lpm, where the local virtual store would have put the package.
+// NODE_PATH names the fallback, whether this or an outer LPM command, a command
+// shim or the user put it there.
 const moduleApi = require("module");
 const path = require("path");
 const { pathToFileURL } = require("url");
 
-const fallbackParents = (process.env.LPM_INTERNAL_INJECTED_NODE_PATH || "")
+const hiddenFallback = path.join(path.sep, "node_modules", ".lpm", "node_modules");
+const fallbackParents = (process.env.NODE_PATH || "")
   .split(path.delimiter)
-  .filter(Boolean)
+  .filter((dir) => path.normalize(dir).endsWith(hiddenFallback))
   .map((hidden) => pathToFileURL(path.join(path.dirname(hidden), "fallback.mjs")).href);
 
 function isUndeclaredImport(specifier, parentURL, error) {
@@ -62,7 +65,8 @@ if (fallbackParents.length > 0) {
           throw error;
         }
       }`;
-    moduleApi.register(`data:text/javascript,${encodeURIComponent(hooks)}`, {
+    // Early versions take the options only after a parent URL.
+    moduleApi.register(`data:text/javascript,${encodeURIComponent(hooks)}`, "data:", {
       data: fallbackParents,
     });
   }
