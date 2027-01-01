@@ -2024,6 +2024,17 @@ fn shell_quote(value: &str) -> String {
     quoted
 }
 
+/// The hidden fallback a global-mode member shares at its workspace root.
+fn workspace_hidden_fallback(project_dir: &Path) -> Option<PathBuf> {
+    super::ProjectOwnershipManifest::read_from(project_dir)
+        .filter(|manifest| manifest.is_global_virtual_store() && !manifest.strict_hoist)?;
+    let location = lpm_workspace::find_workspace_location(project_dir)
+        .ok()
+        .flatten()
+        .filter(|location| location.undeclared_project.is_none())?;
+    Some(super::project_hidden_node_modules_dir(&location.root)).filter(|hidden| hidden.is_dir())
+}
+
 /// Refreshes `.bin/` shims ONLY for the direct dependencies listed in
 /// `rebuilt_packages` (`(root_link_name, pkg_dir)`), reusing the linker's real
 /// bin-shim emitter (including `NODE_PATH` wrappers on shared workspace stores
@@ -2163,6 +2174,7 @@ pub fn reconcile_rebuilt_package_bins(
                         )
                     })
                     .filter(|hidden| hidden.is_dir())
+                    .or_else(|| workspace_hidden_fallback(project_dir))
             } else {
                 None
             };

@@ -1612,6 +1612,59 @@ pub fn resolve_effective_strict_hoist_for_project(project_dir: &Path) -> bool {
     resolve_effective_strict_hoist_from_bytes(None, &pkg_content, &cfg, project_dir)
 }
 
+/// The workspace root's `node_modules/.lpm` when a global-mode importer shares
+/// the hidden fallback there, as importers do in local mode: the root links
+/// into the global store too, and neither is strict. A tool one member declares
+/// is then found from another.
+///
+/// Reads the command's linker overrides, which only the installing task has, so
+/// call it before handing work to a blocking thread.
+pub fn workspace_global_fallback_root(
+    project_dir: &Path,
+    linker_mode: LinkerMode,
+    virtual_store_mode: VirtualStoreMode,
+    strict_hoist: bool,
+    cfg: &GlobalConfig,
+) -> Option<std::path::PathBuf> {
+    if virtual_store_mode != VirtualStoreMode::Global
+        || linker_mode != LinkerMode::Linked
+        || strict_hoist
+    {
+        return None;
+    }
+    let root_and_package = if let Some((_, Some(workspace))) =
+        crate::workspace_discovery_cache::active_workspace_linker_context(project_dir)
+    {
+        Some((workspace.root.clone(), workspace.root_package.clone()))
+    } else {
+        lpm_workspace::find_workspace_location_with_package(project_dir)
+            .ok()
+            .flatten()
+            .filter(|(location, _)| location.undeclared_project.is_none())
+            .map(|(location, package)| (location.root, package))
+    };
+    let (root, package) = root_and_package?;
+    let linker = resolve_effective_linker(current_linker_override(), &package, cfg, &root)
+        .unwrap_or(LinkerMode::Linked);
+    let root_is_global = resolve_effective_virtual_store_for_linker(
+        linker,
+        current_virtual_store_override(),
+        Some(&package),
+        cfg,
+        &root,
+    )
+    .is_ok_and(|mode| mode == VirtualStoreMode::Global);
+    let root_is_strict = resolve_effective_strict_hoist_for_linker(
+        linker,
+        current_strict_hoist_override(),
+        Some(&package),
+        cfg,
+        &root,
+    );
+    (root_is_global && linker == LinkerMode::Linked && !root_is_strict)
+        .then(|| lpm_linker::v2::project_virtual_store_root(&root))
+}
+
 /// Whether `project_dir` is a workspace member whose effective `strict_hoist`
 /// differs from its owning workspace root's effective `strict_hoist`.
 /// Such members must use their own isolated `<member>/node_modules/.lpm/`
@@ -1893,7 +1946,16 @@ pub fn configure_link_plan_for_project(
     )
     .map_err(lpm_common::LpmError::Config)?;
     if virtual_store_mode == VirtualStoreMode::Global {
-        plan = plan.with_virtual_store_mode(VirtualStoreMode::Global, store);
+        let fallback_root = workspace_global_fallback_root(
+            project_dir,
+            plan.linker_mode,
+            virtual_store_mode,
+            strict_hoist,
+            &cfg,
+        );
+        plan = plan
+            .with_virtual_store_mode(VirtualStoreMode::Global, store)
+            .with_workspace_fallback(fallback_root);
     }
     if plan.linker_mode == LinkerMode::Hoisted {
         let reserved_slots =

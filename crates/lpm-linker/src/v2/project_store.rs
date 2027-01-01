@@ -1441,9 +1441,10 @@ pub(super) fn sync_modules_yaml(
     })
 }
 
-/// Name `global_store` at the workspace root of a member installed on its own,
-/// which no workspace-wide install follows up on.
-pub(super) fn publish_global_store_at_workspace_root(project_dir: &Path, global_store: &Path) {
+/// Name `global_store` at the workspace root, and settle the hidden fallback
+/// there, after a member was installed on its own, which no workspace-wide
+/// install follows up on.
+pub(super) fn settle_global_store_at_workspace_root(project_dir: &Path, global_store: &Path) {
     let Ok(Some(location)) = lpm_workspace::find_workspace_location(project_dir) else {
         return;
     };
@@ -1456,6 +1457,13 @@ pub(super) fn publish_global_store_at_workspace_root(project_dir: &Path, global_
         .and_then(|_| sync_modules_yaml(&location.root, Some(global_store)))
     {
         tracing::warn!("failed to update the workspace root .modules.yaml: {error}");
+    }
+    if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(&location.root) {
+        let member_dirs: Vec<PathBuf> = workspace.members.into_iter().map(|m| m.path).collect();
+        if let Err(error) = reconcile_global_workspace_hidden_fallback(&location.root, &member_dirs)
+        {
+            tracing::warn!("failed to update the workspace's hidden fallback: {error}");
+        }
     }
 }
 
@@ -3368,8 +3376,8 @@ pub(super) fn write_hidden_fallback_entries_for_store(
 }
 
 /// Like [`reconcile_hidden_fallback_node_modules`], for packages that live in
-/// the machine-global store: the fallback stays in the project, because which
-/// undeclared packages it offers depends on the project.
+/// the machine-global store: the fallback stays in the project or workspace,
+/// because which undeclared packages it offers depends on that.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reconcile_global_hidden_fallback(
     project_dir: &Path,
@@ -3377,6 +3385,7 @@ pub(super) fn reconcile_global_hidden_fallback(
     targets: &[Arc<V2Target>],
     key_map: &KeyMap,
     strict_hoist: bool,
+    workspace_fallback_root: Option<&Path>,
     observed_no_optional_peers: Option<&HashSet<String>>,
     observed_optional_peer_names: Option<&HashMap<String, Vec<String>>>,
     use_cached_manifest_hints: bool,
@@ -3384,6 +3393,12 @@ pub(super) fn reconcile_global_hidden_fallback(
     if strict_hoist {
         remove_hidden_fallback(project_dir)?;
         return Ok(0);
+    }
+    let own_store = project_virtual_store_root(project_dir);
+    let is_shared = workspace_fallback_root.is_some();
+    let fallback_store = workspace_fallback_root.unwrap_or(&own_store);
+    if !lpm_workspace::is_same_directory(fallback_store, &own_store) {
+        remove_hidden_fallback(project_dir)?;
     }
     let entries: Vec<(String, PathBuf, PathBuf)> = collect_hidden_fallback_entries(
         global_store_root,
@@ -3396,11 +3411,18 @@ pub(super) fn reconcile_global_hidden_fallback(
     .into_iter()
     .map(|(name, _, abs_target)| (name, abs_target.clone(), abs_target))
     .collect();
-    let local_store = project_virtual_store_root(project_dir);
-    if local_store.symlink_metadata().is_ok() {
-        ensure_real_dir(&local_store, "project virtual store")?;
+    for dir in fallback_store.parent().into_iter().chain([fallback_store]) {
+        if dir.symlink_metadata().is_ok() {
+            ensure_real_dir(dir, "virtual store holding the hidden fallback")?;
+        }
     }
-    write_hidden_fallback_entries_for_store(&local_store, &entries, true, true)
+    static WORKSPACE_FALLBACK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = is_shared.then(|| {
+        WORKSPACE_FALLBACK_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
+    write_hidden_fallback_entries_for_store(fallback_store, &entries, !is_shared, !is_shared)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4205,10 +4227,79 @@ pub fn reconcile_global_hidden_fallback_from_manifest(project_dir: &Path) -> Res
     if manifest.strict_hoist {
         return remove_hidden_fallback(project_dir);
     }
+    if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir)
+        && ProjectOwnershipManifest::read_from(&workspace.root)
+            .is_some_and(|root| root.is_global_virtual_store() && !root.strict_hoist)
+    {
+        let member_dirs: Vec<PathBuf> = workspace.members.into_iter().map(|m| m.path).collect();
+        return reconcile_global_workspace_hidden_fallback(&workspace.root, &member_dirs);
+    }
     let Some(store_root) = manifest.resolve_virtual_store_root(project_dir) else {
         return Ok(());
     };
     reconcile_hidden_fallback_from_manifest(project_dir, &manifest, &store_root)
+}
+
+/// Rebuild the hidden fallback at a workspace root whose importers link into
+/// the global store, from the packages all of them use. Does nothing when the
+/// root keeps a store of its own, and leaves out importers that are strict.
+pub fn reconcile_global_workspace_hidden_fallback(
+    workspace_root: &Path,
+    member_dirs: &[PathBuf],
+) -> Result<(), LpmError> {
+    let root_manifest = ProjectOwnershipManifest::read_from(workspace_root);
+    if let Some(root) = root_manifest.as_ref() {
+        if !root.is_global_virtual_store() {
+            return Ok(());
+        }
+        if root.strict_hoist {
+            return remove_hidden_fallback(workspace_root);
+        }
+    }
+    let mut store_root: Option<PathBuf> = None;
+    let mut tiers: BTreeMap<String, u8> = BTreeMap::new();
+    let mut may_prune = true;
+    let importers = std::iter::once((workspace_root, root_manifest)).chain(
+        member_dirs
+            .iter()
+            .filter(|dir| !lpm_workspace::is_same_directory(dir, workspace_root))
+            .map(|dir| (dir.as_path(), ProjectOwnershipManifest::read_from(dir))),
+    );
+    for (dir, manifest) in importers {
+        let Some(manifest) = manifest else {
+            may_prune &= dir.join("node_modules").symlink_metadata().is_err();
+            continue;
+        };
+        if !manifest.is_global_virtual_store() || manifest.strict_hoist {
+            continue;
+        }
+        let Some(store) = manifest.resolve_virtual_store_root(dir) else {
+            continue;
+        };
+        if store_root.get_or_insert_with(|| store.clone()) != &store {
+            continue;
+        }
+        let node_modules = dir.join("node_modules");
+        let direct_tier = if dir == workspace_root { 2 } else { 1 };
+        for entry in &manifest.root_entries {
+            if let Some(key) = global_root_link_key_dir(&node_modules, entry, &store) {
+                let tier = tiers.entry(key).or_default();
+                *tier = (*tier).max(direct_tier);
+            }
+        }
+        for key in &manifest.store_keys {
+            tiers.entry(key.clone()).or_default();
+        }
+    }
+    let Some(store_root) = store_root else {
+        return Ok(());
+    };
+    let entries = hidden_fallback_entries_for_keys(&store_root, &tiers, true);
+    let hidden_nm = project_hidden_node_modules_dir(workspace_root);
+    if !entries.is_empty() || hidden_nm.symlink_metadata().is_ok() {
+        write_hidden_fallback_entries(&hidden_nm, &entries, may_prune, true)?;
+    }
+    Ok(())
 }
 
 fn remove_hidden_fallback(project_dir: &Path) -> Result<(), LpmError> {
@@ -4229,26 +4320,45 @@ fn reconcile_hidden_fallback_from_manifest(
     let is_global = manifest.is_global_virtual_store();
     let hidden_nm = project_hidden_node_modules_dir(project_dir);
     let nm_dir = project_dir.join("node_modules");
-    let direct_keys: HashSet<String> = manifest
-        .root_entries
+    let mut tiers: BTreeMap<String, u8> = manifest
+        .store_keys
         .iter()
-        .filter_map(|entry| {
-            if is_global {
-                global_root_link_key_dir(&nm_dir, entry, store_root)
-            } else {
-                extract_root_link_key_dir(&nm_dir, entry)
-            }
-        })
+        .map(|key| (key.clone(), 0))
         .collect();
-    struct IsolatedFallbackCandidate {
-        is_direct: bool,
+    for entry in &manifest.root_entries {
+        let key = if is_global {
+            global_root_link_key_dir(&nm_dir, entry, store_root)
+        } else {
+            extract_root_link_key_dir(&nm_dir, entry)
+        };
+        if let Some(tier) = key.and_then(|key| tiers.get_mut(&key)) {
+            *tier = 1;
+        }
+    }
+    let entries = hidden_fallback_entries_for_keys(store_root, &tiers, is_global);
+    if !entries.is_empty() || hidden_nm.symlink_metadata().is_ok() {
+        let _ = write_hidden_fallback_entries(&hidden_nm, &entries, true, true)?;
+    }
+    Ok(())
+}
+
+/// The link each package name gets in a hidden fallback that offers the
+/// entries of `store_root` named by `tiers`. Of two entries of one package, the
+/// higher tier wins, then the higher version, then the smaller key.
+fn hidden_fallback_entries_for_keys(
+    store_root: &Path,
+    tiers: &BTreeMap<String, u8>,
+    is_global: bool,
+) -> Vec<(String, PathBuf, PathBuf)> {
+    struct FallbackCandidate {
+        tier: u8,
         version: String,
         key_dir: String,
         pkg_name: String,
     }
-    let mut winners: BTreeMap<String, IsolatedFallbackCandidate> = BTreeMap::new();
+    let mut winners: BTreeMap<String, FallbackCandidate> = BTreeMap::new();
     let mut excluded_optional_peers: HashSet<String> = HashSet::new();
-    for key_dir in &manifest.store_keys {
+    for (key_dir, &tier) in tiers {
         if !is_safe_store_key_dir_name(key_dir) {
             continue;
         }
@@ -4269,13 +4379,12 @@ fn reconcile_hidden_fallback_from_manifest(
             &present_deps,
             &mut excluded_optional_peers,
         );
-        let is_direct = direct_keys.contains(key_dir);
         let slot = hidden_fallback_slot_key(&meta.name).into_owned();
         let replace = match winners.get(&slot) {
             None => true,
             Some(current) => {
-                if is_direct != current.is_direct {
-                    is_direct
+                if tier != current.tier {
+                    tier > current.tier
                 } else {
                     let cmp_ver = match (
                         lpm_semver::Version::parse(&meta.version),
@@ -4295,8 +4404,8 @@ fn reconcile_hidden_fallback_from_manifest(
         if replace {
             winners.insert(
                 slot,
-                IsolatedFallbackCandidate {
-                    is_direct,
+                FallbackCandidate {
+                    tier,
                     version: meta.version,
                     key_dir: key_dir.clone(),
                     pkg_name: meta.name,
@@ -4304,7 +4413,7 @@ fn reconcile_hidden_fallback_from_manifest(
             );
         }
     }
-    let entries: Vec<(String, PathBuf, PathBuf)> = winners
+    winners
         .into_values()
         .filter(|winner| {
             !excluded_optional_peers.contains(hidden_fallback_slot_key(&winner.pkg_name).as_ref())
@@ -4327,11 +4436,7 @@ fn reconcile_hidden_fallback_from_manifest(
             rel_target.push(&winner.pkg_name);
             (winner.pkg_name, rel_target, abs_target)
         })
-        .collect();
-    if !entries.is_empty() || hidden_nm.symlink_metadata().is_ok() {
-        let _ = write_hidden_fallback_entries(&hidden_nm, &entries, true, true)?;
-    }
-    Ok(())
+        .collect()
 }
 
 /// Record optional `peerDependencies` declared by `pkg_dir/package.json` that

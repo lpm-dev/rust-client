@@ -110,7 +110,8 @@ pub use self::project_store::{
     project_manifest_path, project_virtual_store_root, prune_orphaned_local_store_entries,
     prune_removed_packages_from_project_store, prune_shared_workspace_virtual_store,
     prune_shared_workspace_virtual_store_with_scan, read_virtual_store_id,
-    reconcile_global_hidden_fallback_from_manifest, reconcile_shared_workspace_hidden_fallback,
+    reconcile_global_hidden_fallback_from_manifest, reconcile_global_workspace_hidden_fallback,
+    reconcile_shared_workspace_hidden_fallback,
     reconcile_shared_workspace_hidden_fallback_with_cache,
     reconcile_shared_workspace_hidden_fallback_with_scan, reconcile_shared_workspace_virtual_store,
     resolve_installed_virtual_store_root, resolve_virtual_store_root,
@@ -226,6 +227,9 @@ pub struct LinkPlanV2 {
     /// Virtual store placement (`Local` = `node_modules/.lpm/`, `Global` =
     /// `<LPM_HOME>/store/v2/links/`).
     pub virtual_store_mode: VirtualStoreMode,
+    /// In global mode, the workspace root's `node_modules/.lpm` when this
+    /// importer shares the hidden fallback there, as importers do in local mode.
+    pub workspace_fallback_root: Option<PathBuf>,
     /// True when `virtual_store_root` is shared across workspace members.
     pub is_shared_workspace_store: bool,
     /// Targets after [`ensure_peer_context`] resolved any missing
@@ -337,6 +341,13 @@ impl LinkPlanV2 {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.virtual_store_ready_fast = std::sync::OnceLock::new();
+        self
+    }
+
+    /// Offer a global-mode importer's packages through the hidden fallback in
+    /// `root_store`, the workspace root's `node_modules/.lpm`.
+    pub fn with_workspace_fallback(mut self, root_store: Option<PathBuf>) -> Self {
+        self.workspace_fallback_root = root_store;
         self
     }
 
@@ -547,7 +558,10 @@ impl LinkPlanV2 {
     fn hidden_node_path_for_bins(&self) -> Option<PathBuf> {
         (self.linker_mode == LinkerMode::Linked && !self.strict_hoist).then(|| {
             if self.virtual_store_mode == VirtualStoreMode::Global {
-                project_store::project_hidden_node_modules_dir(&self.project_dir)
+                self.workspace_fallback_root.as_ref().map_or_else(
+                    || project_store::project_hidden_node_modules_dir(&self.project_dir),
+                    |root| root.join(PROJECT_HIDDEN_NODE_MODULES),
+                )
             } else {
                 self.virtual_store_root.join(PROJECT_HIDDEN_NODE_MODULES)
             }
@@ -555,8 +569,9 @@ impl LinkPlanV2 {
     }
 
     /// Reconcile the hidden fallback of a project that shares it with no other
-    /// importer. In global mode the fallback stays in the project, so the
-    /// links are replaced and pruned at once: no package there can go missing.
+    /// importer. A global-mode importer that does share one only adds to it:
+    /// [`reconcile_global_workspace_hidden_fallback`] settles it once every
+    /// importer has recorded its packages.
     fn reconcile_own_hidden_fallback(
         &self,
         targets: &[Arc<V2Target>],
@@ -572,6 +587,7 @@ impl LinkPlanV2 {
                 targets,
                 &self.key_map,
                 self.strict_hoist || self.linker_mode != LinkerMode::Linked,
+                self.workspace_fallback_root.as_deref(),
                 observed_no_optional_peers,
                 observed_optional_peer_names,
                 use_cached_manifest_hints,
@@ -1228,6 +1244,7 @@ fn link_v2_prepare_inner(
         project_dir: project_dir.to_path_buf(),
         virtual_store_root,
         virtual_store_mode: VirtualStoreMode::Local,
+        workspace_fallback_root: None,
         is_shared_workspace_store,
         augmented_targets,
         key_map,
@@ -2204,12 +2221,6 @@ fn link_v2_finalize_inner(
         project_dir,
         is_global.then_some(plan.virtual_store_root.as_path()),
     )?;
-    if is_global && !plan.defer_store_pruning {
-        project_store::publish_global_store_at_workspace_root(
-            project_dir,
-            &plan.virtual_store_root,
-        );
-    }
     project_store::write_project_ownership_manifest(
         project_dir,
         &plan.virtual_store_root,
@@ -2220,6 +2231,10 @@ fn link_v2_finalize_inner(
         plan.strict_hoist,
         &emitted_bins,
     )?;
+
+    if is_global && !plan.defer_store_pruning {
+        project_store::settle_global_store_at_workspace_root(project_dir, &plan.virtual_store_root);
+    }
 
     // Remove flat hoisted metadata when converging back to a virtual-store layout.
     flat_hoist::remove_hoisted_v2_state(project_dir)?;

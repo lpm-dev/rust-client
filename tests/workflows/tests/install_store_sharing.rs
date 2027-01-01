@@ -2849,15 +2849,21 @@ async fn global_virtual_store_works_for_workspaces_and_invalidates_sync_noop_on_
         .unwrap();
     assert!(a_dep.starts_with(&global_links_root));
     assert_eq!(a_dep, b_dep);
+    assert_eq!(
+        ws.path()
+            .join("node_modules/.lpm/node_modules/ws-dep")
+            .canonicalize()
+            .unwrap(),
+        a_dep,
+        "members must share the workspace root's hidden fallback, as in local mode"
+    );
     for member in ["packages/a", "packages/b"] {
-        let fallback = ws
-            .path()
-            .join(member)
-            .join("node_modules/.lpm/node_modules/ws-dep");
-        assert_eq!(
-            fallback.canonicalize().unwrap(),
-            a_dep,
-            "{member} must get its own hidden fallback into the global store"
+        assert!(
+            !ws.path()
+                .join(member)
+                .join("node_modules/.lpm/node_modules")
+                .exists(),
+            "{member} must not get a hidden fallback of its own"
         );
         assert_eq!(
             modules_yaml_store(&ws.path().join(member)).as_deref(),
@@ -3703,7 +3709,9 @@ async fn cache_prune_keeps_what_global_projects_use_and_removes_what_none_do() {
     assert!(!holds("only-in-deleted@"), "{entries:?}");
     let app = neighbours.dir("kept").join("packages/app");
     assert!(
-        app.join("node_modules/.lpm/node_modules/undeclared-dep/index.js")
+        neighbours
+            .dir("kept")
+            .join("node_modules/.lpm/node_modules/undeclared-dep/index.js")
             .is_file()
     );
     assert_eq!(loads(&app, "honest-parent"), "1");
@@ -3750,5 +3758,68 @@ async fn global_virtual_store_build_output_survives_another_projects_install() {
     for args in [["install", "--policy=deny"], ["install", "--force"]] {
         run_lpm(&neighbours, "newcomer", &registry, &args);
         assert_eq!(loads(&builder, "native"), "built", "after {args:?}");
+    }
+}
+
+#[tokio::test]
+async fn global_virtual_store_members_find_a_plugin_another_member_declares_as_in_local_mode() {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "css-plugin", "version": "1.0.0" }),
+            &[("index.js", b"module.exports = 'plugin-loaded';\n")],
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "bundler",
+                "version": "1.0.0",
+                "bin": { "bundler": "bin.js" }
+            }),
+            &[(
+                "bin.js",
+                b"#!/usr/bin/env node\nconsole.log(require(require('module').createRequire(process.cwd() + '/x.js').resolve('css-plugin')));\n",
+            )],
+        )
+        .await;
+    for mode in ["local", "global"] {
+        let ws = TempProject::empty(&format!(
+            r#"{{"name":"ws","private":true,"workspaces":["packages/*"],"lpm":{{"virtualStore":"{mode}"}}}}"#
+        ));
+        ws.write_file(
+            "packages/app/package.json",
+            r#"{"name":"app","version":"1.0.0","scripts":{"build":"bundler"},"dependencies":{"bundler":"1.0.0"}}"#,
+        );
+        ws.write_file(
+            "packages/tooling/package.json",
+            r#"{"name":"tooling","version":"1.0.0","dependencies":{"css-plugin":"1.0.0"}}"#,
+        );
+        lpm_with_registry(&ws, &registry.url())
+            .args(["install"])
+            .assert()
+            .success();
+        let app = ws.path().join("packages/app");
+        let by_lpm = lpm_with_registry(&ws, &registry.url())
+            .current_dir(&app)
+            .args(["run", "build"])
+            .output()
+            .unwrap();
+        let shim = if cfg!(windows) {
+            "bundler.cmd"
+        } else {
+            "bundler"
+        };
+        let direct = std::process::Command::new(app.join("node_modules/.bin").join(shim))
+            .current_dir(&app)
+            .env_remove("NODE_PATH")
+            .output()
+            .unwrap();
+        for (how, output) in [("lpm run", by_lpm), ("shim", direct)] {
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("plugin-loaded"),
+                "{mode} {how}: {output:?}"
+            );
+        }
     }
 }

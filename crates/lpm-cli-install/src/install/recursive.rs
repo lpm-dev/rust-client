@@ -1348,8 +1348,14 @@ async fn run_selected_workspace_install(
                     &workspace.members,
                     pre_install_root_strict_hoist,
                 );
-                for dir in std::iter::once(&workspace_root)
-                    .chain(workspace.members.iter().map(|member| &member.path))
+                let root_settled_every_member =
+                    lpm_linker::v2::ProjectOwnershipManifest::read_from(&workspace_root)
+                        .is_some_and(|root| root.is_global_virtual_store());
+                for dir in workspace
+                    .members
+                    .iter()
+                    .map(|member| &member.path)
+                    .filter(|_| !root_settled_every_member)
                 {
                     if let Err(error) =
                         lpm_linker::v2::reconcile_global_hidden_fallback_from_manifest(dir)
@@ -3906,6 +3912,13 @@ async fn try_run_consolidated_workspace_warm_replay(
             let package_import_method = setup.package_import_method;
             let strict_hoist = setup.strict_hoist;
             let authoritative_peer_context = prepared.authoritative_peer_context;
+            let workspace_fallback_root = crate::linker_config::workspace_global_fallback_root(
+                &plan_dir,
+                linker_mode,
+                virtual_store_mode,
+                strict_hoist,
+                &lpm_cli_config::GlobalConfig::load(),
+            );
             let plan = lpm_common::platform::with_sync_target_platform(target_platform, || {
                 let mut base_plan = if authoritative_peer_context {
                     lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names_and_graph_key_cache(
@@ -3927,10 +3940,9 @@ async fn try_run_consolidated_workspace_warm_replay(
                     )?
                 };
                 if virtual_store_mode == lpm_linker::VirtualStoreMode::Global {
-                    base_plan = base_plan.with_virtual_store_mode(
-                        virtual_store_mode,
-                        &store_v2_for_plan,
-                    );
+                    base_plan = base_plan
+                        .with_virtual_store_mode(virtual_store_mode, &store_v2_for_plan)
+                        .with_workspace_fallback(workspace_fallback_root);
                 }
                 let trust_local_store = crate::linker_config::should_trust_existing_local_store(
                     &plan_dir,
@@ -5026,9 +5038,19 @@ fn reconcile_workspace_hidden_fallback_with_strict_hoist(
     root_strict_hoist: bool,
     in_memory_entries: Option<&HashMap<String, lpm_linker::v2::SharedFallbackEntryMeta>>,
 ) -> Result<(bool, Option<lpm_linker::v2::SharedWorkspaceScan>), LpmError> {
+    if lpm_linker::v2::ProjectOwnershipManifest::read_from(workspace_root)
+        .is_some_and(|manifest| manifest.is_global_virtual_store())
+    {
+        if targets_changed_state {
+            let member_dirs: Vec<PathBuf> = members.iter().map(|m| m.path.clone()).collect();
+            lpm_linker::v2::reconcile_global_workspace_hidden_fallback(
+                workspace_root,
+                &member_dirs,
+            )?;
+        }
+        return Ok((targets_changed_state, None));
+    }
     if lpm_linker::v2::hoisted_v2_manifest_path(workspace_root).is_file()
-        || lpm_linker::v2::ProjectOwnershipManifest::read_from(workspace_root)
-            .is_some_and(|manifest| manifest.is_global_virtual_store())
         || !lpm_linker::v2::project_virtual_store_root(workspace_root).is_dir()
     {
         return Ok((false, None));

@@ -1994,6 +1994,13 @@ pub(super) async fn run_online_fetch_phase(
         )
         .map_err(LpmError::Config)?
     };
+    let workspace_fallback_root = crate::linker_config::workspace_global_fallback_root(
+        project_dir,
+        linker_mode,
+        virtual_store_mode,
+        strict_hoist,
+        global_config,
+    );
     let isolate_for_strict_hoist = linker_mode == lpm_linker::LinkerMode::Hoisted
         || virtual_store_mode == lpm_linker::VirtualStoreMode::Global
         || crate::linker_config::member_strict_hoist_differs_from_workspace_root(
@@ -2291,7 +2298,9 @@ pub(super) async fn run_online_fetch_phase(
                         ),
                 }?;
                 if virtual_store_mode == lpm_linker::VirtualStoreMode::Global {
-                    plan = plan.with_virtual_store_mode(virtual_store_mode, &store_v2);
+                    plan = plan
+                        .with_virtual_store_mode(virtual_store_mode, &store_v2)
+                        .with_workspace_fallback(workspace_fallback_root);
                 } else if isolate_for_strict_hoist {
                     plan = plan.with_isolated_virtual_store()?;
                 }
