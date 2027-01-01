@@ -8,6 +8,12 @@ fn resolution_error_help(context: &ResolutionErrorContext) -> &'static str {
         let lower = context.reason.to_ascii_lowercase();
         if lower.contains("not found") || lower.contains("404") || lower.contains("no such package")
         {
+            if context.package.starts_with("@lpm.dev/") {
+                return "Check the package name and version. If this is a private package, run `lpm login` or set `LPM_TOKEN`.";
+            }
+            if context.package.starts_with('@') {
+                return "Check the package name and version. If this is a private package, you may need permission or a valid token (run `lpm login --npm`, set `NPM_TOKEN`, or configure `.npmrc`).";
+            }
             return "Check the package name and version.";
         }
         if lower.contains("proxy error")
@@ -421,6 +427,13 @@ impl fmt::Display for NpmFirewallBlockedErrorContext {
 
 impl fmt::Display for ArtifactUnavailableErrorContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let private_hint = if self.package.starts_with('@')
+            && !self.package.starts_with("@lpm.dev/")
+        {
+            ". If this is a private package, run `lpm login --npm`, set `NPM_TOKEN`, or configure `.npmrc`"
+        } else {
+            ""
+        };
         match self.kind {
             ArtifactUnavailableKind::Pinned => {
                 write!(
@@ -435,7 +448,7 @@ impl fmt::Display for ArtifactUnavailableErrorContext {
                         "Changing the pin requires `{command}` in a mutable development \
                          environment, followed by committing the updated lockfiles. Frozen and \
                          `lpm ci` installs will continue to fail until that explicit update is \
-                         committed"
+                         committed{private_hint}"
                     )
                 } else {
                     write!(
@@ -444,7 +457,7 @@ impl fmt::Display for ArtifactUnavailableErrorContext {
                          restore it or update its owning direct dependency or an override in a \
                          mutable development environment, then commit the updated lockfiles. \
                          Frozen and `lpm ci` installs will continue to fail until the artifact is \
-                         restored or that explicit update is committed"
+                         restored or that explicit update is committed{private_hint}"
                     )
                 }
             }
@@ -453,14 +466,14 @@ impl fmt::Display for ArtifactUnavailableErrorContext {
                     write!(
                         f,
                         "selected artifact {} is unavailable from {}; the existing lpm.lock was preserved \
-                         and no new lockfile was written",
+                         and no new lockfile was written{private_hint}",
                         self.package_request(),
                         self.source,
                     )
                 } else {
                     write!(
                         f,
-                        "selected artifact {} is unavailable from {}; no lockfile was written",
+                        "selected artifact {} is unavailable from {}; no lockfile was written{private_hint}",
                         self.package_request(),
                         self.source,
                     )

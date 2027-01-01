@@ -841,6 +841,37 @@ impl SelectiveRawBodyCache {
     }
 }
 
+pub(super) struct ResolvedNpmInstallFallback {
+    pub(super) auth: crate::npmrc::RegistryAuth,
+    pub(super) source: lpm_auth::NpmInstallFallbackSource,
+}
+
+pub(super) type NpmFallbackPostureEntry =
+    (Arc<crate::npmrc::NpmrcConfig>, Arc<NpmInstallAuthFallback>);
+pub(super) type NpmFallbackPostureCache = Arc<std::sync::Mutex<Vec<NpmFallbackPostureEntry>>>;
+
+#[derive(Default)]
+pub(super) struct NpmInstallAuthFallback {
+    pub(super) credential: tokio::sync::OnceCell<Option<ResolvedNpmInstallFallback>>,
+    pub(super) credential_rejected_401: std::sync::atomic::AtomicBool,
+    pub(super) memoized_scopes: std::sync::RwLock<std::collections::HashSet<String>>,
+    pub(super) rejected_scopes: std::sync::RwLock<std::collections::HashSet<String>>,
+    pub(super) persisted_marker_cache: std::sync::RwLock<HashMap<String, bool>>,
+    /// 0 = unchecked, 1 = `npm-private-scopes/` absent, 2 = present.
+    pub(super) persisted_dir_state: std::sync::atomic::AtomicU8,
+    /// Effective `.npmrc` config wired by the command's `RouteTable`, used to
+    /// check whether `env:NPM_TOKEN` is exclusively bound to a non-npmjs host
+    /// even when the command targets a directory other than process CWD.
+    pub(super) npmrc_config: std::sync::RwLock<Option<Arc<crate::npmrc::NpmrcConfig>>>,
+    #[cfg(test)]
+    pub(super) test_override:
+        std::sync::Mutex<Option<Option<(String, lpm_auth::NpmInstallFallbackSource)>>>,
+    #[cfg(test)]
+    pub(super) allow_test_loopback: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(super) resolve_attempts: std::sync::atomic::AtomicUsize,
+}
+
 /// Client for communicating with the LPM registry.
 pub struct RegistryClient {
     /// Bundle of HTTP clients keyed by origin. Default client + eager +
@@ -919,6 +950,16 @@ pub struct RegistryClient {
     /// revalidation (ETag / If-Modified-Since) always runs while keeping
     /// disk cache writes enabled.
     pub(super) force_revalidate_metadata: bool,
+    /// Shared command-scoped fallback credential and private-scope cache for
+    /// anonymous-first scoped npm reads against `https://registry.npmjs.org`.
+    pub(super) npm_install_auth_fallback: Arc<NpmInstallAuthFallback>,
+    /// Shared posture-keyed fallback states so sibling clones with equivalent
+    /// `.npmrc` `NPM_TOKEN` host-binding posture reuse one fallback state even
+    /// when no workspace resolution coordinator is active.
+    pub(super) npm_fallback_by_posture: NpmFallbackPostureCache,
+    /// Whether anonymous-first npm fallback credentials may be consulted.
+    /// Disabled by `clone_anonymous()`.
+    pub(super) allow_npm_install_fallback: bool,
 }
 
 // ============================================================================

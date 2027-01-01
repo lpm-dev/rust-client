@@ -301,6 +301,7 @@ pub async fn run(
     let client = Arc::new(
         client
             .clone_with_config()
+            .with_npmrc_config(route_table.npmrc_config())
             .with_tls_overrides_for(route_table.tls_overrides(), &eager_origins)?,
     );
 

@@ -80,6 +80,7 @@ impl PartitionedWorkspaceCaches {
         route_key: lpm_registry::WorkspaceResolutionKey,
         tls: &lpm_registry::TlsOverrides,
         eager_origins: &[lpm_registry::OriginKey],
+        npmrc: Arc<lpm_registry::NpmrcConfig>,
     ) -> Result<lpm_registry::RegistryClient, LpmError> {
         let mut eager_tls_origins: Vec<lpm_registry::OriginKey> = eager_origins
             .iter()
@@ -128,7 +129,8 @@ impl PartitionedWorkspaceCaches {
             }
             let mut built = client
                 .clone_with_config()
-                .with_tls_overrides_for(tls, eager_origins)?;
+                .with_tls_overrides_for(tls, eager_origins)?
+                .with_npmrc_config(Arc::clone(&npmrc));
             if client.has_metadata_memory_cache() {
                 built = built.clone_with_metadata_memory_cache();
             }
@@ -895,6 +897,7 @@ pub(super) fn shared_route_client_for(
     route_key: lpm_registry::WorkspaceResolutionKey,
     tls: &lpm_registry::TlsOverrides,
     eager_origins: &[lpm_registry::OriginKey],
+    npmrc: Arc<lpm_registry::NpmrcConfig>,
 ) -> Result<lpm_registry::RegistryClient, LpmError> {
     if let Ok(result) = ACTIVE_TASK.try_with(|task| {
         task.coordinator.caches.shared_route_client_for(
@@ -902,20 +905,26 @@ pub(super) fn shared_route_client_for(
             route_key.clone(),
             tls,
             eager_origins,
+            Arc::clone(&npmrc),
         )
     }) {
         return result;
     }
     if let Ok(result) = ACTIVE_ROOT_PROVIDER_TASK.try_with(|task| {
-        task.coordinator
-            .caches
-            .shared_route_client_for(client, route_key, tls, eager_origins)
+        task.coordinator.caches.shared_route_client_for(
+            client,
+            route_key,
+            tls,
+            eager_origins,
+            Arc::clone(&npmrc),
+        )
     }) {
         return result;
     }
-    client
+    Ok(client
         .clone_with_config()
-        .with_tls_overrides_for(tls, eager_origins)
+        .with_tls_overrides_for(tls, eager_origins)?
+        .with_npmrc_config(npmrc))
 }
 
 pub(super) fn resolver_fact_cache_for_importer(

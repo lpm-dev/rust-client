@@ -823,24 +823,29 @@ pub(super) fn configure_install_client_for_routing(
 ) -> Result<RegistryClient, LpmError> {
     let owned_client = if workspace_resolution::active() {
         if route_table.supports_workspace_fetch_sharing() {
-            client.clone_with_config()
+            client
+                .clone_with_config()
+                .with_npmrc_config(route_table.npmrc_config())
         } else if let Some(route_key) = route_table.workspace_resolution_key() {
             workspace_resolution::shared_route_client_for(
                 client,
                 route_key,
                 route_table.tls_overrides(),
                 eager_origins,
+                route_table.npmrc_config(),
             )?
         } else {
             client
                 .clone_with_config()
                 .with_tls_overrides_for(route_table.tls_overrides(), eager_origins)?
                 .without_metadata_memory_cache()
+                .with_npmrc_config(route_table.npmrc_config())
         }
     } else {
         client
             .clone_with_config()
             .with_tls_overrides_for(route_table.tls_overrides(), eager_origins)?
+            .with_npmrc_config(route_table.npmrc_config())
     };
     if !json_output && let Some(line) = owned_client.render_effective_tls_summary() {
         output::info(&lpm_common::sanitize_terminal_inline(&line));

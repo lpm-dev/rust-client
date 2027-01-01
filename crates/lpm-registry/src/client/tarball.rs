@@ -389,11 +389,16 @@ impl RegistryClient {
         max_compressed_size: u64,
     ) -> Result<DownloadedTarball, LpmError> {
         let destination = self.parse_and_check_tarball_destination(url)?;
-        self.download_tarball_to_file_with_auth_destination(&destination, auth, max_compressed_size)
-            .await
+        self.download_tarball_to_file_with_auth_destination(
+            &destination,
+            auth,
+            max_compressed_size,
+            None,
+        )
+        .await
     }
 
-    async fn download_tarball_to_file_with_auth_destination(
+    async fn download_tarball_to_file_with_auth_destination_once(
         &self,
         destination: &RequestDestination,
         auth: Option<&crate::npmrc::RegistryAuth>,
@@ -407,6 +412,128 @@ impl RegistryClient {
                 .await
         })
         .await
+    }
+
+    async fn download_tarball_to_file_with_auth_destination(
+        &self,
+        destination: &RequestDestination,
+        auth: Option<&crate::npmrc::RegistryAuth>,
+        max_compressed_size: u64,
+        expected_npm_fallback_scope: Option<&str>,
+    ) -> Result<DownloadedTarball, LpmError> {
+        let Some(expected_scope) = expected_npm_fallback_scope.filter(|_| auth.is_none()) else {
+            return self
+                .download_tarball_to_file_with_auth_destination_once(
+                    destination,
+                    auth,
+                    max_compressed_size,
+                )
+                .await;
+        };
+        let Some(scope) = self
+            .eligible_npm_fallback_scope_for_tarball(destination.as_url())
+            .filter(|s| s == expected_scope)
+        else {
+            return self
+                .download_tarball_to_file_with_auth_destination_once(
+                    destination,
+                    None,
+                    max_compressed_size,
+                )
+                .await;
+        };
+        let preauth = if let Some(resolved) = self.memoized_npm_fallback_for_scope(&scope) {
+            Some(resolved)
+        } else if !self.is_npm_fallback_scope_rejected(&scope)
+            && self.has_persisted_private_npm_scope_marker(&scope)
+        {
+            self.resolve_npm_install_fallback().await
+        } else {
+            None
+        };
+        if let Some(resolved) = preauth {
+            match self
+                .download_tarball_to_file_with_auth_destination_once(
+                    destination,
+                    Some(&resolved.auth),
+                    max_compressed_size,
+                )
+                .await
+            {
+                Ok(downloaded) => {
+                    self.memoize_npm_fallback_scope(&scope);
+                    return Ok(downloaded);
+                }
+                Err(retry_error) if self.is_npm_private_auth_error(&retry_error) => {
+                    let was_401 = self.is_npm_unauthorized_error(&retry_error);
+                    if was_401 {
+                        self.mark_npm_fallback_credential_rejected_401(&scope);
+                    }
+                    return match self
+                        .download_tarball_to_file_with_auth_destination_once(
+                            destination,
+                            None,
+                            max_compressed_size,
+                        )
+                        .await
+                    {
+                        Ok(downloaded) => {
+                            self.mark_npm_fallback_scope_rejected(&scope);
+                            Ok(downloaded)
+                        }
+                        Err(anon_error) if self.is_npm_private_auth_error(&anon_error) => {
+                            Err(Self::annotate_npm_fallback_rejection(
+                                anon_error,
+                                retry_error,
+                                resolved.source,
+                            ))
+                        }
+                        Err(anon_error) => Err(anon_error),
+                    };
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        match self
+            .download_tarball_to_file_with_auth_destination_once(
+                destination,
+                None,
+                max_compressed_size,
+            )
+            .await
+        {
+            Ok(downloaded) => Ok(downloaded),
+            Err(error) if self.is_npm_private_auth_error(&error) => {
+                let Some(resolved) = self.resolve_npm_install_fallback().await else {
+                    return Err(error);
+                };
+                match self
+                    .download_tarball_to_file_with_auth_destination_once(
+                        destination,
+                        Some(&resolved.auth),
+                        max_compressed_size,
+                    )
+                    .await
+                {
+                    Ok(downloaded) => {
+                        self.memoize_npm_fallback_scope(&scope);
+                        Ok(downloaded)
+                    }
+                    Err(retry_error) if self.is_npm_private_auth_error(&retry_error) => {
+                        if self.is_npm_unauthorized_error(&retry_error) {
+                            self.mark_npm_fallback_credential_rejected_401(&scope);
+                        }
+                        Err(Self::annotate_npm_fallback_rejection(
+                            error,
+                            retry_error,
+                            resolved.source,
+                        ))
+                    }
+                    Err(retry_error) => Err(retry_error),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn spool_with_body_retry<Request, Requested>(
@@ -449,12 +576,12 @@ impl RegistryClient {
     ) -> lpm_common::BoxFuture<'fut, Result<reqwest::Response, LpmError>> {
         Box::pin(async move {
             let destination = self.parse_and_check_tarball_destination(url)?;
-            self.download_tarball_streaming_with_auth_destination(&destination, auth)
+            self.download_tarball_streaming_with_auth_destination(&destination, auth, None)
                 .await
         })
     }
 
-    async fn download_tarball_streaming_with_auth_destination(
+    async fn download_tarball_streaming_with_auth_destination_once(
         &self,
         destination: &RequestDestination,
         auth: Option<&crate::npmrc::RegistryAuth>,
@@ -474,6 +601,109 @@ impl RegistryClient {
             )));
         }
         Ok(response)
+    }
+
+    async fn download_tarball_streaming_with_auth_destination(
+        &self,
+        destination: &RequestDestination,
+        auth: Option<&crate::npmrc::RegistryAuth>,
+        expected_npm_fallback_scope: Option<&str>,
+    ) -> Result<reqwest::Response, LpmError> {
+        let Some(expected_scope) = expected_npm_fallback_scope.filter(|_| auth.is_none()) else {
+            return self
+                .download_tarball_streaming_with_auth_destination_once(destination, auth)
+                .await;
+        };
+        let Some(scope) = self
+            .eligible_npm_fallback_scope_for_tarball(destination.as_url())
+            .filter(|s| s == expected_scope)
+        else {
+            return self
+                .download_tarball_streaming_with_auth_destination_once(destination, None)
+                .await;
+        };
+        let preauth = if let Some(resolved) = self.memoized_npm_fallback_for_scope(&scope) {
+            Some(resolved)
+        } else if !self.is_npm_fallback_scope_rejected(&scope)
+            && self.has_persisted_private_npm_scope_marker(&scope)
+        {
+            self.resolve_npm_install_fallback().await
+        } else {
+            None
+        };
+        if let Some(resolved) = preauth {
+            match self
+                .download_tarball_streaming_with_auth_destination_once(
+                    destination,
+                    Some(&resolved.auth),
+                )
+                .await
+            {
+                Ok(response) => {
+                    self.memoize_npm_fallback_scope(&scope);
+                    return Ok(response);
+                }
+                Err(retry_error) if self.is_npm_private_auth_error(&retry_error) => {
+                    let was_401 = self.is_npm_unauthorized_error(&retry_error);
+                    if was_401 {
+                        self.mark_npm_fallback_credential_rejected_401(&scope);
+                    }
+                    return match self
+                        .download_tarball_streaming_with_auth_destination_once(destination, None)
+                        .await
+                    {
+                        Ok(response) => {
+                            self.mark_npm_fallback_scope_rejected(&scope);
+                            Ok(response)
+                        }
+                        Err(anon_error) if self.is_npm_private_auth_error(&anon_error) => {
+                            Err(Self::annotate_npm_fallback_rejection(
+                                anon_error,
+                                retry_error,
+                                resolved.source,
+                            ))
+                        }
+                        Err(anon_error) => Err(anon_error),
+                    };
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        match self
+            .download_tarball_streaming_with_auth_destination_once(destination, None)
+            .await
+        {
+            Ok(response) => Ok(response),
+            Err(error) if self.is_npm_private_auth_error(&error) => {
+                let Some(resolved) = self.resolve_npm_install_fallback().await else {
+                    return Err(error);
+                };
+                match self
+                    .download_tarball_streaming_with_auth_destination_once(
+                        destination,
+                        Some(&resolved.auth),
+                    )
+                    .await
+                {
+                    Ok(response) => {
+                        self.memoize_npm_fallback_scope(&scope);
+                        Ok(response)
+                    }
+                    Err(retry_error) if self.is_npm_private_auth_error(&retry_error) => {
+                        if self.is_npm_unauthorized_error(&retry_error) {
+                            self.mark_npm_fallback_credential_rejected_401(&scope);
+                        }
+                        Err(Self::annotate_npm_fallback_rejection(
+                            error,
+                            retry_error,
+                            resolved.source,
+                        ))
+                    }
+                    Err(retry_error) => Err(retry_error),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Drain an already-authenticated tarball response into the bounded temp-file spool.
@@ -977,6 +1207,10 @@ impl RegistryClient {
             let replace_mode = route_table.replace_registry_host();
             match route_table.route_for_package(name) {
                 crate::route::UpstreamRoute::Custom { target, auth } => {
+                    let expected_scope = (auth.is_none()
+                        && self.is_strict_default_npm_registry_url(&target.base_url))
+                    .then(|| Self::npm_install_fallback_scope_from_package(name))
+                    .flatten();
                     let effective_url = self.rewrite_tarball_url_for_registry_host(
                         url,
                         &target.base_url,
@@ -993,6 +1227,7 @@ impl RegistryClient {
                         &destination,
                         auth,
                         MAX_COMPRESSED_TARBALL_SIZE,
+                        expected_scope.as_deref(),
                     )
                     .await
                 }
@@ -1019,6 +1254,7 @@ impl RegistryClient {
                         &destination,
                         None,
                         MAX_COMPRESSED_TARBALL_SIZE,
+                        None,
                     )
                     .await
                 }
@@ -1036,10 +1272,15 @@ impl RegistryClient {
                         name,
                         destination.as_url(),
                     );
+                    let expected_scope = auth
+                        .is_none()
+                        .then(|| Self::npm_install_fallback_scope_from_package(name))
+                        .flatten();
                     self.download_tarball_to_file_with_auth_destination(
                         &destination,
                         auth,
                         MAX_COMPRESSED_TARBALL_SIZE,
+                        expected_scope.as_deref(),
                     )
                     .await
                 }
@@ -1173,6 +1414,10 @@ impl RegistryClient {
             let replace_mode = route_table.replace_registry_host();
             match route_table.route_for_package(name) {
                 crate::route::UpstreamRoute::Custom { target, auth } => {
+                    let expected_scope = (auth.is_none()
+                        && self.is_strict_default_npm_registry_url(&target.base_url))
+                    .then(|| Self::npm_install_fallback_scope_from_package(name))
+                    .flatten();
                     let effective_url = self.rewrite_tarball_url_for_registry_host(
                         url,
                         &target.base_url,
@@ -1185,8 +1430,12 @@ impl RegistryClient {
                         auth.as_deref(),
                         destination.as_url(),
                     );
-                    self.download_tarball_streaming_with_auth_destination(&destination, auth)
-                        .await
+                    self.download_tarball_streaming_with_auth_destination(
+                        &destination,
+                        auth,
+                        expected_scope.as_deref(),
+                    )
+                    .await
                 }
                 crate::route::UpstreamRoute::LpmWorker if name.starts_with("@lpm.dev/") => {
                     self.ensure_lpm_tarball_origin(url)?;
@@ -1207,7 +1456,7 @@ impl RegistryClient {
                     let destination =
                         self.parse_and_check_tarball_destination(effective_url.as_ref())?;
                     self.ensure_configured_tarball_origin_parsed(destination.as_url())?;
-                    self.download_tarball_streaming_with_auth_destination(&destination, None)
+                    self.download_tarball_streaming_with_auth_destination(&destination, None, None)
                         .await
                 }
                 crate::route::UpstreamRoute::NpmDirect => {
@@ -1224,8 +1473,16 @@ impl RegistryClient {
                         name,
                         destination.as_url(),
                     );
-                    self.download_tarball_streaming_with_auth_destination(&destination, auth)
-                        .await
+                    let expected_scope = auth
+                        .is_none()
+                        .then(|| Self::npm_install_fallback_scope_from_package(name))
+                        .flatten();
+                    self.download_tarball_streaming_with_auth_destination(
+                        &destination,
+                        auth,
+                        expected_scope.as_deref(),
+                    )
+                    .await
                 }
             }
         })

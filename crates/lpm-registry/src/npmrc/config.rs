@@ -89,6 +89,7 @@ pub struct NpmrcConfig {
     pub(super) unknown_configs: Vec<UnknownConfig>,
     pub(super) unknown_configs_suppressed: usize,
     pub(super) expanded_data_bytes: usize,
+    pub(super) npm_token_env_bound_other_host: bool,
 
     /// Whether `finalize()` has been called. Used as a debug-assert
     /// guard in `auth_for_url`; production code that forgets to
@@ -250,6 +251,75 @@ impl NpmrcConfig {
         self.finalized = true;
     }
 
+    /// True when any `.npmrc` layer (including a refused untrusted project layer)
+    /// referenced `${NPM_TOKEN}` on a host other than `registry.npmjs.org:443`.
+    #[inline]
+    pub fn has_npm_token_env_other_host_binding(&self) -> bool {
+        self.npm_token_env_bound_other_host
+    }
+
+    /// True when `self` and `other` have identical `NPM_TOKEN` host-binding
+    /// rules (matching `npm_token_env_bound_other_host` flags and matching
+    /// `origin_auth` scopes and credential fingerprints), so cloned clients
+    /// may safely share fallback credential state without cross-project leaks.
+    pub fn has_same_npm_token_host_binding_posture(&self, other: &Self) -> bool {
+        if self.npm_token_env_bound_other_host != other.npm_token_env_bound_other_host {
+            return false;
+        }
+        if self.origin_auth.is_empty() && other.origin_auth.is_empty() {
+            return true;
+        }
+        self.origin_auth.len() == other.origin_auth.len()
+            && self.origin_auth.iter().all(|(scope, auth)| {
+                other.origin_auth.get(scope).is_some_and(|rhs| {
+                    auth.credential_fingerprint() == rhs.credential_fingerprint()
+                })
+            })
+    }
+
+    /// True when `.npmrc` binds `token` (or `${NPM_TOKEN}`, even on an untrusted
+    /// project-layer host whose interpolation was refused) exclusively to a host
+    /// other than `registry.npmjs.org:443`. Prevents sending an internal or
+    /// custom-registry `NPM_TOKEN` to public `registry.npmjs.org`.
+    pub fn npm_token_bound_exclusively_to_other_host(&self, token: &str) -> bool {
+        use base64::Engine as _;
+        use secrecy::ExposeSecret as _;
+
+        let mut bound_other = self.npm_token_env_bound_other_host;
+        let mut bound_npmjs = false;
+        for (scope, auth) in &self.origin_auth {
+            let matches = match auth.as_ref() {
+                RegistryAuth::Bearer { token: t, .. } => t.expose_secret() == token,
+                RegistryAuth::Basic { credential, .. } => {
+                    let raw = credential.expose_secret();
+                    raw == token
+                        || base64::engine::general_purpose::STANDARD
+                            .decode(raw)
+                            .ok()
+                            .and_then(|bytes| String::from_utf8(bytes).ok())
+                            .is_some_and(|decoded| {
+                                decoded == token
+                                    || decoded
+                                        .split_once(':')
+                                        .is_some_and(|(_, pass)| pass == token)
+                            })
+                }
+            };
+            if !matches {
+                continue;
+            }
+            if scope.origin.host_lower == "registry.npmjs.org"
+                && matches!(scope.origin.port, None | Some(443))
+                && scope.path_prefix.as_ref() == "/"
+            {
+                bound_npmjs = true;
+            } else {
+                bound_other = true;
+            }
+        }
+        bound_other && !bound_npmjs
+    }
+
     /// Merge `other` ON TOP OF `self` — `other` wins on every key.
     /// Used by the walker to compose lower-precedence layers (system,
     /// user) under higher-precedence ones (project).
@@ -279,6 +349,7 @@ impl NpmrcConfig {
             return;
         }
         self.expanded_data_bytes = combined_expanded_bytes;
+        self.npm_token_env_bound_other_host |= other.npm_token_env_bound_other_host;
         if other.default_registry_cleared {
             self.default_registry = None;
             self.default_registry_cleared = true;

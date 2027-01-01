@@ -70,6 +70,7 @@ pub struct WorkspaceResolutionKey {
     package_route_overrides: Vec<(String, RouteMode)>,
     replace_registry_host: crate::npmrc::ReplaceRegistryHost,
     tls_fingerprint: Option<[u8; 32]>,
+    npm_token_other_host_bound: bool,
 }
 
 /// The concrete upstream selected for a single package.
@@ -558,6 +559,10 @@ impl RouteTable {
         &self.npmrc.tls
     }
 
+    pub fn npmrc_config(&self) -> Arc<NpmrcConfig> {
+        Arc::clone(&self.npmrc)
+    }
+
     /// Look up auth for a request URL we're about to send. Delegates
     /// to the wrapped [`NpmrcConfig::auth_for_url`] — origin-matched
     /// (host + port), scheme-agnostic per npm convention.
@@ -609,6 +614,7 @@ impl RouteTable {
     pub fn supports_workspace_fetch_sharing(&self) -> bool {
         self.npmrc.default_registry.is_none()
             && self.npmrc.scope_registries.is_empty()
+            && !self.npmrc.has_npm_token_env_other_host_binding()
             && *self.replace_registry_host() == crate::npmrc::ReplaceRegistryHost::Never
             && self.npmrc.tls.is_empty()
     }
@@ -659,6 +665,7 @@ impl RouteTable {
             package_route_overrides,
             replace_registry_host: self.replace_registry_host().clone(),
             tls_fingerprint,
+            npm_token_other_host_bound: self.npmrc.has_npm_token_env_other_host_binding(),
         })
     }
 
@@ -1471,6 +1478,26 @@ mod tests {
         let table = RouteTable::new(RouteMode::Direct, npmrc).expect("valid npmrc");
 
         assert!(table.workspace_resolution_key().is_none());
+    }
+
+    #[test]
+    fn workspace_resolution_key_separates_refused_other_host_npm_token_binding() {
+        let empty = make_table("", RouteMode::Direct);
+        // Optional unset `${NPM_TOKEN?}` produces no fatal error and no `origin_auth`
+        // entry, yet still records an other-host `NPM_TOKEN` binding posture.
+        let other_host_npmrc = NpmrcConfig::parse(
+            "//npm.corp.internal/:_authToken=${NPM_TOKEN?}\n",
+            "user/.npmrc",
+            &no_env,
+        );
+        let other_host_table =
+            RouteTable::new(RouteMode::Direct, other_host_npmrc).expect("valid route table");
+        assert!(other_host_table.npmrc_config().origin_auth.is_empty());
+        assert_ne!(
+            empty.workspace_resolution_key(),
+            other_host_table.workspace_resolution_key(),
+            "other-host NPM_TOKEN env binding must get a distinct WorkspaceResolutionKey"
+        );
     }
 
     /// Empty top-level → empty effective set, no matter what's in

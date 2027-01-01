@@ -1394,6 +1394,10 @@ async fn fetch_consumer_ranges(
     bypass_range_cache: bool,
 ) -> Option<HashMap<ConsumerKey, ConsumerDepRanges>> {
     let route_table = RouteTable::from_env_and_filesystem(project_dir).ok()?;
+    let client = client
+        .clone_with_config()
+        .with_npmrc_config(route_table.npmrc_config());
+    let client = &client;
     let cache_dir = dedupe_range_cache_dir();
 
     // Validate all locked consumer base URLs against resolved routes BEFORE
@@ -1402,7 +1406,9 @@ async fn fetch_consumer_ranges(
         Vec::with_capacity(consumers.len());
     for consumer in consumers {
         let route = route_for_consumer(consumer, &route_table, client)?;
-        let route_id = client.routed_cache_identity(&consumer.name, &route);
+        let route_id = client
+            .routed_cache_identity_async(&consumer.name, &route)
+            .await;
         let range_cache_path = cache_dir
             .as_deref()
             .zip(route_id.as_deref())
@@ -1484,16 +1490,30 @@ async fn fetch_consumer_ranges(
     if !missing.is_empty() {
         let fetch_client = client.clone_with_config().without_metadata_memory_cache();
         let fetch_client_ref = &fetch_client;
+        let cache_dir_ref = cache_dir.as_deref();
         type FetchedConsumerRanges = (
             ConsumerKey,
             Option<PathBuf>,
             Option<(ConsumerDepRanges, bool)>,
         );
         // Tier 3: fetch exact-version manifests only for consumers missing from local caches.
+        // Recompute the cache path AFTER the fetch so fallback-authenticated private
+        // packages are never written under the anonymous principal namespace.
         let fetched: Vec<FetchedConsumerRanges> = futures::stream::iter(missing.into_iter().map(
-            |(consumer, route, path)| async move {
-                let ranges = fetch_single_consumer_ranges(fetch_client_ref, &consumer, route).await;
-                (consumer, path, ranges)
+            |(consumer, route, _initial_path)| async move {
+                let ranges =
+                    fetch_single_consumer_ranges(fetch_client_ref, &consumer, route.clone()).await;
+                let post_fetch_path = if ranges.as_ref().is_some_and(|(_, cacheable)| *cacheable) {
+                    let route_id = fetch_client_ref
+                        .routed_cache_identity_async(&consumer.name, &route)
+                        .await;
+                    cache_dir_ref
+                        .zip(route_id.as_deref())
+                        .map(|(dir, id)| dedupe_range_cache_path(dir, id, &consumer))
+                } else {
+                    None
+                };
+                (consumer, post_fetch_path, ranges)
             },
         ))
         .buffer_unordered(DEDUPE_RANGE_FETCH_CONCURRENCY)
@@ -1738,9 +1758,31 @@ fn resolve_consumer_ranges_sync(
     let expected_npm_base = normalized_registry_base_url(PUBLIC_NPM_URL)?;
 
     let mut resolved = HashMap::with_capacity(consumers.len());
+    let mut private_scopes_dir_checked: Option<bool> = None;
+    let mut checked_scopes: std::collections::HashSet<String> = std::collections::HashSet::new();
     for consumer in consumers {
         if consumer.name.starts_with("@lpm.dev/") {
             return None;
+        }
+        if let Some((scope, _)) = consumer
+            .name
+            .starts_with('@')
+            .then(|| consumer.name.split_once('/'))
+            .flatten()
+        {
+            let dir_exists = *private_scopes_dir_checked
+                .get_or_insert_with(|| metadata_cache_dir.join("npm-private-scopes").is_dir());
+            if dir_exists {
+                let scope_lower = scope.to_ascii_lowercase();
+                if checked_scopes.insert(scope_lower.clone())
+                    && lpm_registry::RegistryClient::has_persisted_private_npm_scope_marker_in_cache_dir(
+                        &metadata_cache_dir,
+                        &scope_lower,
+                    )
+                {
+                    return None;
+                }
+            }
         }
         if !matches!(
             route_table.route_for_package(&consumer.name),

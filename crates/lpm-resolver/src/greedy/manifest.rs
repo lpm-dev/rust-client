@@ -2731,7 +2731,7 @@ async fn fetch_full_metadata_for_policy(
         "Worker full metadata for {name} omitted policy fields; falling back to direct npm full metadata"
     );
     let direct_full = client
-        .refetch_npm_metadata_direct_full_for_resolver(name)
+        .refetch_npm_metadata_direct_full_for_resolver_anonymous(name)
         .await
         .map_err(|error| registry_fetch_error(canonical, error))?;
     Ok(parse_full_fetched_metadata_arc(

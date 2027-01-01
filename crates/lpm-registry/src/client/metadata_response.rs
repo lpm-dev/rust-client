@@ -71,7 +71,10 @@ pub(super) enum MetadataRoute<'c> {
     Package {
         auth: Option<&'c crate::npmrc::RegistryAuth>,
     },
-    PolicyLane(usize),
+    PolicyLane {
+        lane: usize,
+        auth: Option<&'c crate::npmrc::RegistryAuth>,
+    },
 }
 
 impl<'c> MetadataReplay<'c> {
@@ -118,9 +121,9 @@ impl<'c> MetadataReplay<'c> {
                     .send_built_package_metadata_request(request, auth)
                     .await?
             }
-            MetadataRoute::PolicyLane(lane) => {
+            MetadataRoute::PolicyLane { lane, auth } => {
                 self.client
-                    .send_built_policy_metadata_request_on_lane(request, lane)
+                    .send_built_policy_metadata_request_on_lane(request, lane, auth)
                     .await?
             }
         };
@@ -221,10 +224,17 @@ mod tests {
             .unwrap();
         *request.version_mut() = reqwest::Version::HTTP_3;
 
-        let replayed = MetadataReplay::of(&client, &request, MetadataRoute::PolicyLane(0))
-            .unwrap()
-            .request()
-            .unwrap();
+        let replayed = MetadataReplay::of(
+            &client,
+            &request,
+            MetadataRoute::PolicyLane {
+                lane: 0,
+                auth: None,
+            },
+        )
+        .unwrap()
+        .request()
+        .unwrap();
 
         let headers = replayed.headers();
         assert_eq!(headers.len(), 1, "{headers:?}");

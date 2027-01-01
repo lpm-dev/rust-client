@@ -365,21 +365,31 @@ pub async fn run(
     let mut fetch_failures: Vec<UpgradeStatusFailure> = Vec::new();
     {
         let planning_client_ref = &planning_client;
+        let route_table_ref = &read_context.route_table;
         let release_age_policy_ref = &release_age_policy;
         let upgradeable_deps_ref = &upgradeable_deps;
         let fetches = futures::stream::iter(jobs.into_iter().map(move |job| async move {
             let result = async {
-                let mut metadata =
-                    fetch_metadata(planning_client_ref, job.route, &job.lookup_name).await?;
+                let mut metadata = fetch_metadata(
+                    planning_client_ref,
+                    route_table_ref,
+                    job.route,
+                    &job.lookup_name,
+                )
+                .await?;
                 if planning_client_ref.prefer_offline() {
                     let unsatisfied = job.dependency_indices.iter().any(|&dependency_index| {
                         let range = upgradeable_deps_ref[dependency_index].range.as_str();
                         metadata.resolve_version_spec(range).is_err()
                     });
                     if unsatisfied {
-                        metadata =
-                            revalidate_metadata(planning_client_ref, job.route, &job.lookup_name)
-                                .await?;
+                        metadata = revalidate_metadata(
+                            planning_client_ref,
+                            route_table_ref,
+                            job.route,
+                            &job.lookup_name,
+                        )
+                        .await?;
                     }
                 }
                 let mut direct_specs: Vec<&str> = Vec::new();
@@ -397,10 +407,29 @@ pub async fn run(
                         need_version_list = true;
                     }
                 }
+                let routed_npm = (job.route == MetadataRoute::PublicNpm)
+                    .then(|| {
+                        public_npm_auth_for_package(
+                            planning_client_ref,
+                            route_table_ref,
+                            &job.lookup_name,
+                        )
+                        .map(|_| {
+                            upstream_route_for_public_npm(
+                                planning_client_ref,
+                                route_table_ref,
+                                &job.lookup_name,
+                            )
+                        })
+                    })
+                    .flatten();
                 let release_time_source = match job.route {
-                    MetadataRoute::PublicNpm => {
-                        crate::release_age_selection::ReleaseTimeMetadataSource::NpmDirect
-                    }
+                    MetadataRoute::PublicNpm => match routed_npm.as_ref() {
+                        Some(route) => {
+                            crate::release_age_selection::ReleaseTimeMetadataSource::Routed(route)
+                        }
+                        None => crate::release_age_selection::ReleaseTimeMetadataSource::NpmDirect,
+                    },
                     MetadataRoute::Lpm | MetadataRoute::ConfiguredRegistry => {
                         crate::release_age_selection::ReleaseTimeMetadataSource::WorkerOnly
                     }
@@ -635,7 +664,11 @@ pub async fn run(
     }
 
     let install_client = read_context.client.clone_with_metadata_memory_cache();
-    seed_selected_metadata_for_install(&install_client, &mut deduped)?;
+    seed_selected_metadata_for_install(
+        &install_client,
+        Some(&read_context.route_table),
+        &mut deduped,
+    )?;
     let effective_resolution_mode = crate::resolution_mode_config::resolve_resolution_mode(
         project_dir,
         Some(&package_json),
@@ -900,8 +933,26 @@ fn compact_metadata_for_install_seed(metadata: &mut PackageMetadata) {
     }
 }
 
+fn upstream_route_for_public_npm(
+    client: &RegistryClient,
+    route_table: &lpm_registry::RouteTable,
+    name: &str,
+) -> lpm_registry::UpstreamRoute {
+    if let Some(auth) = public_npm_auth_for_package(client, route_table, name) {
+        return lpm_registry::UpstreamRoute::Custom {
+            target: lpm_registry::npmrc::RegistryTarget {
+                base_url: std::sync::Arc::from(client.npm_registry_url().trim_end_matches('/')),
+                kind: lpm_registry::npmrc::RegistryKind::NpmCompatible,
+            },
+            auth: Some(std::sync::Arc::new(auth.clone())),
+        };
+    }
+    lpm_registry::UpstreamRoute::NpmDirect
+}
+
 fn seed_selected_metadata_for_install(
     client: &RegistryClient,
+    route_table: Option<&lpm_registry::RouteTable>,
     candidates: &mut [EnrichedCandidate],
 ) -> Result<(), LpmError> {
     let mut seeded = std::collections::HashSet::with_capacity(candidates.len());
@@ -914,11 +965,13 @@ fn seed_selected_metadata_for_install(
                     candidate.lookup_name
                 )));
             };
-            if !client.seed_metadata_for_command(
-                &candidate.lookup_name,
-                &candidate.route.upstream_route(),
-                metadata,
-            ) {
+            let upstream = match (candidate.route, route_table) {
+                (MetadataRoute::PublicNpm, Some(table)) => {
+                    upstream_route_for_public_npm(client, table, &candidate.lookup_name)
+                }
+                _ => candidate.route.upstream_route(),
+            };
+            if !client.seed_metadata_for_command(&candidate.lookup_name, &upstream, metadata) {
                 return Err(LpmError::Internal(format!(
                     "failed to retain validated upgrade metadata for '{}'",
                     candidate.lookup_name
@@ -929,13 +982,23 @@ fn seed_selected_metadata_for_install(
     Ok(())
 }
 
+fn public_npm_auth_for_package<'a>(
+    client: &RegistryClient,
+    route_table: &'a lpm_registry::RouteTable,
+    name: &str,
+) -> Option<&'a lpm_registry::npmrc::RegistryAuth> {
+    let package_url = format!("{}/{name}", client.npm_registry_url().trim_end_matches('/'));
+    route_table.auth_for_url(&package_url)
+}
+
 async fn fetch_metadata(
     client: &RegistryClient,
+    route_table: &lpm_registry::RouteTable,
     route: MetadataRoute,
     name: &str,
 ) -> Result<PackageMetadata, LpmError> {
     if !client.prefer_offline() {
-        return revalidate_metadata(client, route, name).await;
+        return revalidate_metadata(client, route_table, route, name).await;
     }
     match route {
         MetadataRoute::Lpm => {
@@ -946,16 +1009,25 @@ async fn fetch_metadata(
             })?;
             client.get_package_metadata(&package).await
         }
-        MetadataRoute::PublicNpm => client
-            .get_npm_metadata_direct_with_timings(name)
-            .await
-            .map(|result| result.metadata),
+        MetadataRoute::PublicNpm => {
+            if let Some(auth) = public_npm_auth_for_package(client, route_table, name) {
+                client
+                    .get_npm_metadata_from(client.npm_registry_url(), name, Some(auth))
+                    .await
+            } else {
+                client
+                    .get_npm_metadata_direct_with_timings(name)
+                    .await
+                    .map(|result| result.metadata)
+            }
+        }
         MetadataRoute::ConfiguredRegistry => client.get_npm_package_metadata_proxy_only(name).await,
     }
 }
 
 async fn revalidate_metadata(
     client: &RegistryClient,
+    route_table: &lpm_registry::RouteTable,
     route: MetadataRoute,
     name: &str,
 ) -> Result<PackageMetadata, LpmError> {
@@ -971,10 +1043,23 @@ async fn revalidate_metadata(
                 .await
                 .map(|result| result.metadata)
         }
-        MetadataRoute::PublicNpm => client
-            .revalidate_npm_metadata_direct_with_timings(name)
-            .await
-            .map(|result| result.metadata),
+        MetadataRoute::PublicNpm => {
+            if let Some(auth) = public_npm_auth_for_package(client, route_table, name) {
+                client
+                    .revalidate_npm_metadata_from_with_timings(
+                        client.npm_registry_url(),
+                        name,
+                        Some(auth),
+                    )
+                    .await
+                    .map(|result| result.metadata)
+            } else {
+                client
+                    .revalidate_npm_metadata_direct_with_timings(name)
+                    .await
+                    .map(|result| result.metadata)
+            }
+        }
         MetadataRoute::ConfiguredRegistry => {
             client
                 .revalidate_npm_package_metadata_proxy_only(name)
@@ -2956,7 +3041,7 @@ mod tests {
             .with_base_url("http://127.0.0.1:9")
             .clone_with_metadata_memory_cache();
         let mut candidates = vec![first, duplicate];
-        seed_selected_metadata_for_install(&client, &mut candidates).unwrap();
+        seed_selected_metadata_for_install(&client, None, &mut candidates).unwrap();
         assert!(
             candidates
                 .iter()

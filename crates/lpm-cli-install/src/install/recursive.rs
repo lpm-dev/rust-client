@@ -1173,6 +1173,10 @@ async fn run_selected_workspace_install(
         materialization_coordinator.set_workspace_root(workspace_root.clone());
         let shared_root_route_table =
             super::source_resolution::load_install_route_table(&workspace_root, client).ok();
+        let workspace_client_with_npmrc = shared_root_route_table
+            .as_ref()
+            .map(|rt| client.clone_with_config().with_npmrc_config(rt.npmrc_config()));
+        let client = workspace_client_with_npmrc.as_ref().unwrap_or(client);
         if lockfile_replay_ready
             && targets.len() > 1
             && options.omit_policy.is_default()

@@ -128,6 +128,17 @@ impl NpmrcConfig {
                 };
 
                 if is_credential_key
+                    && let Some((origin_part, _attr)) = split_scoped_key(key.as_ref())
+                    && let Some(scope) = AuthScope::from_npmrc_scope(origin_part)
+                    && !(scope.origin.host_lower == "registry.npmjs.org"
+                        && matches!(scope.origin.port, None | Some(443)))
+                    && (pure_env_ref.is_some_and(|env_ref| env_ref.name == "NPM_TOKEN")
+                        || contains_active_npm_token_env_ref(raw_value.value.as_ref()))
+                {
+                    cfg.npm_token_env_bound_other_host = true;
+                }
+
+                if is_credential_key
                     && let CredentialPolicy::RefuseLiteral { warning } = credential_policy
                     && pure_env_ref.is_none()
                 {
@@ -377,6 +388,39 @@ fn quoted_or(name: Option<&str>, fallback: &'static str) -> Cow<'static, str> {
     name.map_or(Cow::Borrowed(fallback), |name| {
         Cow::Owned(format!("'{name}'"))
     })
+}
+
+fn contains_active_npm_token_env_ref(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        if bytes[index] == b'\\' {
+            let start = index;
+            while index < bytes.len() && bytes[index] == b'\\' {
+                index += 1;
+            }
+            if (index - start) % 2 == 0
+                && (value[index..].starts_with("${NPM_TOKEN}")
+                    || value[index..].starts_with("${NPM_TOKEN?}"))
+            {
+                return true;
+            }
+            if index < bytes.len() && bytes[index] == b'$' {
+                index += 1;
+            }
+            continue;
+        }
+        if value[index..].starts_with("${NPM_TOKEN}") || value[index..].starts_with("${NPM_TOKEN?}")
+        {
+            return true;
+        }
+        index += value[index..]
+            .chars()
+            .next()
+            .expect("index is within value")
+            .len_utf8();
+    }
+    false
 }
 
 fn contains_active_env_interpolation(value: &str) -> bool {
@@ -4154,5 +4198,66 @@ mod tests {
             !acc.scope_registries.contains_key("@corp"),
             "empty project @scope:registry= still clears inherited scope registry"
         );
+    }
+
+    #[test]
+    fn npm_token_host_binding_respects_layer_precedence_and_rejects_refused_or_path_scoped_npmjs_lines()
+     {
+        let with_token = |name: &str| (name == "NPM_TOKEN").then(|| "corp_tok".to_string());
+
+        // 1. Higher layer overriding an npmjs binding must not leave `bound_npmjs` stuck true.
+        let mut user = NpmrcConfig::parse_layer(
+            "//npm.corp.internal/:_authToken=${NPM_TOKEN}\n\
+             //registry.npmjs.org/:_authToken=${NPM_TOKEN}\n",
+            "user/.npmrc",
+            &with_token,
+        );
+        let override_layer = NpmrcConfig::parse_layer(
+            "//registry.npmjs.org/:_authToken=other_token\n",
+            "project/.npmrc",
+            &with_token,
+        );
+        user.merge_over(override_layer);
+        user.finalize();
+        assert!(
+            user.npm_token_bound_exclusively_to_other_host("corp_tok"),
+            "overridden npmjs binding must no longer allow NPM_TOKEN fallback to registry.npmjs.org"
+        );
+
+        // 2. Refused untrusted project-layer npmjs line must not bypass user's other-host guard.
+        let mut user2 = NpmrcConfig::parse_layer(
+            "//npm.corp.internal/:_authToken=${NPM_TOKEN}\n",
+            "user/.npmrc",
+            &with_token,
+        );
+        let hostile_project = NpmrcConfig::parse_layer_with_options(
+            "//registry.npmjs.org/:_authToken=x${NPM_TOKEN}\n",
+            "project/.npmrc",
+            None,
+            true,
+            &with_token,
+        );
+        user2.merge_over(hostile_project);
+        user2.finalize();
+        assert!(
+            user2.npm_token_bound_exclusively_to_other_host("corp_tok"),
+            "refused project-layer npmjs line must not bypass other-host NPM_TOKEN protection"
+        );
+
+        // 3. Non-root path scope on registry.npmjs.org must not unlock root npmjs fallback.
+        let path_scoped = NpmrcConfig::parse(
+            "//npm.corp.internal/:_authToken=${NPM_TOKEN}\n\
+             //registry.npmjs.org/unused/:_authToken=${NPM_TOKEN}\n",
+            "user/.npmrc",
+            &with_token,
+        );
+        assert!(
+            path_scoped.npm_token_bound_exclusively_to_other_host("corp_tok"),
+            "non-root path-scoped npmjs auth must not bypass other-host NPM_TOKEN protection"
+        );
+
+        // 4. Escaped `\${NPM_TOKEN}` is not an active reference, while `${NPM_TOKEN?}` is.
+        assert!(!contains_active_npm_token_env_ref(r"\${NPM_TOKEN}"));
+        assert!(contains_active_npm_token_env_ref("user:${NPM_TOKEN?}"));
     }
 }

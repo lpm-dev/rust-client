@@ -627,9 +627,36 @@ pub(crate) fn read_mp8_consumer_dep_ranges(
     None
 }
 
-fn upstream_route_for_metadata_route(route: MetadataRoute) -> UpstreamRoute {
+fn public_npm_auth_for_package<'a>(
+    client: &RegistryClient,
+    route_table: Option<&'a lpm_registry::RouteTable>,
+    name: &str,
+) -> Option<&'a lpm_registry::npmrc::RegistryAuth> {
+    let route_table = route_table?;
+    let package_url = format!("{}/{name}", client.npm_registry_url().trim_end_matches('/'));
+    route_table.auth_for_url(&package_url)
+}
+
+fn upstream_route_for_metadata_route(
+    client: &RegistryClient,
+    route_table: Option<&lpm_registry::RouteTable>,
+    route: MetadataRoute,
+    name: &str,
+) -> UpstreamRoute {
     match route {
-        MetadataRoute::PublicNpm => UpstreamRoute::NpmDirect,
+        MetadataRoute::PublicNpm => {
+            if let Some(auth) = public_npm_auth_for_package(client, route_table, name) {
+                UpstreamRoute::Custom {
+                    target: lpm_registry::npmrc::RegistryTarget {
+                        base_url: Arc::from(client.npm_registry_url().trim_end_matches('/')),
+                        kind: lpm_registry::npmrc::RegistryKind::NpmCompatible,
+                    },
+                    auth: Some(Arc::new(auth.clone())),
+                }
+            } else {
+                UpstreamRoute::NpmDirect
+            }
+        }
         MetadataRoute::Lpm | MetadataRoute::ConfiguredRegistry => UpstreamRoute::LpmWorker,
     }
 }
@@ -643,8 +670,18 @@ enum WarmupProbeResult {
     Cold,
 }
 
+#[cfg(test)]
 async fn probe_warm_job(
     client: &RegistryClient,
+    release_age_policy: &lpm_resolver::ResolverPolicy,
+    job: &MetadataJob,
+) -> WarmupProbeResult {
+    probe_warm_job_with_routes(client, None, release_age_policy, job).await
+}
+
+async fn probe_warm_job_with_routes(
+    client: &RegistryClient,
+    route_table: Option<&lpm_registry::RouteTable>,
     release_age_policy: &lpm_resolver::ResolverPolicy,
     job: &MetadataJob,
 ) -> WarmupProbeResult {
@@ -654,7 +691,9 @@ async fn probe_warm_job(
             if release_age_policy.time_cutoff_applies_to_package(&canonical) {
                 return WarmupProbeResult::Cold;
             }
-            if !client.force_revalidate_metadata()
+            let npm_auth = public_npm_auth_for_package(client, route_table, &job.lookup_name);
+            if npm_auth.is_none()
+                && !client.force_revalidate_metadata()
                 && let Some(cache_dir) = client.cache_dir()
                 && let Some(proj) = try_read_local_public_npm_projection(
                     cache_dir,
@@ -669,7 +708,7 @@ async fn probe_warm_job(
             if let Some((proj, _)) = client
                 .read_direct_projected_if_fresh::<OutdatedProjection>(
                     &job.lookup_name,
-                    PublicNpmAccess::ANONYMOUS,
+                    PublicNpmAccess::from_auth(npm_auth),
                     (),
                 )
                 .await
@@ -1697,6 +1736,7 @@ pub async fn run(
         .collect();
     {
         let planning_client_ref = &planning_client;
+        let route_table_ref = read_context.as_ref().map(|ctx| &ctx.route_table);
         let release_age_policy_ref = &release_age_policy;
         let dependencies_ref = &dependencies;
         let roots_ref = &roots;
@@ -1821,8 +1861,9 @@ pub async fn run(
         // directly so it is never decoded twice.
         let mut remaining_jobs = jobs;
         if !offline && remaining_jobs.len() >= OUTDATED_WARMUP_MIN_JOBS {
-            match probe_warm_job(
+            match probe_warm_job_with_routes(
                 planning_client_ref,
+                route_table_ref,
                 release_age_policy_ref,
                 &remaining_jobs[0],
             )
@@ -1839,8 +1880,9 @@ pub async fn run(
                 WarmupProbeResult::Warm => {}
                 WarmupProbeResult::Cold => {
                     let warmup_job = remaining_jobs.remove(0);
-                    let warmup_res = execute_outdated_job(
+                    let warmup_res = execute_outdated_job_with_routes(
                         planning_client_ref,
+                        route_table_ref,
                         release_age_policy_ref,
                         dependencies_ref,
                         &warmup_job,
@@ -1853,8 +1895,9 @@ pub async fn run(
         }
 
         let fetches = futures::stream::iter(remaining_jobs.into_iter().map(|job| async move {
-            let result = execute_outdated_job(
+            let result = execute_outdated_job_with_routes(
                 planning_client_ref,
+                route_table_ref,
                 release_age_policy_ref,
                 dependencies_ref,
                 &job,
@@ -2134,8 +2177,21 @@ struct FetchedOutdatedMetadata {
     projection_slot: Option<ProjectionSlot>,
 }
 
+#[cfg(test)]
 async fn execute_outdated_job(
     client: &RegistryClient,
+    release_age_policy: &lpm_resolver::ResolverPolicy,
+    dependencies: &[DependencyEntry],
+    job: &MetadataJob,
+    offline: bool,
+) -> Result<PlannedOutdatedJob, LpmError> {
+    execute_outdated_job_with_routes(client, None, release_age_policy, dependencies, job, offline)
+        .await
+}
+
+async fn execute_outdated_job_with_routes(
+    client: &RegistryClient,
+    route_table: Option<&lpm_registry::RouteTable>,
     release_age_policy: &lpm_resolver::ResolverPolicy,
     dependencies: &[DependencyEntry],
     job: &MetadataJob,
@@ -2147,8 +2203,10 @@ async fn execute_outdated_job(
         .map(|index| dependencies[*index].version_range.as_str())
         .collect();
     let canonical = lpm_resolver::CanonicalKey::from_dep_name(&job.lookup_name);
+    let npm_auth = public_npm_auth_for_package(client, route_table, &job.lookup_name);
 
     if job.route == MetadataRoute::PublicNpm
+        && npm_auth.is_none()
         && !client.force_revalidate_metadata()
         && let Some(cache_dir) = client.cache_dir()
         && let Some(projection) = try_read_local_public_npm_projection(
@@ -2168,6 +2226,7 @@ async fn execute_outdated_job(
             payload: FetchedOutdatedPayload::Full(
                 fetch_cached_metadata_offline(
                     client,
+                    route_table,
                     job.route,
                     &job.lookup_name,
                     release_age_policy,
@@ -2178,7 +2237,7 @@ async fn execute_outdated_job(
             projection_slot: None,
         }
     } else {
-        fetch_metadata_with_projection(client, job.route, &job.lookup_name).await?
+        fetch_metadata_with_projection(client, route_table, job.route, &job.lookup_name).await?
     };
 
     if let FetchedOutdatedPayload::Projected(projection) = fetched.payload {
@@ -2188,6 +2247,7 @@ async fn execute_outdated_job(
         let mut metadata = projection.into_metadata();
         return finalize_full_outdated_job(
             client,
+            route_table,
             release_age_policy,
             job,
             &specs,
@@ -2205,6 +2265,7 @@ async fn execute_outdated_job(
     };
     let allowed = finalize_full_outdated_job(
         client,
+        route_table,
         release_age_policy,
         job,
         &specs,
@@ -2220,6 +2281,7 @@ async fn execute_outdated_job(
 #[allow(clippy::too_many_arguments)]
 async fn finalize_full_outdated_job(
     client: &RegistryClient,
+    route_table: Option<&lpm_registry::RouteTable>,
     release_age_policy: &lpm_resolver::ResolverPolicy,
     job: &MetadataJob,
     specs: &[&str],
@@ -2234,10 +2296,19 @@ async fn finalize_full_outdated_job(
 
     if !offline {
         let time_count_before = metadata.time.len();
+        let npm_auth = (job.route == MetadataRoute::PublicNpm)
+            .then(|| public_npm_auth_for_package(client, route_table, &job.lookup_name))
+            .flatten();
+        let routed_npm = npm_auth.map(|_| {
+            upstream_route_for_metadata_route(client, route_table, job.route, &job.lookup_name)
+        });
         let release_time_source = match job.route {
-            MetadataRoute::PublicNpm => {
-                crate::release_age_selection::ReleaseTimeMetadataSource::NpmDirect
-            }
+            MetadataRoute::PublicNpm => match routed_npm.as_ref() {
+                Some(route) => {
+                    crate::release_age_selection::ReleaseTimeMetadataSource::Routed(route)
+                }
+                None => crate::release_age_selection::ReleaseTimeMetadataSource::NpmDirect,
+            },
             MetadataRoute::Lpm | MetadataRoute::ConfiguredRegistry => {
                 crate::release_age_selection::ReleaseTimeMetadataSource::WorkerOnly
             }
@@ -2273,16 +2344,18 @@ async fn finalize_full_outdated_job(
 
 async fn fetch_cached_metadata_offline(
     client: &RegistryClient,
+    route_table: Option<&lpm_registry::RouteTable>,
     route: MetadataRoute,
     name: &str,
     release_age_policy: &lpm_resolver::ResolverPolicy,
 ) -> Result<PackageMetadata, LpmError> {
-    let upstream_route = upstream_route_for_metadata_route(route);
+    let upstream_route = upstream_route_for_metadata_route(client, route_table, route, name);
+    let npm_auth = public_npm_auth_for_package(client, route_table, name);
     let (mut metadata, loaded_from_full_packument) = if route == MetadataRoute::PublicNpm
         && let Some((projected, _)) = client
             .read_direct_projected_if_fresh::<OutdatedProjection>(
                 name,
-                PublicNpmAccess::ANONYMOUS,
+                PublicNpmAccess::from_auth(npm_auth),
                 (),
             )
             .await
@@ -2342,7 +2415,7 @@ async fn fetch_metadata(
     route: MetadataRoute,
     name: &str,
 ) -> Result<PackageMetadata, LpmError> {
-    fetch_metadata_with_projection(client, route, name)
+    fetch_metadata_with_projection(client, None, route, name)
         .await
         .map(|fetched| match fetched.payload {
             FetchedOutdatedPayload::Projected(projection) => projection.into_metadata(),
@@ -2352,6 +2425,7 @@ async fn fetch_metadata(
 
 async fn fetch_metadata_with_projection(
     client: &RegistryClient,
+    route_table: Option<&lpm_registry::RouteTable>,
     route: MetadataRoute,
     name: &str,
 ) -> Result<FetchedOutdatedMetadata, LpmError> {
@@ -2370,10 +2444,11 @@ async fn fetch_metadata_with_projection(
             })
         }
         MetadataRoute::PublicNpm => {
+            let npm_auth = public_npm_auth_for_package(client, route_table, name);
             let resolved = client
                 .get_npm_metadata_direct_resolution_with_timings::<OutdatedProjection>(
                     name,
-                    PublicNpmAccess::ANONYMOUS,
+                    PublicNpmAccess::from_auth(npm_auth),
                     MetadataFreshness::Registry,
                 )
                 .await?;
