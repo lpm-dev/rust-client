@@ -632,7 +632,7 @@ fn mark_types_of_used_packages(unseen: &[&DeclaredDependency], used: &mut [bool]
         .iter()
         .zip(used.iter())
         .filter(|(_, used)| **used)
-        .filter_map(|(entry, _)| runtime_to_types_package(&entry.name))
+        .filter_map(|(entry, _)| lpm_ast::definitely_typed_package_name(&entry.name))
         .collect();
     for (entry, used) in unseen.iter().zip(used) {
         *used |= types.contains(&entry.name);
@@ -836,6 +836,9 @@ impl ImportUsage {
             if !import.type_reference
                 && lpm_common::node_builtins::is_node_builtin(&import.specifier)
             {
+                if import.specifier == "buffer" && declared_names.contains("buffer") {
+                    used_packages.insert("buffer".to_owned());
+                }
                 uses_node_builtin = true;
                 continue;
             }
@@ -844,7 +847,7 @@ impl ImportUsage {
             };
             let resolved_pkg: Cow<'_, str> =
                 if import.type_reference && !declared_names.contains(raw_pkg) {
-                    runtime_to_types_package(raw_pkg)
+                    lpm_ast::definitely_typed_package_name(raw_pkg)
                         .map(Cow::Owned)
                         .unwrap_or(Cow::Borrowed(raw_pkg))
                 } else {
@@ -947,24 +950,13 @@ fn collect_entrypoints(value: &Value, paths: &mut Vec<String>) {
 fn absorb_type_package_usage(used: &mut BTreeSet<String>, uses_node_builtin: bool) {
     let imported: Vec<String> = used.iter().cloned().collect();
     for package in imported {
-        if let Some(types_package) = runtime_to_types_package(&package) {
+        if let Some(types_package) = lpm_ast::definitely_typed_package_name(&package) {
             used.insert(types_package);
         }
     }
     if uses_node_builtin {
         used.insert("@types/node".to_string());
     }
-}
-
-fn runtime_to_types_package(package: &str) -> Option<String> {
-    if package.starts_with("@types/") {
-        return None;
-    }
-    if let Some(rest) = package.strip_prefix('@') {
-        let (scope, name) = rest.split_once('/')?;
-        return Some(format!("@types/{}__{name}", scope));
-    }
-    Some(format!("@types/{package}"))
 }
 
 fn dependency_is_used(
@@ -2216,8 +2208,22 @@ mod tests {
     #[test]
     fn type_package_mapping_handles_scoped_runtime_packages() {
         assert_eq!(
-            runtime_to_types_package("@scope/pkg").as_deref(),
+            lpm_ast::definitely_typed_package_name("@scope/pkg").as_deref(),
             Some("@types/scope__pkg")
+        );
+    }
+
+    #[test]
+    fn import_usage_counts_declared_buffer_polyfill_as_used_for_bare_buffer_import() {
+        let declared = [DeclaredDependency {
+            name: "buffer".to_string(),
+            section: DEPENDENCY_SECTIONS[0],
+            spec: "^6.0.3".to_string(),
+        }];
+        let usage = ImportUsage::from_imports(vec![source_import("buffer", 1, false)], &declared);
+        assert!(
+            usage.used_packages.contains("buffer"),
+            "declared buffer polyfill must be counted as used so `lpm tidy --fix` does not remove it"
         );
     }
 
@@ -2233,6 +2239,7 @@ mod tests {
             line,
             package_name: crate::intelligence::extract_package_name(specifier),
             type_reference,
+            type_only: false,
             plugin_hint: false,
         }
     }
@@ -2267,6 +2274,7 @@ mod tests {
                     line: 3,
                     package_name: Some("lodash".to_string()),
                     type_reference: false,
+                    type_only: false,
                     plugin_hint: false,
                 },
                 SourceImport {
@@ -2275,6 +2283,7 @@ mod tests {
                     line: 3,
                     package_name: Some("lodash".to_string()),
                     type_reference: false,
+                    type_only: false,
                     plugin_hint: false,
                 },
                 SourceImport {
@@ -2283,6 +2292,7 @@ mod tests {
                     line: 8,
                     package_name: Some("lodash".to_string()),
                     type_reference: false,
+                    type_only: false,
                     plugin_hint: false,
                 },
                 SourceImport {
@@ -2291,6 +2301,7 @@ mod tests {
                     line: 1,
                     package_name: Some("lodash".to_string()),
                     type_reference: false,
+                    type_only: false,
                     plugin_hint: false,
                 },
             ],
@@ -2518,6 +2529,7 @@ mod tests {
             line,
             package_name: crate::intelligence::extract_package_name(specifier),
             type_reference: false,
+            type_only: false,
             plugin_hint: true,
         };
 

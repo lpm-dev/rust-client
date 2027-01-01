@@ -3290,17 +3290,6 @@ fn collect_manifest_entrypoints_from_disk(pkg_dir: &Path) -> Vec<String> {
     entrypoints
 }
 
-fn runtime_to_types_package(package: &str) -> Option<String> {
-    if package.starts_with("@types/") {
-        return None;
-    }
-    if let Some(rest) = package.strip_prefix('@') {
-        let (scope, name) = rest.split_once('/')?;
-        return Some(format!("@types/{scope}__{name}"));
-    }
-    Some(format!("@types/{package}"))
-}
-
 fn is_dev_recommended_import_path(project_dir: &Path, file_path: &Path) -> bool {
     let rel = file_path.strip_prefix(project_dir).unwrap_or(file_path);
     let mut components = rel.components().filter_map(|component| match component {
@@ -3487,7 +3476,7 @@ fn scan_post_migrate_phantoms(
             };
             let resolved_pkg: std::borrow::Cow<'_, str> =
                 if import.type_reference && !declared.contains(raw_pkg) {
-                    match runtime_to_types_package(raw_pkg) {
+                    match lpm_ast::definitely_typed_package_name(raw_pkg) {
                         Some(types_pkg) if declared.contains(types_pkg.as_str()) => {
                             std::borrow::Cow::Owned(types_pkg)
                         }
@@ -3524,10 +3513,10 @@ fn scan_post_migrate_phantoms(
                 });
         }
 
-        let mut pkg_rows: Vec<(String, PackageSiteAggregate<'_>)> = per_pkg.into_iter().collect();
-        pkg_rows.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)));
-
-        for (pkg_name, agg) in pkg_rows {
+        let mut target_rows: Vec<(usize, MigratePhantomDependency)> = Vec::new();
+        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (pkg_name, agg) in per_pkg {
+            seen_names.insert(pkg_name.clone());
             let rel_file = agg
                 .first_file
                 .strip_prefix(&dir)
@@ -3537,15 +3526,92 @@ fn scan_post_migrate_phantoms(
             let available_via = installed_names
                 .contains(&pkg_name)
                 .then(|| "available as a transitive dependency".to_string());
-            findings.push(MigratePhantomDependency {
-                package: pkg_name,
-                file: rel_file,
-                line: agg.first_line,
-                dev_recommended: agg.all_dev,
-                available_via,
-                member: member_label.clone(),
-            });
+            target_rows.push((
+                agg.count,
+                MigratePhantomDependency {
+                    package: pkg_name,
+                    file: rel_file,
+                    line: agg.first_line,
+                    dev_recommended: agg.all_dev,
+                    available_via,
+                    member: member_label.clone(),
+                },
+            ));
         }
+
+        let mut declared_with_root = declared.clone();
+        if member_label.is_some() {
+            declared_with_root.extend(
+                root_pkg
+                    .dependencies
+                    .keys()
+                    .chain(root_pkg.dev_dependencies.keys())
+                    .chain(root_pkg.optional_dependencies.keys())
+                    .chain(root_pkg.peer_dependencies.keys())
+                    .map(String::as_str),
+            );
+        }
+        for extra in lpm_ast::detect_missing_transitive_types_phantoms(
+            &dir,
+            &imports,
+            &declared_with_root,
+            &excluded,
+            &installed_names,
+        )
+        .into_iter()
+        .chain(lpm_ast::detect_browser_polyfill_builtin_phantoms(
+            &dir,
+            &imports,
+            &declared_with_root,
+            &excluded,
+            &installed_names,
+        )) {
+            if seen_names.insert(extra.package_name.clone()) {
+                let rel_file = extra
+                    .file
+                    .strip_prefix(&dir)
+                    .unwrap_or(&extra.file)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let dev_recommended = if extra.package_name.starts_with("@types/") {
+                    true
+                } else if extra.package_name == "buffer" {
+                    let mut saw_site = false;
+                    let mut all_dev = true;
+                    for import in &imports {
+                        if !import.plugin_hint
+                            && !import.type_reference
+                            && !import.type_only
+                            && (import.specifier == "buffer" || import.specifier == "buffer/")
+                            && !lpm_ast::is_non_browser_node_path(&dir, import.file.as_ref())
+                        {
+                            saw_site = true;
+                            all_dev &= is_dev_recommended_import_path(&dir, import.file.as_ref());
+                        }
+                    }
+                    if saw_site {
+                        all_dev
+                    } else {
+                        is_dev_recommended_import_path(&dir, &extra.file)
+                    }
+                } else {
+                    is_dev_recommended_import_path(&dir, &extra.file)
+                };
+                target_rows.push((
+                    extra.import_count,
+                    MigratePhantomDependency {
+                        package: extra.package_name,
+                        file: rel_file,
+                        line: extra.line,
+                        dev_recommended,
+                        available_via: extra.available_via,
+                        member: member_label.clone(),
+                    },
+                ));
+            }
+        }
+        target_rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.package.cmp(&b.1.package)));
+        findings.extend(target_rows.into_iter().map(|(_, finding)| finding));
     }
 
     (findings, scan_warnings)

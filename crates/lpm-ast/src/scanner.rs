@@ -58,6 +58,9 @@ pub struct SourceImport {
     pub package_name: Option<String>,
     /// Whether this is a TypeScript reference to a type provider.
     pub type_reference: bool,
+    /// Whether this is a TypeScript type-only import (`import type ...`,
+    /// `export type ...`, `import("x").T`, or `import type x = require("x")`).
+    pub type_only: bool,
     /// Whether this entry is a runtime plugin hint (e.g. Pino transport or Express view engine)
     /// that marks declared dependencies as used without claiming phantom imports.
     pub plugin_hint: bool,
@@ -112,7 +115,7 @@ pub(crate) const SOURCE_SCAN_BATCH_MAX_FILES: usize = 256;
 pub(crate) const SOURCE_SCAN_BATCH_MAX_DIRS: usize = 32;
 pub(crate) const SOURCE_SCAN_BATCH_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const SOURCE_SCAN_MAX_WORKERS: usize = 8;
-const SOURCE_IMPORT_CACHE_MAGIC: &[u8; 8] = b"LPMSIC05";
+const SOURCE_IMPORT_CACHE_MAGIC: &[u8; 8] = b"LPMSIC06";
 pub(crate) const SOURCE_IMPORT_SCANNER_VERSION: &str = match option_env!("LPM_BUILD_VERSION") {
     Some(version) if !version.is_empty() => version,
     _ => env!("CARGO_PKG_VERSION"),
@@ -217,6 +220,7 @@ enum CachedImportKind {
     TypeOnly = 1,
     TypeReference = 2,
     RuntimePluginHint = 3,
+    StaticTypeOnly = 4,
 }
 
 impl CachedImportKind {
@@ -226,6 +230,7 @@ impl CachedImportKind {
             1 => Some(Self::TypeOnly),
             2 => Some(Self::TypeReference),
             3 => Some(Self::RuntimePluginHint),
+            4 => Some(Self::StaticTypeOnly),
             _ => None,
         }
     }
@@ -1487,25 +1492,26 @@ fn materialize_cached_imports(
     let shared_file: Arc<Path> = Arc::from(display_path);
     let mut out = Vec::with_capacity(raw.len());
     for item in raw {
-        let (type_reference, plugin_hint) = match item.kind {
-            CachedImportKind::Runtime => (false, false),
+        let (type_reference, type_only, plugin_hint) = match item.kind {
+            CachedImportKind::Runtime => (false, false, false),
+            CachedImportKind::StaticTypeOnly => (false, true, false),
             CachedImportKind::TypeOnly => {
                 if !include_declarations {
                     continue;
                 }
-                (false, false)
+                (false, true, false)
             }
             CachedImportKind::RuntimePluginHint => {
                 if !include_declarations {
                     continue;
                 }
-                (false, true)
+                (false, false, true)
             }
             CachedImportKind::TypeReference => {
                 if !include_declarations {
                     continue;
                 }
-                (true, false)
+                (true, false, false)
             }
         };
         let Some(pkg) = filter_external_specifier(
@@ -1528,6 +1534,7 @@ fn materialize_cached_imports(
             line: item.line as usize,
             package_name: pkg.map(str::to_owned),
             type_reference,
+            type_only,
             plugin_hint,
         });
     }
@@ -1937,6 +1944,40 @@ fn parse_imports_from_source_inner(
         .module_record
         .as_ref()
         .expect("build_module_record is enabled for import scanning");
+    // OXC sets `occurrence.is_type` for statement-level `import type` /
+    // `export type`, but not when every inline specifier in `import { type X }`
+    // or `export { type X } from ...` is type-only. Collect those spans cheaply.
+    let mut inline_type_only_spans: Vec<u32> = Vec::new();
+    for stmt in &parsed.program.body {
+        match stmt {
+            oxc_ast::ast::Statement::ImportDeclaration(decl) => {
+                if !decl.import_kind.is_type()
+                    && let Some(specifiers) = &decl.specifiers
+                    && !specifiers.is_empty()
+                    && specifiers.iter().all(|spec| {
+                        matches!(
+                            spec,
+                            ImportDeclarationSpecifier::ImportSpecifier(named)
+                                if named.import_kind.is_type()
+                        )
+                    })
+                {
+                    inline_type_only_spans.push(decl.span.start);
+                }
+            }
+            oxc_ast::ast::Statement::ExportFromDeclaration(decl)
+                if !decl.export_kind.is_type()
+                    && !decl.specifiers.is_empty()
+                    && decl
+                        .specifiers
+                        .iter()
+                        .all(|spec| spec.export_kind.is_type()) =>
+            {
+                inline_type_only_spans.push(decl.span.start);
+            }
+            _ => {}
+        }
+    }
     // Tuple: (byte_offset, specifier, kind). Non-relative, non-subpath
     // specifiers are kept before alias filtering so cache hits can re-apply
     // alias changes without reparsing.
@@ -1947,11 +1988,16 @@ fn parse_imports_from_source_inner(
         let spec = specifier.as_str();
         if !spec.starts_with('.') && !spec.starts_with('/') && !spec.starts_with('#') {
             for occurrence in occurrences {
-                found.push((
-                    occurrence.statement_span.start,
-                    Cow::Borrowed(spec),
-                    CachedImportKind::Runtime,
-                ));
+                let is_type_only = occurrence.is_type
+                    || inline_type_only_spans
+                        .binary_search(&occurrence.statement_span.start)
+                        .is_ok();
+                let kind = if is_type_only {
+                    CachedImportKind::StaticTypeOnly
+                } else {
+                    CachedImportKind::Runtime
+                };
+                found.push((occurrence.statement_span.start, Cow::Borrowed(spec), kind));
             }
         }
     }
@@ -2072,6 +2118,10 @@ fn parse_imports_from_source_inner(
             }
         }
         let type_reference = kind == CachedImportKind::TypeReference;
+        let type_only = matches!(
+            kind,
+            CachedImportKind::TypeOnly | CachedImportKind::StaticTypeOnly
+        );
         let plugin_hint = kind == CachedImportKind::RuntimePluginHint;
         if let Some(pkg) =
             filter_external_specifier(spec_str, include_declarations || type_reference, aliases)
@@ -2092,6 +2142,7 @@ fn parse_imports_from_source_inner(
                 line,
                 package_name,
                 type_reference,
+                type_only,
                 plugin_hint,
             });
         }
@@ -2663,11 +2714,15 @@ impl<'a> Visit<'a> for RuntimeImportCollector<'_, '_> {
     }
 
     fn visit_ts_import_equals_declaration(&mut self, import: &TSImportEqualsDeclaration<'a>) {
-        if self.include_types
-            && let TSModuleReference::ExternalModuleReference(reference) = &import.module_reference
+        if let TSModuleReference::ExternalModuleReference(reference) = &import.module_reference
             && let Some(source) = reference.expression.value.as_str()
         {
-            self.record(import.span.start, source, CachedImportKind::TypeOnly);
+            let kind = if import.import_kind.is_type() {
+                CachedImportKind::StaticTypeOnly
+            } else {
+                CachedImportKind::Runtime
+            };
+            self.record(import.span.start, source, kind);
         }
         walk_ts_import_equals_declaration(self, import);
     }
@@ -3248,6 +3303,10 @@ fn is_valid_npm_segment(s: &str) -> bool {
 #[derive(Debug)]
 struct BaseUrlRoot {
     path: PathBuf,
+    project_dir: PathBuf,
+    /// Cloned project directory handle pinned to the scanner's opened root so
+    /// lazy `package.json` checks stay bound to the same directory tree.
+    project_handle: Option<Dir>,
     /// Opened handle to the in-project `baseUrl` directory pinned to the
     /// scanner's project handle so lazy probes stay bound to the same tree as
     /// source discovery and top-level enumeration. `None` only when `baseUrl`
@@ -3258,12 +3317,24 @@ struct BaseUrlRoot {
     /// segment (or stem, for single-segment specifiers) is absent from this set
     /// cannot resolve under `path` and short-circuits with zero syscalls.
     top_level_names: Option<HashSet<String>>,
+    /// Lazily loaded package names declared in `project_dir/package.json`.
+    /// Consulted only when a `baseUrl` probe resolves solely to a `.d.ts` file
+    /// so ambient module shims (`src/left-pad.d.ts`) never shadow real packages.
+    declared_packages: std::sync::OnceLock<HashSet<String>>,
     /// Memoized resolution cache for specifiers that pass the top-level filter
     /// (or when `read_dir` was unavailable).
     cache: DashMap<String, bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BaseUrlResolution {
+    None,
+    RuntimeOrDir,
+    DeclarationOnly(String),
+}
+
 const BASE_URL_TOP_LEVEL_ENTRY_CAP: usize = 2048;
+const BASE_URL_DTS_SHIM_INSPECT_CAP_BYTES: u64 = 64 * 1024;
 
 impl BaseUrlRoot {
     fn new(project_handle: Option<&Dir>, project_dir: &Path, base_url_raw: &str) -> Self {
@@ -3272,10 +3343,101 @@ impl BaseUrlRoot {
             open_base_url_dir_and_names_with_hook(project_handle, project_dir, base_url_raw, || {});
         Self {
             path,
+            project_dir: project_dir.to_path_buf(),
+            project_handle: project_handle.and_then(|dir| dir.try_clone().ok()),
             base_dir,
             top_level_names,
+            declared_packages: std::sync::OnceLock::new(),
             cache: DashMap::new(),
         }
+    }
+
+    fn read_base_url_dts_snippet(&self, rel_dts: &str) -> Option<String> {
+        use std::io::Read as _;
+
+        if !is_safe_base_url_relative_specifier(rel_dts) {
+            return None;
+        }
+        let file = match &self.base_dir {
+            Some(dir) => {
+                let opened = dir.open(rel_dts).ok()?;
+                if !opened.metadata().ok()?.is_file() {
+                    return None;
+                }
+                opened
+            }
+            None => {
+                let target = self.path.join(rel_dts);
+                let meta = std::fs::symlink_metadata(&target).ok()?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return None;
+                }
+                let opened = std::fs::File::open(target).ok()?;
+                if !opened.metadata().ok()?.is_file() {
+                    return None;
+                }
+                cap_std::fs::File::from_std(opened)
+            }
+        };
+        let mut buf = Vec::new();
+        file.take(BASE_URL_DTS_SHIM_INSPECT_CAP_BYTES)
+            .read_to_end(&mut buf)
+            .ok()?;
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    fn is_external_package_declaration_shim(&self, specifier: &str, rel_dts: &str) -> bool {
+        let Some(pkg) = extract_package_name_str(specifier) else {
+            return false;
+        };
+        let declared = self.declared_packages.get_or_init(|| {
+            let mut out = HashSet::new();
+            let raw = match &self.project_handle {
+                Some(project) => {
+                    read_regular_config_in_dir(project, &self.project_dir, "package.json")
+                        .ok()
+                        .flatten()
+                }
+                None => lpm_common::read_text_file_capped(
+                    &self.project_dir.join("package.json"),
+                    lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                )
+                .ok(),
+            };
+            let Some(raw) = raw else {
+                return out;
+            };
+            let Ok(val) =
+                serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&raw))
+            else {
+                return out;
+            };
+            for section in [
+                "dependencies",
+                "devDependencies",
+                "optionalDependencies",
+                "peerDependencies",
+            ] {
+                if let Some(map) = val.get(section).and_then(serde_json::Value::as_object) {
+                    for key in map.keys() {
+                        out.insert(key.clone());
+                    }
+                }
+            }
+            out
+        });
+        if declared.contains(pkg) {
+            return true;
+        }
+        if self
+            .read_base_url_dts_snippet(rel_dts)
+            .is_some_and(|content| dts_declares_ambient_module_for(&content, specifier, pkg))
+        {
+            return true;
+        }
+        // Only check project-local `node_modules` (not ancestor directories up to
+        // `$HOME`) so an unrelated global/parent package never shadows a local `.d.ts`.
+        self.project_dir.join("node_modules").join(pkg).is_dir()
     }
 
     fn resolves(&self, specifier: &str) -> bool {
@@ -3290,13 +3452,122 @@ impl BaseUrlRoot {
         if let Some(cached) = self.cache.get(specifier) {
             return *cached;
         }
-        let resolved = match &self.base_dir {
+        let resolution = match &self.base_dir {
             Some(dir) => specifier_resolves_under_base_url_dir(dir, specifier),
             None => specifier_resolves_under_base_url_uncached(&self.path, specifier),
+        };
+        let resolved = match resolution {
+            BaseUrlResolution::None => false,
+            BaseUrlResolution::RuntimeOrDir => true,
+            BaseUrlResolution::DeclarationOnly(rel_dts) => {
+                !self.is_external_package_declaration_shim(specifier, &rel_dts)
+            }
         };
         self.cache.insert(specifier.to_owned(), resolved);
         resolved
     }
+}
+
+/// Detect ambient external-module shims (`declare module "pkg"` or
+/// `declare module "pkg/*"`) inside a `.d.ts` file placed under `baseUrl`,
+/// ignoring comments and string literals.
+fn dts_declares_ambient_module_for(content: &str, specifier: &str, pkg: &str) -> bool {
+    let bytes = content.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let skip_ws_and_comments = |mut idx: usize| -> usize {
+        while idx < len {
+            let b = bytes[idx];
+            if b.is_ascii_whitespace() {
+                idx += 1;
+            } else if b == b'/' && idx + 1 < len && bytes[idx + 1] == b'/' {
+                idx += 2;
+                while idx < len && bytes[idx] != b'\n' {
+                    idx += 1;
+                }
+            } else if b == b'/' && idx + 1 < len && bytes[idx + 1] == b'*' {
+                idx += 2;
+                while idx + 1 < len && !(bytes[idx] == b'*' && bytes[idx + 1] == b'/') {
+                    idx += 1;
+                }
+                idx = (idx + 2).min(len);
+            } else {
+                break;
+            }
+        }
+        idx
+    };
+
+    while i < len {
+        let next = skip_ws_and_comments(i);
+        if next != i {
+            i = next;
+            continue;
+        }
+        let b = bytes[i];
+        // Skip string and template literals so commented/quoted examples don't trigger.
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let quote = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if is_ident(b) {
+            let start = i;
+            while i < len && is_ident(bytes[i]) {
+                i += 1;
+            }
+            if &content[start..i] == "declare" {
+                let mod_start = skip_ws_and_comments(i);
+                // Require at least one separator (whitespace or comment) between `declare` and `module`.
+                if mod_start > i
+                    && content[mod_start..].starts_with("module")
+                    && !bytes
+                        .get(mod_start + "module".len())
+                        .copied()
+                        .is_some_and(is_ident)
+                {
+                    let quote_pos = skip_ws_and_comments(mod_start + "module".len());
+                    if let Some(&q @ (b'"' | b'\'')) = bytes.get(quote_pos) {
+                        let mut end = quote_pos + 1;
+                        while end < len && bytes[end] != q && bytes[end] != b'\n' {
+                            if bytes[end] == b'\\' {
+                                end = (end + 2).min(len);
+                                continue;
+                            }
+                            end += 1;
+                        }
+                        if end < len && bytes[end] == q {
+                            let target = &content[quote_pos + 1..end];
+                            if target == specifier
+                                || target == pkg
+                                || target
+                                    .strip_suffix('*')
+                                    .is_some_and(|prefix| specifier.starts_with(prefix))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -3389,11 +3660,22 @@ fn open_base_url_dir_and_names_with_hook(
             // falsely reject a matching import.
             return (Some(dir), None);
         };
-        names.insert(name_str.to_ascii_lowercase());
+        let lower = name_str.to_ascii_lowercase();
+        names.insert(lower.clone());
         if let Some(stem) = Path::new(name_str).file_stem().and_then(|s| s.to_str())
             && stem != name_str
         {
             names.insert(stem.to_ascii_lowercase());
+        }
+        // Strip multi-part declaration suffixes so top-level `foo.d.ts` isn't
+        // rejected by the negative cache when imported as `foo` or `foo.js`.
+        for dts_suffix in [".d.ts", ".d.mts", ".d.cts"] {
+            if let Some(dts_stem) = lower.strip_suffix(dts_suffix)
+                && !dts_stem.is_empty()
+            {
+                names.insert(dts_stem.to_string());
+                break;
+            }
         }
     }
     (Some(dir), Some(names))
@@ -3712,60 +3994,270 @@ fn absorb_alias_key(key: &str, aliases: &mut ProjectAliases) {
 }
 
 static LOCAL_IMPORT_EXTENSIONS: &[&str] = &[
-    "js", "jsx", "ts", "tsx", "mjs", "cjs", "json", "css", "scss", "sass", "less", "md", "mdx",
+    "js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "json", "css", "scss", "sass", "less",
+    "md", "mdx",
 ];
 
-fn specifier_resolves_under_base_url_dir(base_dir: &Dir, specifier: &str) -> bool {
-    if specifier.is_empty() {
-        return false;
-    }
+static LOCAL_DECLARATION_EXTENSIONS: &[&str] = &["d.ts", "d.mts", "d.cts"];
 
-    if let Ok(metadata) = base_dir.metadata(specifier)
-        && (metadata.is_file() || metadata.is_dir())
-    {
-        return true;
-    }
-
-    let mut probe = PathBuf::from(specifier);
-    for extension in LOCAL_IMPORT_EXTENSIONS {
-        if !probe.set_extension(extension) {
-            break;
-        }
-        if base_dir
-            .metadata(&probe)
-            .is_ok_and(|metadata| metadata.is_file())
-        {
-            return true;
-        }
-    }
-
-    false
+fn is_declaration_specifier(specifier: &str) -> bool {
+    specifier.ends_with(".d.ts") || specifier.ends_with(".d.mts") || specifier.ends_with(".d.cts")
 }
 
-fn specifier_resolves_under_base_url_uncached(base_url_root: &Path, specifier: &str) -> bool {
-    if specifier.is_empty() {
+fn is_safe_base_url_relative_specifier(specifier: &str) -> bool {
+    if specifier.is_empty()
+        || specifier.contains('\0')
+        || specifier.contains('\\')
+        || specifier.starts_with('/')
+    {
         return false;
     }
+    let mut has_normal = false;
+    for component in Path::new(specifier).components() {
+        match component {
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    has_normal
+}
 
-    let mut probe = PathBuf::with_capacity(base_url_root.as_os_str().len() + specifier.len() + 8);
-    probe.push(base_url_root);
-    probe.push(specifier);
-    if let Ok(metadata) = std::fs::metadata(&probe)
-        && (metadata.is_file() || metadata.is_dir())
+fn ts_remapped_specifier_extensions(
+    specifier: &str,
+) -> Option<(&str, &'static [&'static str], &'static [&'static str])> {
+    let (stem, runtime_replacements, decl_replacements): (
+        &str,
+        &'static [&'static str],
+        &'static [&'static str],
+    ) = if let Some(stem) = specifier.strip_suffix(".js") {
+        (stem, &["ts", "tsx", "jsx"], &["d.ts"])
+    } else if let Some(stem) = specifier.strip_suffix(".jsx") {
+        (stem, &["tsx", "ts", "js"], &["d.ts"])
+    } else if let Some(stem) = specifier.strip_suffix(".mjs") {
+        (stem, &["mts"], &["d.mts"])
+    } else {
+        let stem = specifier.strip_suffix(".cjs")?;
+        (stem, &["cts"], &["d.cts"])
+    };
+    if stem.is_empty() || stem.ends_with('/') {
+        return None;
+    }
+    Some((stem, runtime_replacements, decl_replacements))
+}
+
+fn specifier_resolves_under_base_url_dir(base_dir: &Dir, specifier: &str) -> BaseUrlResolution {
+    if !is_safe_base_url_relative_specifier(specifier) {
+        return BaseUrlResolution::None;
+    }
+
+    if let Ok(metadata) = base_dir.metadata(specifier) {
+        if metadata.is_dir() {
+            return BaseUrlResolution::RuntimeOrDir;
+        }
+        if metadata.is_file() {
+            return if is_declaration_specifier(specifier) {
+                BaseUrlResolution::DeclarationOnly(specifier.to_owned())
+            } else {
+                BaseUrlResolution::RuntimeOrDir
+            };
+        }
+    }
+
+    let mut candidate = String::with_capacity(specifier.len() + 6);
+    let mut remapped_decl: Option<(&str, &'static [&'static str])> = None;
+    if let Some((stem, runtime_replacements, decl_replacements)) =
+        ts_remapped_specifier_extensions(specifier)
     {
-        return true;
+        candidate.push_str(stem);
+        let stem_len = candidate.len();
+        for extension in runtime_replacements {
+            candidate.truncate(stem_len);
+            candidate.push('.');
+            candidate.push_str(extension);
+            if base_dir
+                .metadata(&candidate)
+                .is_ok_and(|metadata| metadata.is_file())
+            {
+                return BaseUrlResolution::RuntimeOrDir;
+            }
+        }
+        remapped_decl = Some((stem, decl_replacements));
+        candidate.clear();
     }
 
+    candidate.push_str(specifier);
+    let base_len = candidate.len();
     for extension in LOCAL_IMPORT_EXTENSIONS {
-        if !probe.set_extension(extension) {
-            break;
-        }
-        if probe.is_file() {
-            return true;
+        candidate.truncate(base_len);
+        candidate.push('.');
+        candidate.push_str(extension);
+        if base_dir
+            .metadata(&candidate)
+            .is_ok_and(|metadata| metadata.is_file())
+        {
+            return BaseUrlResolution::RuntimeOrDir;
         }
     }
 
-    false
+    if let Some((stem, decl_replacements)) = remapped_decl {
+        candidate.clear();
+        candidate.push_str(stem);
+        let stem_len = candidate.len();
+        for extension in decl_replacements {
+            candidate.truncate(stem_len);
+            candidate.push('.');
+            candidate.push_str(extension);
+            if base_dir
+                .metadata(&candidate)
+                .is_ok_and(|metadata| metadata.is_file())
+            {
+                return BaseUrlResolution::DeclarationOnly(candidate);
+            }
+        }
+    }
+
+    candidate.clear();
+    candidate.push_str(specifier);
+    for extension in LOCAL_DECLARATION_EXTENSIONS {
+        candidate.truncate(base_len);
+        candidate.push('.');
+        candidate.push_str(extension);
+        if base_dir
+            .metadata(&candidate)
+            .is_ok_and(|metadata| metadata.is_file())
+        {
+            return BaseUrlResolution::DeclarationOnly(candidate);
+        }
+    }
+
+    BaseUrlResolution::None
+}
+
+fn specifier_resolves_under_base_url_uncached(
+    base_url_root: &Path,
+    specifier: &str,
+) -> BaseUrlResolution {
+    if !is_safe_base_url_relative_specifier(specifier) {
+        return BaseUrlResolution::None;
+    }
+
+    let base_probe = base_url_root.join(specifier);
+    if let Ok(metadata) = std::fs::metadata(&base_probe) {
+        if metadata.is_dir() {
+            return BaseUrlResolution::RuntimeOrDir;
+        }
+        if metadata.is_file() {
+            return if is_declaration_specifier(specifier) {
+                BaseUrlResolution::DeclarationOnly(specifier.to_owned())
+            } else {
+                BaseUrlResolution::RuntimeOrDir
+            };
+        }
+    }
+
+    let probe_stem_extensions = |stem: &str, extensions: &[&str]| -> Option<String> {
+        let stem_path = base_url_root.join(stem);
+        if let Some(stem_str) = stem_path.to_str() {
+            let mut candidate = String::with_capacity(stem_str.len() + 6);
+            candidate.push_str(stem_str);
+            let stem_len = candidate.len();
+            for extension in extensions {
+                candidate.truncate(stem_len);
+                candidate.push('.');
+                candidate.push_str(extension);
+                if Path::new(&candidate).is_file() {
+                    return Some(format!("{stem}.{extension}"));
+                }
+            }
+        } else {
+            let mut candidate = String::with_capacity(stem.len() + 6);
+            candidate.push_str(stem);
+            let stem_len = candidate.len();
+            for extension in extensions {
+                candidate.truncate(stem_len);
+                candidate.push('.');
+                candidate.push_str(extension);
+                if base_url_root.join(&candidate).is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    };
+
+    let mut remapped_decl: Option<(&str, &'static [&'static str])> = None;
+    if let Some((stem, runtime_replacements, decl_replacements)) =
+        ts_remapped_specifier_extensions(specifier)
+    {
+        if probe_stem_extensions(stem, runtime_replacements).is_some() {
+            return BaseUrlResolution::RuntimeOrDir;
+        }
+        remapped_decl = Some((stem, decl_replacements));
+    }
+
+    let mut buf = base_probe.to_str().map(|s| {
+        let mut out = String::with_capacity(s.len() + 6);
+        out.push_str(s);
+        out
+    });
+    if probe_extensions_on_base(&mut buf, base_url_root, specifier, LOCAL_IMPORT_EXTENSIONS)
+        .is_some()
+    {
+        return BaseUrlResolution::RuntimeOrDir;
+    }
+
+    if let Some((stem, decl_replacements)) = remapped_decl
+        && let Some(rel) = probe_stem_extensions(stem, decl_replacements)
+    {
+        return BaseUrlResolution::DeclarationOnly(rel);
+    }
+
+    if let Some(ext) = probe_extensions_on_base(
+        &mut buf,
+        base_url_root,
+        specifier,
+        LOCAL_DECLARATION_EXTENSIONS,
+    ) {
+        return BaseUrlResolution::DeclarationOnly(format!("{specifier}.{ext}"));
+    }
+
+    BaseUrlResolution::None
+}
+
+fn probe_extensions_on_base(
+    buf: &mut Option<String>,
+    base_url_root: &Path,
+    specifier: &str,
+    extensions: &[&'static str],
+) -> Option<&'static str> {
+    if let Some(candidate) = buf.as_mut() {
+        let base_len = candidate.len();
+        for &extension in extensions {
+            candidate.truncate(base_len);
+            candidate.push('.');
+            candidate.push_str(extension);
+            if Path::new(candidate.as_str()).is_file() {
+                return Some(extension);
+            }
+        }
+        candidate.truncate(base_len);
+    } else {
+        let mut candidate = String::with_capacity(specifier.len() + 6);
+        candidate.push_str(specifier);
+        let base_len = candidate.len();
+        for &extension in extensions {
+            candidate.truncate(base_len);
+            candidate.push('.');
+            candidate.push_str(extension);
+            if base_url_root.join(&candidate).is_file() {
+                return Some(extension);
+            }
+        }
+    }
+    None
 }
 
 /// Parses JSON with comments and trailing commas, as tsconfig files use.
@@ -4552,6 +5044,7 @@ mod tests {
         std::fs::write(root.join("src/components/index.tsx"), "export default 1;").unwrap();
         std::fs::write(root.join("src/SingleFile.ts"), "export const x = 1;").unwrap();
         std::fs::write(root.join("src/foo.ts"), "export const y = 1;").unwrap();
+        std::fs::write(root.join("src/foo.bar.ts"), "export const z = 2;").unwrap();
         std::fs::write(
             root.join("tsconfig.json"),
             r#"{ "compilerOptions": { "baseUrl": "src" } }"#,
@@ -4573,7 +5066,9 @@ mod tests {
         assert!(aliases.matches("utils/math"));
         assert!(aliases.matches("components"));
         assert!(aliases.matches("SingleFile"));
+        assert!(aliases.matches("foo.js"));
         assert!(aliases.matches("foo.bar"));
+        assert!(!aliases.matches("foo.baz"));
         assert!(!aliases.matches("utils/does-not-exist"));
         assert_eq!(base_root.cache.get("utils/math").map(|v| *v), Some(true));
         assert_eq!(
@@ -6028,6 +6523,378 @@ export { clearReq, innerShadow };
                 .count(),
             1,
             "dist/tools/run.js inside a nested named package must still be scanned even when main opens dist/"
+        );
+    }
+
+    #[test]
+    fn base_url_resolution_appends_extension_for_dotted_filenames() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/utils")).unwrap();
+        std::fs::create_dir_all(root.join("src/components")).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":"src","module":"esnext","moduleResolution":"bundler","noEmit":true},"include":["src"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/utils/concepts.helpers.ts"),
+            "export const a = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/components/common.styles.ts"),
+            "export const b = 2;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main.ts"),
+            "import { a } from \"utils/concepts.helpers\";\nimport { b } from \"components/common.styles\";\nimport isOdd from \"is-odd\";\nconsole.log(a, b, isOdd);\n",
+        )
+        .unwrap();
+
+        assert_ne!(
+            specifier_resolves_under_base_url_uncached(&root.join("src"), "utils/concepts.helpers"),
+            BaseUrlResolution::None,
+            "uncached baseUrl resolver must append .ts rather than replacing .helpers"
+        );
+        let opened =
+            cap_std::fs::Dir::open_ambient_dir(root.join("src"), cap_std::ambient_authority())
+                .unwrap();
+        assert_ne!(
+            specifier_resolves_under_base_url_dir(&opened, "components/common.styles"),
+            BaseUrlResolution::None,
+            "cached Dir baseUrl resolver must append .ts rather than replacing .styles"
+        );
+
+        let declared = HashMap::from([("is-odd".to_string(), "3.0.1".to_string())]);
+        let installed = HashSet::from(["is-odd".to_string()]);
+        let phantoms = detect_phantom_deps(root, &declared, &installed);
+        assert!(
+            phantoms.phantom_imports.is_empty(),
+            "baseUrl dotted files must not be reported as phantom npm packages: {:?}",
+            phantoms.phantom_imports
+        );
+    }
+
+    #[test]
+    fn base_url_resolution_handles_ts_jsx_remaps_top_level_dts_and_blocks_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("outside.ts"), "export const secret = 1;\n").unwrap();
+        std::fs::write(root.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(root.join("src/b.jsx"), "export const b = 2;\n").unwrap();
+        std::fs::write(root.join("src/c.js"), "export const c = 3;\n").unwrap();
+        std::fs::write(
+            root.join("src/foo.d.ts"),
+            "export declare const f: number;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":"src","module":"esnext","moduleResolution":"bundler","noEmit":true},"include":["src"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/index.ts"),
+            "import { a } from \"a.jsx\";\nimport { b } from \"b.js\";\nimport { c } from \"c.jsx\";\nimport { f } from \"foo.js\";\nconsole.log(a, b, c, f);\n",
+        )
+        .unwrap();
+
+        let opened =
+            cap_std::fs::Dir::open_ambient_dir(root.join("src"), cap_std::ambient_authority())
+                .unwrap();
+        for spec in ["a.jsx", "b.js", "c.jsx", "foo.js", "foo"] {
+            assert_ne!(
+                specifier_resolves_under_base_url_dir(&opened, spec),
+                BaseUrlResolution::None,
+                "cached Dir baseUrl must resolve {spec}"
+            );
+            assert_ne!(
+                specifier_resolves_under_base_url_uncached(&root.join("src"), spec),
+                BaseUrlResolution::None,
+                "uncached baseUrl must resolve {spec}"
+            );
+        }
+
+        // Security: traversal, absolute paths, and backslashes must never resolve.
+        for bad in [
+            "../outside",
+            "../outside.ts",
+            "/etc/hosts",
+            "..\\outside",
+            ".js",
+            "dir/.js",
+        ] {
+            assert_eq!(
+                specifier_resolves_under_base_url_uncached(&root.join("src"), bad),
+                BaseUrlResolution::None,
+                "uncached baseUrl must reject traversal/malformed specifier {bad:?}"
+            );
+            assert_eq!(
+                specifier_resolves_under_base_url_dir(&opened, bad),
+                BaseUrlResolution::None,
+                "cached Dir baseUrl must reject traversal/malformed specifier {bad:?}"
+            );
+        }
+
+        // Top-level negative cache must not reject `foo.js` when `foo.d.ts` exists.
+        let declared = HashMap::new();
+        let installed = HashSet::new();
+        let phantoms = detect_phantom_deps(root, &declared, &installed);
+        assert!(
+            phantoms.phantom_imports.is_empty(),
+            "top-level .d.ts and JS/JSX/TS remaps must not be reported as phantoms: {:?}",
+            phantoms.phantom_imports
+        );
+    }
+
+    #[test]
+    fn base_url_ambient_dts_shim_does_not_hide_declared_or_installed_external_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":"src"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","dependencies":{"left-pad":"^1.3.0","chart.js":"^4.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("node_modules/unlisted-pkg")).unwrap();
+        std::fs::write(
+            root.join("src/left-pad.d.ts"),
+            "declare module \"left-pad\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/chart.d.ts"),
+            "declare module \"chart.js\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/unlisted-pkg.d.ts"),
+            "declare module \"unlisted-pkg\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/local-types.d.ts"),
+            "export type T = string;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/index.ts"),
+            "import lp from 'left-pad';\n\
+             import Chart from 'chart.js';\n\
+             import u from 'unlisted-pkg';\n\
+             import type { T } from 'local-types';\n\
+             export const x: T = String(lp) + String(Chart) + String(u);\n",
+        )
+        .unwrap();
+
+        let imports = scan_source_imports(root);
+        let pkgs: HashSet<&str> = imports
+            .iter()
+            .filter_map(|imp| imp.package_name.as_deref())
+            .collect();
+        assert!(
+            pkgs.contains("left-pad"),
+            "ambient src/left-pad.d.ts must not hide declared package `left-pad`: {pkgs:?}"
+        );
+        assert!(
+            pkgs.contains("chart.js"),
+            "ambient src/chart.d.ts must not hide declared package `chart.js`: {pkgs:?}"
+        );
+        assert!(
+            pkgs.contains("unlisted-pkg"),
+            "ambient src/unlisted-pkg.d.ts must not hide installed package `unlisted-pkg`: {pkgs:?}"
+        );
+        assert!(
+            !pkgs.contains("local-types"),
+            "pure local src/local-types.d.ts must still resolve locally: {pkgs:?}"
+        );
+    }
+
+    #[test]
+    fn scanner_marks_import_type_as_type_only_and_import_equals_require_as_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/type_only.ts"),
+            "import type { Buffer } from 'buffer';\n\
+             import { type EventEmitter } from 'events';\n\
+             export type { Buffer as B } from 'buffer';\n\
+             export { type Readable } from 'stream';\n\
+             export type X = Buffer | EventEmitter;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/import_equals.ts"),
+            "import buf = require('buffer');\n\
+             import type stream = require('stream');\n\
+             export type S = typeof stream;\n\
+             export const out = buf;\n",
+        )
+        .unwrap();
+
+        let imports = scan_source_imports(root);
+        let type_only_file = root.join("src/type_only.ts");
+        let type_only_imports: Vec<&SourceImport> = imports
+            .iter()
+            .filter(|imp| imp.file.as_ref() == type_only_file.as_path())
+            .collect();
+        assert!(
+            !type_only_imports.is_empty() && type_only_imports.iter().all(|imp| imp.type_only),
+            "all static import/export type statements must set type_only=true: {type_only_imports:?}"
+        );
+
+        let equals_file = root.join("src/import_equals.ts");
+        let buf_equals = imports
+            .iter()
+            .find(|imp| imp.file.as_ref() == equals_file.as_path() && imp.specifier == "buffer")
+            .expect("import buf = require('buffer') must be scanned");
+        assert!(
+            !buf_equals.type_only,
+            "runtime `import buf = require('buffer')` must have type_only=false"
+        );
+        let stream_equals = imports
+            .iter()
+            .find(|imp| imp.file.as_ref() == equals_file.as_path() && imp.specifier == "stream")
+            .expect("import type stream = require('stream') must be scanned");
+        assert!(
+            stream_equals.type_only,
+            "`import type stream = require('stream')` must have type_only=true"
+        );
+
+        // End-to-end check: browser buffer phantom detector must skip `import type`
+        // and catch runtime `import buf = require('buffer')`.
+        let browser_declared: HashSet<&str> = ["react", "vite"].into_iter().collect();
+        let excluded: HashSet<&str> = HashSet::new();
+        let installed: HashSet<String> = ["buffer".to_string()].into_iter().collect();
+        let found = crate::phantom::detect_browser_polyfill_builtin_phantoms(
+            root,
+            &imports,
+            &browser_declared,
+            &excluded,
+            &installed,
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].import_count, 1);
+        assert_eq!(found[0].file, equals_file);
+
+        // Explicit cache + future clock ensures the second scan hits the cache with zero reparses.
+        let cache_path = dir.path().join("source-imports-type-only.bin");
+        let future_now = now_unix_nanos() + 10_000_000_000;
+        let (first_cached, _, first_parsed) = scan_source_imports_with_cache(
+            root,
+            SourceScanLimits::default(),
+            SourceScanOptions::default(),
+            Some(SourceImportCache::load_at(cache_path.clone())),
+            future_now,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(first_parsed, 2);
+        let (second_cached, _, second_parsed) = scan_source_imports_with_cache(
+            root,
+            SourceScanLimits::default(),
+            SourceScanOptions::default(),
+            Some(SourceImportCache::load_at(cache_path)),
+            future_now,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            second_parsed, 0,
+            "second scan must hit the on-disk import cache without reparsing"
+        );
+        let cached_type_only: Vec<&SourceImport> = second_cached
+            .iter()
+            .filter(|imp| imp.file.as_ref() == type_only_file.as_path())
+            .collect();
+        assert_eq!(cached_type_only.len(), type_only_imports.len());
+        assert!(
+            cached_type_only
+                .iter()
+                .any(|imp| imp.specifier == "stream" && imp.type_only),
+            "cached scan must preserve inline `export {{ type Readable }} from 'stream'` as type_only=true"
+        );
+        assert!(
+            cached_type_only.iter().all(|imp| imp.type_only),
+            "cached scan must preserve StaticTypeOnly across cache round-trips"
+        );
+        assert_eq!(first_cached.len(), second_cached.len());
+    }
+
+    #[test]
+    fn base_url_ambient_dts_shim_ignores_commented_out_declare_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":"src"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/local-types.d.ts"),
+            "// Example: declare module \"local-types\" {}\n/* declare module 'local-types' */\nexport const doc = 'declare module \"local-types\"';\nexport interface LocalConfig { flag: boolean; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/index.ts"),
+            "import type { LocalConfig } from 'local-types';\nexport type C = LocalConfig;\n",
+        )
+        .unwrap();
+
+        let imports = scan_source_imports(root);
+        assert!(
+            !imports.iter().any(|imp| imp.specifier == "local-types"),
+            "commented or quoted `declare module` inside a local `.d.ts` must not turn it into an external phantom"
+        );
+    }
+
+    #[test]
+    fn base_url_ambient_dts_shim_does_not_hide_undeclared_phantom_even_without_node_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":"src"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/left-pad.d.ts"),
+            "declare module \"left-pad\" {\n  export default function leftPad(s: string): string;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/local-types.d.ts"),
+            "export interface LocalConfig { flag: boolean; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/index.ts"),
+            "import leftPad from 'left-pad';\nimport type { LocalConfig } from 'local-types';\nexport const x = leftPad;\nexport type C = LocalConfig;\n",
+        )
+        .unwrap();
+
+        let imports = scan_source_imports(root);
+        assert!(
+            imports.iter().any(|imp| imp.specifier == "left-pad"),
+            "ambient `declare module` shim under baseUrl must remain an external import"
+        );
+        assert!(
+            !imports.iter().any(|imp| imp.specifier == "local-types"),
+            "plain local `.d.ts` module under baseUrl must still resolve locally"
         );
     }
 }

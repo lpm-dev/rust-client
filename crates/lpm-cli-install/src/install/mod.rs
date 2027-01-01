@@ -6021,8 +6021,50 @@ async fn run_with_options_under_store_lock_inner(
             &declared_deps,
             &installed_names,
         );
+        let mut declared_name_set: HashSet<&str> =
+            declared_deps.keys().map(String::as_str).collect();
+        declared_name_set.extend(extra_declared_set.iter().copied());
+        let mut excluded_for_extra: HashSet<&str> = HashSet::new();
+        if let Some(self_name) = pkg.name.as_deref() {
+            excluded_for_extra.insert(self_name);
+        }
+        if pkg.engines.contains_key("vscode") {
+            excluded_for_extra.insert("vscode");
+        }
+        let mut combined_phantoms: Vec<crate::intelligence::PhantomImport> =
+            phantom_result.phantom_imports;
+        let mut seen_phantom_names: HashSet<String> = combined_phantoms
+            .iter()
+            .map(|p| p.package_name.clone())
+            .collect();
+        for extra in crate::intelligence::detect_missing_transitive_types_phantoms(
+            project_dir,
+            &imports_for_phantom_check,
+            &declared_name_set,
+            &excluded_for_extra,
+            &installed_names,
+        )
+        .into_iter()
+        .chain(
+            crate::intelligence::detect_browser_polyfill_builtin_phantoms(
+                project_dir,
+                &imports_for_phantom_check,
+                &declared_name_set,
+                &excluded_for_extra,
+                &installed_names,
+            ),
+        ) {
+            if seen_phantom_names.insert(extra.package_name.clone()) {
+                combined_phantoms.push(extra);
+            }
+        }
+        combined_phantoms.sort_by(|a, b| {
+            b.import_count
+                .cmp(&a.import_count)
+                .then_with(|| a.package_name.cmp(&b.package_name))
+        });
         let reportable_phantoms: Vec<&crate::intelligence::PhantomImport> =
-            phantom_result.phantom_imports.iter().collect();
+            combined_phantoms.iter().collect();
 
         if !reportable_phantoms.is_empty() && !expectations.suppress_phantom_warning {
             eprintln!();
@@ -6074,11 +6116,16 @@ async fn run_with_options_under_store_lock_inner(
                         )
                     );
                 } else {
+                    let fix_cmd = if phantom.package_name.starts_with("@types/") {
+                        format!("lpm install -D {}", phantom.package_name)
+                    } else {
+                        format!("lpm install {}", phantom.package_name)
+                    };
                     eprintln!(
                         "{}",
                         crate::install_ui::terminal_line!(
                             "      Fix: {}",
-                            install_ui::dim(&format!("lpm install {}", phantom.package_name))
+                            install_ui::dim(&fix_cmd)
                         )
                     );
                 }
