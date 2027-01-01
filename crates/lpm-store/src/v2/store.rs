@@ -1039,13 +1039,20 @@ type CachedObjectMetaIndex = (
 );
 
 #[derive(Clone, Debug)]
+enum MetaIndexLoadOutcome {
+    Loaded(Arc<super::object_meta_index::ObjectMetaIndex>),
+    Absent,
+    Bypassed,
+}
+
+#[derive(Clone, Debug)]
 pub struct ReusableObjectValidationBatch {
     file_cas: Option<FileCasValidationBatch>,
     objects_tier_hardened: Arc<std::sync::atomic::AtomicBool>,
     meta_dir_verified: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(unix)]
     meta_dir_fd: Arc<std::sync::OnceLock<Option<std::os::fd::OwnedFd>>>,
-    meta_index: Arc<std::sync::OnceLock<Option<Arc<super::object_meta_index::ObjectMetaIndex>>>>,
+    meta_index: Arc<std::sync::OnceLock<MetaIndexLoadOutcome>>,
     expected_lookups: usize,
 }
 
@@ -1064,13 +1071,40 @@ impl Default for ReusableObjectValidationBatch {
 }
 
 impl ReusableObjectValidationBatch {
+    /// Derives a child batch sharing tier-hardening, directory-fd, and file-CAS
+    /// state while applying a call-specific `expected_lookups` index threshold.
+    pub fn for_expected_lookups(&self, expected_lookups: usize) -> Self {
+        Self {
+            file_cas: self.file_cas.clone(),
+            objects_tier_hardened: Arc::clone(&self.objects_tier_hardened),
+            meta_dir_verified: Arc::clone(&self.meta_dir_verified),
+            #[cfg(unix)]
+            meta_dir_fd: Arc::clone(&self.meta_dir_fd),
+            meta_index: Arc::new(std::sync::OnceLock::new()),
+            expected_lookups,
+        }
+    }
+
+    fn meta_index_outcome(&self, store: &Store) -> &MetaIndexLoadOutcome {
+        self.meta_index
+            .get_or_init(|| store.load_cached_object_meta_index_for_lookups(self.expected_lookups))
+    }
+
     fn load_meta_index(
         &self,
         store: &Store,
     ) -> Option<&Arc<super::object_meta_index::ObjectMetaIndex>> {
-        self.meta_index
-            .get_or_init(|| store.load_cached_object_meta_index_for_lookups(self.expected_lookups))
-            .as_ref()
+        match self.meta_index_outcome(store) {
+            MetaIndexLoadOutcome::Loaded(index) => Some(index),
+            MetaIndexLoadOutcome::Absent | MetaIndexLoadOutcome::Bypassed => None,
+        }
+    }
+
+    fn bypassed_meta_index(&self, store: &Store) -> bool {
+        matches!(
+            self.meta_index_outcome(store),
+            MetaIndexLoadOutcome::Bypassed
+        )
     }
 
     fn lookup_verified_record(
@@ -1938,7 +1972,9 @@ impl Store {
             if let Some(record) =
                 super::object_record::read_object_record_with_parent_check(&object_dir, false)
             {
-                self.record_object_meta_index_dirty(&object_dir);
+                if batch.is_some_and(|b| !b.bypassed_meta_index(self)) {
+                    self.record_object_meta_index_dirty(&object_dir);
+                }
                 let hints = Self::warm_link_meta_hints_from_record(&record);
                 if record.manifest_name.is_some() && record.manifest_version.is_some() {
                     return (
@@ -6840,26 +6876,33 @@ impl Store {
     fn load_cached_object_meta_index_for_lookups(
         &self,
         expected_lookups: usize,
-    ) -> Option<Arc<super::object_meta_index::ObjectMetaIndex>> {
+    ) -> MetaIndexLoadOutcome {
         // Avoid reading and hashing a multi-megabyte global `.index` when a
         // small project or incremental add only checks a handful of packages:
         // direct JSON sidecar reads are faster and use zero index RSS.
+        // If an earlier batch in this process already loaded the live index,
+        // reuse it at zero I/O cost regardless of batch size.
         const MIN_LOOKUPS_FOR_INDEX: usize = 32;
-        const BYTES_PER_EXPECTED_LOOKUP: u128 = 48 * 1024;
-        if self.file_cas.is_some() || expected_lookups < MIN_LOOKUPS_FOR_INDEX {
-            return None;
+        const BYTES_PER_EXPECTED_LOOKUP: u128 = 80 * 1024;
+        if self.file_cas.is_some() {
+            return MetaIndexLoadOutcome::Bypassed;
         }
         let meta_dir =
             super::object_meta_index::object_meta_dir_for_objects_root(&self.paths.objects_root());
         let index_path = super::object_meta_index::object_meta_index_path(&meta_dir);
-        let live_stamp =
-            super::object_meta_index::SidecarFileStamp::read_path_nofollow(&index_path)?;
-        if expected_lookups != usize::MAX
-            && u128::from(live_stamp.size)
-                > (expected_lookups as u128).saturating_mul(BYTES_PER_EXPECTED_LOOKUP)
-        {
-            return None;
+        let has_in_memory_cache = self
+            .cached_object_meta_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if !has_in_memory_cache && expected_lookups < MIN_LOOKUPS_FOR_INDEX {
+            return MetaIndexLoadOutcome::Bypassed;
         }
+        let Some(live_stamp) =
+            super::object_meta_index::SidecarFileStamp::read_path_nofollow(&index_path)
+        else {
+            return MetaIndexLoadOutcome::Absent;
+        };
         {
             let guard = self
                 .cached_object_meta_index
@@ -6868,18 +6911,28 @@ impl Store {
             if let Some((cached_stamp, ref cached_idx)) = *guard
                 && cached_stamp == live_stamp
             {
-                return Some(Arc::clone(cached_idx));
+                return MetaIndexLoadOutcome::Loaded(Arc::clone(cached_idx));
             }
         }
-        let (loaded_stamp, loaded_idx) =
-            super::object_meta_index::read_object_meta_index(&meta_dir)?;
+        if expected_lookups < MIN_LOOKUPS_FOR_INDEX
+            || (expected_lookups != usize::MAX
+                && u128::from(live_stamp.size)
+                    > (expected_lookups as u128).saturating_mul(BYTES_PER_EXPECTED_LOOKUP))
+        {
+            return MetaIndexLoadOutcome::Bypassed;
+        }
+        let Some((loaded_stamp, loaded_idx)) =
+            super::object_meta_index::read_object_meta_index(&meta_dir)
+        else {
+            return MetaIndexLoadOutcome::Absent;
+        };
         let arc = Arc::new(loaded_idx);
         *self
             .cached_object_meta_index
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some((loaded_stamp, Arc::clone(&arc)));
-        Some(arc)
+        MetaIndexLoadOutcome::Loaded(arc)
     }
 
     fn record_object_meta_index_dirty(&self, object_dir: &Path) {
@@ -7224,7 +7277,9 @@ impl Store {
             timings.total_ms = total_start.elapsed().as_millis();
             return Ok((None, timings));
         };
-        if loaded_from_disk_sidecar {
+        if loaded_from_disk_sidecar
+            && validation_batch.is_some_and(|batch| !batch.bypassed_meta_index(self))
+        {
             self.record_object_meta_index_dirty(&object_dir);
         }
         let mut manifest_identity = manifest_identity;

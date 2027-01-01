@@ -1564,7 +1564,7 @@ impl WorkspaceMaterializationCoordinator {
             batches
                 .entry(policy.clone())
                 .or_insert_with(|| store.reusable_object_validation_batch())
-                .clone()
+                .for_expected_lookups(requested.len())
         };
 
         loop {

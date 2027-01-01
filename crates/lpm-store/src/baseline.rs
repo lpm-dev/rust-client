@@ -550,16 +550,23 @@ impl V2BaselineIndex {
                     digest_hex: expected_digest,
                     fallback_dir,
                 }) => match crate::v2::link_meta::LinkMeta::read_from(&primary_dir) {
-                    Ok(m) if m.graph_key_digest_hex == expected_digest => (primary_dir, m),
+                    Ok(m) if m.graph_key_digest_hex == expected_digest => {
+                        if !visited.insert(primary_dir.clone()) {
+                            continue;
+                        }
+                        (primary_dir, m)
+                    }
                     _ => {
                         let Some(alt_dir) = fallback_dir else {
                             continue;
                         };
-                        if !visited.insert(alt_dir.clone()) {
-                            continue;
-                        }
                         match crate::v2::link_meta::LinkMeta::read_from(&alt_dir) {
-                            Ok(m) if m.graph_key_digest_hex == expected_digest => (alt_dir, m),
+                            Ok(m) if m.graph_key_digest_hex == expected_digest => {
+                                if !visited.insert(alt_dir.clone()) {
+                                    continue;
+                                }
+                                (alt_dir, m)
+                            }
                             _ => continue,
                         }
                     }
@@ -680,25 +687,13 @@ impl V2BaselineIndex {
                 };
                 let primary_path = links_root.join(&primary_name);
                 let fallback_path = fallback_name.map(|name| links_root.join(name));
-                if visited.insert(primary_path.clone()) {
-                    to_visit_entries.push_back((
-                        primary_path,
-                        Some(ExpectedBaselineDep {
-                            digest_hex: dep.target_graph_key.clone(),
-                            fallback_dir: fallback_path,
-                        }),
-                    ));
-                } else if let Some(alt_path) = fallback_path
-                    && visited.insert(alt_path.clone())
-                {
-                    to_visit_entries.push_back((
-                        alt_path,
-                        Some(ExpectedBaselineDep {
-                            digest_hex: dep.target_graph_key.clone(),
-                            fallback_dir: None,
-                        }),
-                    ));
-                }
+                to_visit_entries.push_back((
+                    primary_path,
+                    Some(ExpectedBaselineDep {
+                        digest_hex: dep.target_graph_key.clone(),
+                        fallback_dir: fallback_path,
+                    }),
+                ));
             }
         }
 
@@ -3873,6 +3868,9 @@ mod tests {
         )
         .unwrap();
 
+        // Verify both traversal orders when a project reaches BOTH the legacy
+        // 16-hex entry and the colliding 8-hex entry (neither probe may poison
+        // `visited` for the other).
         let index = V2BaselineIndex::for_project(&project_dir, &lpm_root);
         let found = index
             .lookup("dep", "1.0.0")
@@ -3880,6 +3878,80 @@ mod tests {
         assert_eq!(
             found.integrity, true_sri,
             "baseline must select the entry matching dep.target_graph_key, not the colliding 8-hex entry"
+        );
+
+        let root_b_sri = synthetic_sri(b"baseline_index/collide/root-b");
+        let root_b_obj = write_object(
+            &store,
+            &root_b_sri,
+            &[(
+                "package.json",
+                b"{\"name\":\"root-b\",\"version\":\"1.0.0\"}",
+            )],
+        );
+        let root_b_key = crate::v2::GraphKey::derive(&crate::v2::GraphKeyInputs::new(
+            "root-b",
+            "1.0.0",
+            crate::v2::PlatformTuple::current(),
+            crate::v2::LinkerModeTag::Hoisted,
+        ));
+        let root_b_entry = project_vstore.join(root_b_key.dir_name());
+        std::fs::create_dir_all(root_b_entry.join("node_modules/root-b")).unwrap();
+        LinkMeta {
+            schema: 2,
+            graph_key: root_b_key.dir_name().to_owned(),
+            graph_key_digest_hex: root_b_key.digest_hex(),
+            name: "root-b".into(),
+            version: "1.0.0".into(),
+            source_sri: root_b_sri,
+            object_path: root_b_obj
+                .strip_prefix(store.paths().root())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            tree_digest: None,
+            linked_directory: false,
+            unshared: false,
+            deps: vec![LinkMetaDep {
+                local: "dep".into(),
+                target_name: "dep".into(),
+                target_version: "1.0.0".into(),
+                target_graph_key:
+                    "deadbeef22222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            }],
+            platform: std::sync::Arc::new(LinkMetaPlatform {
+                os: crate::v2::PlatformTuple::current().os,
+                cpu: crate::v2::PlatformTuple::current().cpu,
+                libc: crate::v2::PlatformTuple::current().libc,
+            }),
+            created_at: Timestamp::now(),
+            last_referenced_at: Timestamp::now(),
+            tree_snapshot: None,
+        }
+        .write_to(&root_b_entry)
+        .unwrap();
+        std::os::unix::fs::symlink(
+            format!(".lpm/{}/node_modules/root-b", root_b_key.dir_name()),
+            project_nm.join("root-b"),
+        )
+        .unwrap();
+
+        let both_index = V2BaselineIndex::for_project(&project_dir, &lpm_root);
+        assert!(
+            both_index
+                .lookup_by_graph_digest(
+                    "deadbeef11111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                )
+                .is_some(),
+            "legacy 16-hex entry must be discovered when both colliding entries are reachable"
+        );
+        assert!(
+            both_index
+                .lookup_by_graph_digest(
+                    "deadbeef22222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                )
+                .is_some(),
+            "colliding 8-hex entry must also be discovered regardless of BFS order"
         );
     }
 }

@@ -17432,7 +17432,7 @@ fn object_meta_index_serves_warm_reuse_and_detects_sidecar_updates_and_revocatio
 }
 
 #[test]
-fn stale_indexed_completeness_count_retries_disk_sidecar_instead_of_evicting_valid_object() {
+fn stale_indexed_anchor_retries_disk_sidecar_instead_of_evicting_valid_object() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::at(dir.path());
     let tgz = build_test_tarball(&[
@@ -17446,10 +17446,9 @@ fn stale_indexed_completeness_count_retries_disk_sidecar_instead_of_evicting_val
         .extract_object_from_bytes_with_policy(&tgz, None, ObjectIntegrityPolicy::Source)
         .unwrap();
 
-    // Synthesize a stale indexed ObjectRecord whose expected_file_count is wrong (999
-    // instead of 2) and force a structural walk by drifting its recorded mtime anchor so
-    // the indexed path must observe Incomplete / anchor drift and retry the authoritative
-    // disk sidecar rather than evicting the valid object.
+    // Synthesize a stale indexed ObjectRecord whose mtime anchor drifted and
+    // whose expected_file_count is stale (999 instead of 2): validation must
+    // retry the authoritative disk sidecar instead of evicting the valid object.
     let mut stale_rec = super::super::object_record::read_object_record(&extracted.path).unwrap();
     stale_rec.expected_file_count = Some(999);
     stale_rec.object_dir_mtime_nanos = Some(1);
@@ -17461,14 +17460,14 @@ fn stale_indexed_completeness_count_retries_disk_sidecar_instead_of_evicting_val
     };
     let details = super::super::integrity::object_integrity_with_flags_or_remove_with_timings(
         &extracted.path,
-        "stale indexed completeness test",
+        "stale indexed anchor test",
         &sri,
         &mut timings,
         ObjectIntegrityPolicy::Source,
         hints,
     )
     .unwrap()
-    .expect("stale indexed completeness count must retry authoritative disk sidecar instead of evicting");
+    .expect("stale indexed anchor must retry authoritative disk sidecar instead of evicting");
     assert_eq!(
         details.expected_file_count,
         Some(2),
@@ -17485,5 +17484,42 @@ fn stale_indexed_completeness_count_retries_disk_sidecar_instead_of_evicting_val
     assert!(
         extracted.path.is_dir(),
         "valid object directory must remain intact"
+    );
+}
+
+#[test]
+fn gated_object_meta_index_lookups_do_not_mark_pending_index_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tgz = build_test_tarball(&[
+        ("package.json", br#"{"name":"gated-pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (_, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tgz, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    store.flush_object_meta_index();
+
+    // A fresh store using a small batch (`expected_lookups = 4 < 32`) intentionally
+    // bypasses `.index`, reads the disk sidecar directly, and must NOT enqueue
+    // dirty index updates that would force a full-index flush later.
+    let reopened = Store::at(dir.path());
+    let small_batch = reopened.reusable_object_validation_batch_with_expected_lookups(4);
+    let (reused, _) = reopened
+        .reusable_object_with_timings_in_batch(&sri, &small_batch)
+        .unwrap();
+    assert!(reused.is_some());
+    assert!(
+        !reopened.has_pending_object_meta_index_updates(),
+        "bypassed lookup batch must not enqueue no-op .index dirty updates"
+    );
+
+    // Unbatched `reusable_object` read (e.g. cached `lpm fetch`) also leaves
+    // pending updates empty when no sidecar mutation occurred.
+    let unbatched = Store::at(dir.path());
+    assert!(unbatched.reusable_object(&sri).unwrap().is_some());
+    assert!(
+        !unbatched.has_pending_object_meta_index_updates(),
+        "unbatched warm read must not enqueue no-op .index dirty updates"
     );
 }

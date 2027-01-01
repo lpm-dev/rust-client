@@ -852,11 +852,13 @@ pub(crate) fn merge_and_write_object_meta_index(
         return None;
     }
     let lock_path = meta_dir.join(OBJECT_META_INDEX_LOCK_FILENAME);
-    let Ok(Some(_guard)) = lpm_common::acquire_single_file_exclusive_lock_within(
+    let _guard = match lpm_common::acquire_single_file_exclusive_lock_within(
         &lock_path,
         std::time::Duration::ZERO,
-    ) else {
-        return Some(dirty_segments);
+    ) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return Some(dirty_segments),
+        Err(_) => return None,
     };
 
     let existing = read_object_meta_index(meta_dir).map(|(_, idx)| idx);
@@ -1159,5 +1161,51 @@ mod tests {
         assert!(parsed.find_slot("adopted-newest").is_some());
         assert!(parsed.find_slot("alive-mid").is_none());
         assert!(parsed.find_slot("alive-oldest").is_none());
+    }
+
+    #[test]
+    fn object_meta_index_returns_dirty_set_when_lock_is_busy_and_throttles_small_dirty_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let objects_root = dir.path().join("objects");
+        let meta_dir = objects_root.join(OBJECT_METADATA_DIR);
+        std::fs::create_dir_all(&meta_dir).unwrap();
+
+        let sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let rec = sample_record(sri);
+        let (seg, _) = write_sidecar(&meta_dir, sri, &rec);
+
+        // Hold `.index.lock` externally: merge must return the taken dirty map so
+        // the caller can re-queue it without dropping updates.
+        let lock_path = meta_dir.join(OBJECT_META_INDEX_LOCK_FILENAME);
+        let held = lpm_common::acquire_single_file_exclusive_lock_within(
+            &lock_path,
+            std::time::Duration::ZERO,
+        )
+        .unwrap()
+        .expect("acquire external index lock");
+        let mut dirty = HashMap::new();
+        dirty.insert(seg.clone(), true);
+        let returned = merge_and_write_object_meta_index(&meta_dir, dirty);
+        assert_eq!(
+            returned.as_ref().and_then(|m| m.get(&seg).copied()),
+            Some(true),
+            "busy lock must return dirty set for re-queuing"
+        );
+        drop(held);
+
+        // A >2 MiB existing `.index` must skip rewriting when fewer than 16 upserts
+        // are pending and there are no removals.
+        let idx_path = object_meta_index_path(&meta_dir);
+        let large_placeholder = vec![0u8; SMALL_DIRTY_REWRITE_INDEX_BYTES + 4096];
+        std::fs::write(&idx_path, &large_placeholder).unwrap();
+        let stamp_before = SidecarFileStamp::read_path_nofollow(&idx_path).unwrap();
+        let mut small_dirty = HashMap::new();
+        small_dirty.insert(seg, true);
+        assert!(merge_and_write_object_meta_index(&meta_dir, small_dirty).is_none());
+        let stamp_after = SidecarFileStamp::read_path_nofollow(&idx_path).unwrap();
+        assert_eq!(
+            stamp_before, stamp_after,
+            "small dirty upsert set must not rewrite a multi-MiB index"
+        );
     }
 }

@@ -1691,9 +1691,12 @@ pub(super) fn populate_project_link_entry(
     // Fail closed before replacing an existing live virtual-store entry that
     // holds valid, self-consistent metadata for a different full digest sharing
     // the same 8-hex short directory suffix (including under `--force` restaging).
-    if final_dir
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
+    // Skip on `direct_stage_eligible` (brand-new virtual store) to avoid wasted
+    // `lstat` probes on cold installs.
+    if !direct_stage_eligible
+        && final_dir
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
     {
         let existing_meta = if final_dir
             .join(lpm_store::v2::link_meta::LINK_META_FILENAME)
@@ -1706,7 +1709,6 @@ pub(super) fn populate_project_link_entry(
                 .store_index
                 .as_deref()
                 .and_then(|idx| idx.get(key.dir_name()).cloned())
-                .or_else(|| LinkMeta::read_from(&final_dir).ok())
         };
         if let Some(existing) = existing_meta
             && existing.graph_key == key.dir_name()
