@@ -5068,7 +5068,7 @@ fn global_fallback_in_place(
     project_dir: &Path,
     layout: crate::linker_config::ProjectLayout,
 ) -> bool {
-    if layout.linker != lpm_linker::LinkerMode::Linked || layout.strict_hoist {
+    if !layout.has_hidden_fallback() {
         return true;
     }
     let holds_packages = lpm_linker::v2::ProjectOwnershipManifest::read_from(project_dir)
@@ -5682,9 +5682,7 @@ pub(crate) fn cleanup_stale_self_link_on_up_to_date(
 /// Layout epoch recorded as `y:<epoch>` in `.lpm/install-hash`.
 /// Invalidates legacy `l:hoisted` records (which predated real flat hoisting),
 /// and records from before the hidden fallback offered every package, on both
-/// the O(1) mtime fast lane and the cryptographic slow path. A workspace's own
-/// record carries no epoch: raise [`lpm_runner::lpm_json::WORKSPACE_SYNC_NOOP_SCHEMA`]
-/// with it.
+/// the O(1) mtime fast lane and the cryptographic slow path.
 pub const INSTALL_LAYOUT_EPOCH: &str = "2";
 
 fn layout_epoch_current(install_hash: &str) -> bool {
@@ -5693,11 +5691,19 @@ fn layout_epoch_current(install_hash: &str) -> bool {
             .lines()
             .find_map(|line| line.strip_prefix(field))
     };
-    match recorded("y:") {
+    let epoch = recorded("y:");
+    let has_hidden_fallback = !matches!(recorded("h:"), Some("flat" | "strict"));
+    epoch.is_some() && layout_is_current(epoch, has_hidden_fallback)
+}
+
+/// Whether a project linked under `epoch` has the layout this release gives it.
+/// The epoch before the current one, which some records don't name, differs
+/// only in what the hidden fallback offers.
+pub fn layout_is_current(epoch: Option<&str>, has_hidden_fallback: bool) -> bool {
+    match epoch {
         Some(INSTALL_LAYOUT_EPOCH) => true,
-        // The one before differs only in what its hidden fallback offers.
-        Some("1") => matches!(recorded("h:"), Some("flat" | "strict")),
-        _ => false,
+        None | Some("1") => !has_hidden_fallback,
+        Some(_) => false,
     }
 }
 

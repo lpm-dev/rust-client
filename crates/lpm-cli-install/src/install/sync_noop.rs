@@ -1118,6 +1118,18 @@ fn watched_store_stamp(
     }
 }
 
+impl WorkspaceSyncNoopState {
+    fn has_current_layout(&self) -> bool {
+        let linked = lpm_linker::LinkerMode::Linked.as_str();
+        crate::install_state::layout_is_current(
+            self.layout_epoch.as_deref(),
+            self.targets
+                .iter()
+                .any(|target| target.linker == linked && !target.strict_hoist),
+        )
+    }
+}
+
 /// Whether global-store targets share a hidden fallback at the workspace root.
 fn has_shared_global_fallback(workspace_root: &Path) -> bool {
     lpm_linker::v2::workspace_global_fallback_store(workspace_root)
@@ -1456,6 +1468,10 @@ struct WorkspaceSyncNoopState {
     graph_key_schema: String,
     install_script_rules: String,
     workspace_link_layout: String,
+    /// [`crate::install_state::INSTALL_LAYOUT_EPOCH`] of the release that linked
+    /// the targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout_epoch: Option<String>,
     /// [`has_shared_global_fallback`] of the workspace.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     has_shared_global_fallback: bool,
@@ -1776,6 +1792,7 @@ fn check_workspace_fresh_fast_inner(
     let store_version = lpm_store::StoreVersion::from_env();
     let platform = current_platform_key();
     if state.schema != WORKSPACE_SYNC_NOOP_SCHEMA
+        || !state.has_current_layout()
         || state.lockfile_version != lpm_lockfile::LOCKFILE_VERSION
         || state.bin_shim_format != lpm_linker::BIN_SHIM_FORMAT
         || state.graph_key_schema != lpm_store::v2::GraphKey::SCHEMA_VERSION
@@ -3430,6 +3447,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         Ok(WorkspaceSyncNoopState {
             schema: WORKSPACE_SYNC_NOOP_SCHEMA,
             unshared_packages: WorkspaceRecord::of(&canonical, workspace),
+            layout_epoch: Some(crate::install_state::INSTALL_LAYOUT_EPOCH.to_string()),
             has_shared_global_fallback: has_shared_global_fallback(&canonical),
             root: canonical,
             lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
@@ -3525,6 +3543,7 @@ pub fn try_workspace_up_to_date(
     };
     let pre_security_stamps = capture_security_policy_file_stamps();
     if state.schema != WORKSPACE_SYNC_NOOP_SCHEMA
+        || !state.has_current_layout()
         || state.lockfile_version != lpm_lockfile::LOCKFILE_VERSION
         || state.bin_shim_format != lpm_linker::BIN_SHIM_FORMAT
         || state.graph_key_schema != lpm_store::v2::GraphKey::SCHEMA_VERSION
@@ -7024,6 +7043,7 @@ mod tests {
                 graph_key_schema: lpm_store::v2::GraphKey::SCHEMA_VERSION.to_string(),
                 install_script_rules: lpm_security::INSTALL_SCRIPT_RULES.to_string(),
                 workspace_link_layout: crate::install_state::WORKSPACE_LINK_LAYOUT.to_string(),
+                layout_epoch: Some(crate::install_state::INSTALL_LAYOUT_EPOCH.to_string()),
                 has_shared_global_fallback: false,
                 linker: "linked".to_string(),
                 strict_hoist: false,
@@ -7190,6 +7210,7 @@ mod tests {
             graph_key_schema: lpm_store::v2::GraphKey::SCHEMA_VERSION.to_string(),
             install_script_rules: lpm_security::INSTALL_SCRIPT_RULES.to_string(),
             workspace_link_layout: crate::install_state::WORKSPACE_LINK_LAYOUT.to_string(),
+            layout_epoch: Some(crate::install_state::INSTALL_LAYOUT_EPOCH.to_string()),
             has_shared_global_fallback: false,
             linker: "linked".to_string(),
             strict_hoist: false,

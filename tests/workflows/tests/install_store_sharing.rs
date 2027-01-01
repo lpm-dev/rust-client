@@ -6402,7 +6402,7 @@ async fn a_project_linked_with_packages_missing_from_the_hidden_fallback_is_link
             if project.file_exists(record) {
                 let mut state: serde_json::Value =
                     serde_json::from_str(&project.read_file(record)).unwrap();
-                state["schema"] = serde_json::json!(20);
+                state.as_object_mut().unwrap().remove("layout_epoch");
                 project.write_file(record, &state.to_string());
             }
 
@@ -6437,5 +6437,56 @@ async fn a_production_install_linked_with_an_incomplete_hidden_fallback_is_out_o
         project.write_file(record, &state.to_string());
         let output = run();
         assert!(!output.status.success(), "{earlier:?}: {output:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_earlier_record_stays_valid_for_a_layout_without_a_hidden_fallback() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let drop_epoch = |project: &TempProject, record: &str| {
+        let mut state: serde_json::Value =
+            serde_json::from_str(&project.read_file(record)).unwrap();
+        state.as_object_mut().unwrap().remove("layout_epoch");
+        project.write_file(record, &state.to_string());
+    };
+    let verifies = |project: &TempProject, folder: &str| {
+        lpm_with_registry(project, &registry.url())
+            .current_dir(project.path().join(folder))
+            .env("LPM_VERIFY_DEPS_BEFORE_RUN", "error")
+            .args(["run", "ok"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    for (lpm, stays_valid) in [
+        (r#"{"linker":"hoisted"}"#, true),
+        (r#"{"linker":"isolated"}"#, true),
+        (r#"{"strictHoist":true}"#, true),
+        ("{}", false),
+    ] {
+        let production = TempProject::empty(&format!(
+            r#"{{"name":"app","version":"1.0.0","scripts":{{"ok":"node -e 1"}},"lpm":{lpm},"dependencies":{{"honest-parent":"1.0.0"}}}}"#
+        ));
+        lpm_in(&production, ".", &registry, &["install", "--prod"]);
+        assert!(verifies(&production, "."), "{lpm}");
+        drop_epoch(&production, ".lpm/install-omit-state.json");
+        assert_eq!(verifies(&production, "."), stays_valid, "--prod {lpm}");
+
+        let ws = workspace(lpm, &[("app", SLOPPY_DEPENDENCIES)]);
+        lpm_in(&ws, ".", &registry, &["install"]);
+        assert!(verifies(&ws, "packages/app"), "{lpm}");
+        drop_epoch(&ws, ".lpm/workspace-sync-noop.json");
+        for folder in [".", "packages/app"] {
+            let record = format!("{folder}/.lpm/install-hash");
+            let earlier = ws.read_file(&record).replace("\ny:2\n", "\ny:1\n");
+            ws.write_file(&record, &earlier);
+        }
+        assert_eq!(
+            verifies(&ws, "packages/app"),
+            stays_valid,
+            "workspace {lpm}"
+        );
     }
 }
