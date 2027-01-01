@@ -2159,7 +2159,18 @@ pub fn reconcile_rebuilt_package_bins(
                 }
             }
 
-            let hidden_node_path = if needs_project_node_path {
+            let global_manifest = super::ProjectOwnershipManifest::read_from(project_dir)
+                .filter(super::ProjectOwnershipManifest::is_global_virtual_store);
+            let hidden_node_path = if let Some(manifest) = global_manifest {
+                (needs_project_node_path && !manifest.strict_hoist)
+                    .then(|| {
+                        workspace_hidden_fallback(project_dir).or_else(|| {
+                            Some(super::project_hidden_node_modules_dir(project_dir))
+                                .filter(|hidden| hidden.is_dir())
+                        })
+                    })
+                    .flatten()
+            } else if needs_project_node_path {
                 canon_pkg_dir
                     .ancestors()
                     .find(|ancestor| {
@@ -2178,7 +2189,6 @@ pub fn reconcile_rebuilt_package_bins(
                         )
                     })
                     .filter(|hidden| hidden.is_dir())
-                    .or_else(|| workspace_hidden_fallback(project_dir))
             } else {
                 None
             };

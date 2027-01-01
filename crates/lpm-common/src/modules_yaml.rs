@@ -31,6 +31,36 @@ struct LpmModulesYaml {
 /// whose fallback is beside it, never touches this one.
 pub const WORKSPACE_GLOBAL_FALLBACK_DIRNAME: &str = ".global-fallback";
 
+/// How a project that links into the global store was last linked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlobalLayout {
+    /// Packages find what they don't declare through a hidden fallback.
+    pub has_hidden_fallback: bool,
+}
+
+/// [`GlobalLayout`] of the project at `project_dir`, from what its own install
+/// recorded. `.modules.yaml` doesn't tell, as a workspace root has it for its
+/// members too. `None` for a project with a store of its own.
+pub fn installed_global_layout(project_dir: &Path) -> Option<GlobalLayout> {
+    #[derive(Deserialize)]
+    struct Recorded {
+        #[serde(default)]
+        virtual_store_rel: Option<String>,
+        #[serde(default)]
+        strict_hoist: bool,
+    }
+    let record = project_dir.join("node_modules/.lpm/.manifest.json");
+    let content =
+        read_text_file_capped_nofollow(&record, crate::CONFIG_FILE_SIZE_CAP_BYTES).ok()?;
+    let recorded: Recorded = serde_json::from_str(&content).ok()?;
+    recorded
+        .virtual_store_rel
+        .is_some_and(|store| store.starts_with("global:"))
+        .then_some(GlobalLayout {
+            has_hidden_fallback: !recorded.strict_hoist,
+        })
+}
+
 /// The store named by `<node_modules>/.modules.yaml` when LPM wrote that file.
 pub fn read_lpm_modules_yaml(node_modules: &Path) -> Option<PathBuf> {
     let content =

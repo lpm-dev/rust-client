@@ -317,7 +317,6 @@ impl<'a> ProjectScopes<'a> {
         if !links_into_global_store(project_dir)? {
             return Ok(None);
         }
-        register_for_cache_prune(project_dir)?;
         self.unshared.owner_id().map(Some)
     }
 
@@ -358,43 +357,6 @@ impl<'a> ProjectScopes<'a> {
                 .chain(from_dependents),
         )
     }
-}
-
-/// Make the project, and the workspace around it, known to `lpm cache prune`
-/// before it links to packages in the global store. The install holds the store
-/// lock while it links, so a prune that waits for it then counts the project.
-fn register_for_cache_prune(project_dir: &Path) -> Result<(), LpmError> {
-    static REGISTERED: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
-    let mut registered = REGISTERED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if registered.contains(project_dir) {
-        return Ok(());
-    }
-    let mut importers = vec![project_dir.to_path_buf()];
-    if let Ok(Some(workspace)) = crate::workspace_discovery_cache::discover_workspace(project_dir) {
-        importers.push(workspace.root.clone());
-        importers.extend(workspace.members.iter().map(|member| member.path.clone()));
-    }
-    importers.retain(|dir| dir.is_dir());
-    importers.sort_unstable();
-    importers.dedup();
-    let dirs: Vec<&Path> = importers.iter().map(PathBuf::as_path).collect();
-    match lpm_common::known_projects::register_many(
-        &lpm_common::LpmRoot::from_env()?.known_projects(),
-        &dirs,
-    ) {
-        Ok(_) => {}
-        // Nothing prunes a store that can't be written to.
-        Err(LpmError::Io(error)) if error.kind() == std::io::ErrorKind::ReadOnlyFilesystem => {}
-        Err(error) => {
-            return Err(LpmError::Store(format!(
-                "failed to record this project for `lpm cache prune`, which would delete its packages: {error}"
-            )));
-        }
-    }
-    registered.extend(importers);
-    Ok(())
 }
 
 /// Whether the project's virtual-store layouts link into the global store.

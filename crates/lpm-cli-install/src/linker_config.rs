@@ -1925,6 +1925,7 @@ pub fn configure_link_plan_for_project(
     )
     .map_err(lpm_common::LpmError::Config)?;
     if virtual_store_mode == VirtualStoreMode::Global {
+        crate::prune_registration::register_before_linking(project_dir)?;
         let fallback_root = workspace_global_fallback_root(
             project_dir,
             plan.linker_mode,

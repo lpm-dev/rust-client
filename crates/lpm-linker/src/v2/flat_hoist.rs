@@ -1396,8 +1396,13 @@ fn collect_bundled_slots_for_targets(
 /// root, what members that link into the global store keep there stays: the id
 /// their own packages are stored under, and the hidden fallback they share.
 pub fn remove_root_virtual_store(project_dir: &Path, local_lpm: &Path) -> Result<(), LpmError> {
-    if !super::project_store::workspace_global_fallback_store(project_dir).is_dir()
-        && !has_global_members(project_dir)
+    // What a link leads to isn't LPM's: only the link goes.
+    let is_real_dir = local_lpm
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_dir() && !is_symlink_or_junction(&meta));
+    if !is_real_dir
+        || (!super::project_store::workspace_global_fallback_store(project_dir).is_dir()
+            && !has_global_members(project_dir))
     {
         return remove_node_modules_entry(local_lpm, "virtual store directory");
     }
@@ -2507,6 +2512,11 @@ fn sweep_stale_top_level_entries(
             continue;
         };
         let is_real_dir = meta.is_dir() && !is_symlink_or_junction(&meta);
+        if nm.parent().is_some_and(|project_dir| {
+            super::project_store::is_modules_yaml_for_members(project_dir, &name_str)
+        }) {
+            continue;
+        }
         if FOREIGN_MANAGER_MARKERS.contains(&name_str.as_ref()) {
             deferred_foreign_markers.push(path);
             continue;

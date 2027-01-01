@@ -8626,9 +8626,6 @@ pub struct OmitInstallState {
     pub strict_hoist: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtual_store: Option<String>,
-    /// [`crate::unshared_packages::install_record`] of the project.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unshared_packages: Option<String>,
     #[serde(default)]
     pub store_version: String,
     #[serde(default)]
@@ -8723,10 +8720,6 @@ pub fn record_omit_install_state(
         linker_override_base,
         strict_hoist,
         virtual_store,
-        unshared_packages: Some(crate::unshared_packages::install_record(
-            project_dir,
-            &pkg_content,
-        )),
         store_version: store_version.to_string(),
         platform: current_platform_key(),
         resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode)
@@ -9754,6 +9747,7 @@ mod tests {
             root_entries,
             store_keys,
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         };
         manifest.write_atomic(dir.path()).unwrap();
 
@@ -12166,6 +12160,7 @@ mod tests {
             root_entries: ["semver".to_string()].into_iter().collect(),
             store_keys: ["semver@7.0.0+abc".to_string()].into_iter().collect(),
             bin_shims: Some(vec!["semver".to_string()]),
+            packages_owner: None,
         };
         manifest.write_atomic(root).unwrap();
 
@@ -12257,6 +12252,7 @@ mod tests {
             root_entries: ["a".to_string()].into_iter().collect(),
             store_keys: ["a@1.0.0".to_string()].into_iter().collect(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         };
         escaping_manifest.write_atomic(&root).unwrap();
         assert!(
@@ -12306,6 +12302,7 @@ mod tests {
                 .collect(),
             store_keys: ["local-lib@1.0.0+abc".to_string()].into_iter().collect(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         };
         manifest.write_atomic(&root).unwrap();
 
@@ -12350,6 +12347,7 @@ mod tests {
             .into_iter()
             .collect(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         };
         manifest.write_atomic(root).unwrap();
 
@@ -12588,6 +12586,7 @@ mod tests {
             root_entries,
             store_keys,
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(p)
         .unwrap();
@@ -12650,6 +12649,7 @@ mod tests {
             .into_iter()
             .collect(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(p)
         .unwrap();
@@ -12718,6 +12718,7 @@ mod tests {
             root_entries: ["ms".to_string()].into_iter().collect(),
             store_keys: ["ms@2.1.3+aaa".to_string()].into_iter().collect(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(p)
         .unwrap();
@@ -13138,6 +13139,7 @@ mod tests {
             root_entries: ["ms".to_string()].into_iter().collect(),
             store_keys: ["ms@2.1.3+aaa".to_string()].into_iter().collect(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(p)
         .unwrap();
@@ -13257,6 +13259,7 @@ mod tests {
             root_entries: ["@scope/cli".to_string()].into_iter().collect(),
             store_keys: ["@scope+cli@1.0.0+aaa".to_string()].into_iter().collect(),
             bin_shims: Some(vec!["my-cli".to_string()]),
+            packages_owner: None,
         };
         manifest.write_atomic(p).unwrap();
         write_install_hash(p, &hash, lpm_linker::LinkerMode::Linked).unwrap();
@@ -13610,6 +13613,7 @@ mod tests {
             root_entries: Default::default(),
             bin_shims: Default::default(),
             store_keys: Default::default(),
+            packages_owner: None,
         };
         manifest.write_atomic(p).unwrap();
 

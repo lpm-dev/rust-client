@@ -2181,6 +2181,7 @@ mod direct_deps_tests {
             .into_iter()
             .collect(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(root)
         .unwrap();

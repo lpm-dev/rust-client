@@ -304,22 +304,24 @@ fn collect_hidden_dirs_in_range(
         .join(".lpm")
         .join(lpm_common::modules_yaml::WORKSPACE_GLOBAL_FALLBACK_DIRNAME)
         .join("node_modules");
-    if shared.is_dir() && nearest_importer_is_global(start_dir, boundary) {
-        hidden_dirs.insert(0, shared);
+    match nearest_global_layout(start_dir, boundary) {
+        Some(layout) if !layout.has_hidden_fallback => return Ok(Vec::new()),
+        Some(_) if shared.is_dir() => hidden_dirs.insert(0, shared),
+        _ => {}
     }
 
     Ok(hidden_dirs)
 }
 
-fn nearest_importer_is_global(start_dir: &Path, boundary: &Path) -> bool {
-    start_dir
+fn nearest_global_layout(
+    start_dir: &Path,
+    boundary: &Path,
+) -> Option<lpm_common::modules_yaml::GlobalLayout> {
+    let importer = start_dir
         .ancestors()
         .take_while(|dir| dir.starts_with(boundary))
-        .map(|dir| dir.join("node_modules"))
-        .find(|node_modules| node_modules.is_dir())
-        .is_some_and(|node_modules| {
-            lpm_common::modules_yaml::read_lpm_modules_yaml(&node_modules).is_some()
-        })
+        .find(|dir| dir.join("package.json").is_file())?;
+    lpm_common::modules_yaml::installed_global_layout(importer)
 }
 
 /// Discover `node_modules/.lpm/node_modules` hidden fallback directories from

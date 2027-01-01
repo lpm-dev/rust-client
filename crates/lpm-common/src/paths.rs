@@ -307,6 +307,13 @@ impl LpmRoot {
         self.store_root().join(".gc.lock")
     }
 
+    /// Held shared by a workspace install for as long as it may still go back to
+    /// what its projects linked to before, which their records no longer name.
+    /// `lpm cache prune --apply` takes it exclusively.
+    pub fn undoable_installs_lock(&self) -> PathBuf {
+        self.store_root().join(".undoable-installs.lock")
+    }
+
     // ─── Cache ──────────────────────────────────────────────────────
 
     pub fn cache_root(&self) -> PathBuf {

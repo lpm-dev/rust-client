@@ -1128,20 +1128,11 @@ fn watched_store_stamp(
     }
 }
 
-/// Whether the hidden fallback that global-store targets share is still at the
-/// workspace root.
-fn shared_global_fallback_in_place(
-    workspace_root: &Path,
-    targets: &[WorkspaceSyncNoopTarget],
-) -> bool {
-    let is_shared = targets.iter().any(|target| {
-        target.virtual_store == lpm_linker::VirtualStoreMode::Global
-            && target.linker == lpm_linker::LinkerMode::Linked.as_str()
-            && !target.strict_hoist
-            && target.has_node_modules
-            && !target.no_dependencies
-    });
-    !is_shared || lpm_linker::v2::workspace_global_fallback_store(workspace_root).is_dir()
+/// Whether global-store targets share a hidden fallback at the workspace root.
+fn has_shared_global_fallback(workspace_root: &Path) -> bool {
+    lpm_linker::v2::workspace_global_fallback_store(workspace_root)
+        .join(lpm_linker::v2::PROJECT_HIDDEN_NODE_MODULES)
+        .is_dir()
 }
 
 fn verify_workspace_shared_store_intact(
@@ -1258,7 +1249,8 @@ fn read_project_layout_store_id(dir: &Path) -> Option<String> {
     {
         return lpm_linker::v2::read_hoisted_v2_generation_id(dir).map(|id| format!("flat:{id}"));
     }
-    if let Some(manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(dir)
+    if lpm_common::modules_yaml::read_lpm_modules_yaml(&dir.join("node_modules")).is_some()
+        && let Some(manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(dir)
         && manifest.is_global_virtual_store()
     {
         return manifest
@@ -1544,6 +1536,9 @@ struct WorkspaceSyncNoopState {
     graph_key_schema: String,
     install_script_rules: String,
     workspace_link_layout: String,
+    /// [`has_shared_global_fallback`] of the workspace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_shared_global_fallback: bool,
     linker: String,
     #[serde(default)]
     strict_hoist: bool,
@@ -2289,7 +2284,7 @@ fn check_workspace_fresh_fast_inner(
             changed_target_stamps.push((rel_path, pkg_stamp));
         }
     }
-    if !shared_global_fallback_in_place(workspace_root, &state.targets)
+    if (state.has_shared_global_fallback && !has_shared_global_fallback(workspace_root))
         || (root_store_changed
             && !verify_workspace_shared_store_intact(workspace_root, &state.targets))
     {
@@ -3510,6 +3505,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         Ok(WorkspaceSyncNoopState {
             schema: WORKSPACE_SYNC_NOOP_SCHEMA,
             unshared_packages: WorkspaceRecord::of(&canonical, workspace),
+            has_shared_global_fallback: has_shared_global_fallback(&canonical),
             root: canonical,
             lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
             bin_shim_format: lpm_linker::BIN_SHIM_FORMAT.to_string(),
@@ -3917,7 +3913,7 @@ pub fn try_workspace_up_to_date(
             }
         }
     }
-    if !shared_global_fallback_in_place(workspace_root, &state.targets)
+    if (state.has_shared_global_fallback && !has_shared_global_fallback(workspace_root))
         || (root_store_changed
             && !verify_workspace_shared_store_intact(workspace_root, &state.targets))
     {
@@ -7099,6 +7095,7 @@ mod tests {
                 graph_key_schema: lpm_store::v2::GraphKey::SCHEMA_VERSION.to_string(),
                 install_script_rules: lpm_security::INSTALL_SCRIPT_RULES.to_string(),
                 workspace_link_layout: crate::install_state::WORKSPACE_LINK_LAYOUT.to_string(),
+                has_shared_global_fallback: false,
                 linker: "linked".to_string(),
                 strict_hoist: false,
                 virtual_store: lpm_linker::VirtualStoreMode::Local,
@@ -7263,6 +7260,7 @@ mod tests {
             graph_key_schema: lpm_store::v2::GraphKey::SCHEMA_VERSION.to_string(),
             install_script_rules: lpm_security::INSTALL_SCRIPT_RULES.to_string(),
             workspace_link_layout: crate::install_state::WORKSPACE_LINK_LAYOUT.to_string(),
+            has_shared_global_fallback: false,
             linker: "linked".to_string(),
             strict_hoist: false,
             virtual_store: lpm_linker::VirtualStoreMode::Local,

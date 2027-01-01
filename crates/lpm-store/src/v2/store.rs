@@ -2770,12 +2770,14 @@ impl Store {
     /// Returns `(dirs_removed, bytes_freed)`.
     pub fn sweep_abandoned_object_staging(&self) -> Result<(usize, u64), LpmError> {
         const ABANDONED_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-        let objects_root = self.paths.objects_root();
-        let entries = match std::fs::read_dir(&objects_root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
-            Err(error) => return Err(error.into()),
-        };
+        let mut entries = Vec::new();
+        for root in [self.paths.objects_root(), self.paths.links_root()] {
+            match std::fs::read_dir(&root) {
+                Ok(found) => entries.extend(found),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         let now = std::time::SystemTime::now();
         let mut removed = 0usize;
         let mut freed_bytes = 0u64;
@@ -3450,6 +3452,37 @@ impl Store {
             &expected_source,
             &actual_patched,
         )
+    }
+
+    /// The content of the source that the entry at `link_dir` was made from, as
+    /// recorded when it was.
+    pub fn link_entry_content(link_dir: &Path) -> Option<String> {
+        super::integrity::read_link_tree_snapshot(link_dir)
+            .map(|snapshot| snapshot.content_integrity)
+    }
+
+    /// Record the files that a build left in the entry at `link_dir`. Its source
+    /// is `source_sri`, which for a folder names where it is and not what is in
+    /// it: then `built_from` tells, and without it nothing is recorded, so that
+    /// the next install compares the files.
+    pub fn record_built_link_snapshot(
+        &self,
+        link_dir: &Path,
+        pkg_dir: &Path,
+        source_sri: &str,
+        built_from: Option<&str>,
+    ) -> Result<(), LpmError> {
+        let (object_dir, current) = self.object_integrity_for_sri(source_sri)?;
+        let source = if has_local_source_sentinel(&object_dir) {
+            let Some(built_from) = built_from else {
+                return Ok(());
+            };
+            built_from.to_owned()
+        } else {
+            current
+        };
+        let built = super::tree_hash::compute_object_tree_integrities(pkg_dir)?;
+        super::integrity::write_tree_snapshot_with_layout_content(link_dir, &source, &built)
     }
 
     /// Verify that a patched project-local virtual store link entry still matches

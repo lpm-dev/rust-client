@@ -340,6 +340,19 @@ fn execute_prune(root: &LpmRoot, flags: &PruneFlags<'_>) -> Result<PruneSummary,
     let max_age = flags.max_age;
 
     if flags.apply {
+        // A script of the install may be what runs this, so the wait has an end.
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+        std::fs::create_dir_all(root.store_root())?;
+        let _no_undoable_install = lpm_common::acquire_single_file_exclusive_lock_within(
+            root.undoable_installs_lock(),
+            WAIT,
+        )?
+        .ok_or_else(|| {
+            LpmError::Store(
+                "cache prune: a workspace install is still running; try again when it finishes"
+                    .into(),
+            )
+        })?;
         with_exclusive_lock(root.store_lock(), || {
             run_all_virtual_stores_locked(root, &v2_store, &v3_store, flags, max_age)
         })

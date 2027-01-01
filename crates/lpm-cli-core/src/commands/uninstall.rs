@@ -142,6 +142,29 @@ fn read_installed_package_manifest(
     serde_json::from_str(lpm_common::strip_utf8_bom_str(&content)).ok()
 }
 
+/// Run `uninstall` with `lpm cache prune` held off, and knowing the projects if
+/// they link into the global store. Uninstall is the first command that a
+/// project may run after it moved.
+fn uninstall_known_to_cache_prune<T>(
+    roots: &[PathBuf],
+    uninstall: impl FnOnce() -> Result<T, LpmError>,
+) -> Result<T, LpmError> {
+    let global: Vec<&Path> = roots
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|root| lpm_common::modules_yaml::installed_global_layout(root).is_some())
+        .collect();
+    if global.is_empty() {
+        return uninstall();
+    }
+    lpm_common::with_shared_lock(lpm_common::LpmRoot::from_env()?.store_lock(), || {
+        for root in global {
+            lpm_cli_install::prune_registration::register_before_linking(root)?;
+        }
+        uninstall()
+    })
+}
+
 pub(crate) fn cleanup_removed_packages(
     project_dir: &Path,
     removed: &[String],
@@ -3384,7 +3407,9 @@ pub async fn run(
                     freshness_snapshots: Vec::new(),
                 }
             } else {
-                uninstall_selected_targets(&js_manifests, packages, json_output)?
+                uninstall_known_to_cache_prune(&js_roots, || {
+                    uninstall_selected_targets(&js_manifests, packages, json_output)
+                })?
             };
             result
                 .removed

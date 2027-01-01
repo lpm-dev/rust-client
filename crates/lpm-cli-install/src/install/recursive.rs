@@ -1215,6 +1215,7 @@ async fn run_selected_workspace_install(
             }
         }
         let lpm_root = lpm_common::LpmRoot::from_env()?;
+        let undoable_install = hold_off_cache_prune(&workspace_root, &lpm_root).await?;
         let locked_integrities = &workspace_lockfile_coordinator.locked_integrities;
         let options = Arc::new(options);
         let target_has_scripts: HashMap<PathBuf, bool> = targets
@@ -1953,6 +1954,7 @@ async fn run_selected_workspace_install(
                 &legacy_importers,
             );
         }
+        drop(undoable_install);
         // Run deferred root lifecycle scripts (postinstall/prepare) after lockfile
         // and node_modules commit, matching single-project install so a failing
         // root prepare script never wipes all installed workspace node_modules.
@@ -1992,11 +1994,7 @@ async fn run_selected_workspace_install(
 
         let known_project_paths: Vec<&Path> =
             outcomes.iter().map(|outcome| outcome.path.as_path()).collect();
-        if let Err(e) =
-            lpm_common::known_projects::register_many(&lpm_root.known_projects(), &known_project_paths)
-        {
-            tracing::debug!("failed to register workspace projects in known-projects registry: {e}");
-        }
+        crate::prune_registration::register_installed(&lpm_root, &known_project_paths)?;
 
         let sync_noop_targets: Vec<sync_noop::WorkspaceSyncNoopTargetInput<'_>> = outcomes
             .iter()
@@ -3934,6 +3932,7 @@ async fn try_run_consolidated_workspace_warm_replay(
                     )?
                 };
                 if virtual_store_mode == lpm_linker::VirtualStoreMode::Global {
+                    crate::prune_registration::register_before_linking(&plan_dir)?;
                     base_plan = base_plan
                         .with_virtual_store_mode(virtual_store_mode, &store_v2_for_plan)
                         .with_workspace_fallback(workspace_fallback_root);
@@ -5021,7 +5020,48 @@ fn capture_pre_install_workspace_root_strict_hoist(workspace_root: &Path) -> boo
         .is_err()
 }
 
+/// Keep `lpm cache prune` out while an install of a workspace that links into
+/// the global store may still be undone. `None` when there is nothing there to
+/// go back to.
+async fn hold_off_cache_prune(
+    workspace_root: &Path,
+    lpm_root: &lpm_common::LpmRoot,
+) -> Result<Option<lpm_common::SingleFileSharedLockHandle>, LpmError> {
+    if lpm_common::modules_yaml::read_lpm_modules_yaml(&workspace_root.join("node_modules"))
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let lock = lpm_root.undoable_installs_lock();
+    let held = tokio::task::spawn_blocking(move || {
+        if let Some(parent) = lock.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        lpm_common::acquire_single_file_shared_lock(lock)
+    })
+    .await
+    .map_err(|error| LpmError::Internal(format!("lock task failed: {error}")))?;
+    match held {
+        Ok(held) => Ok(Some(held)),
+        // Nothing prunes a store that can't be written to.
+        Err(LpmError::Io(error)) if error.kind() == std::io::ErrorKind::ReadOnlyFilesystem => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn settle_global_store_of(workspace_root: &Path, members: &[lpm_workspace::WorkspaceMember]) {
+    // Every global-store importer has the file, and leaves one at the root.
+    let links_globally = |dir: &Path| {
+        lpm_common::modules_yaml::read_lpm_modules_yaml(&dir.join("node_modules")).is_some()
+    };
+    if !links_globally(workspace_root)
+        && !lpm_linker::v2::workspace_global_fallback_store(workspace_root).exists()
+        && !members.iter().any(|member| links_globally(&member.path))
+    {
+        return;
+    }
     let member_dirs: Vec<PathBuf> = members.iter().map(|member| member.path.clone()).collect();
     if let Err(error) = lpm_linker::v2::settle_workspace_global_store(workspace_root, &member_dirs)
     {
@@ -8530,6 +8570,7 @@ mod tests {
                 root_entries: std::collections::BTreeSet::new(),
                 store_keys: std::collections::BTreeSet::from([dep_key.dir_name().to_string()]),
                 bin_shims: Some(Vec::new()),
+                packages_owner: None,
             }
             .write_atomic(&ws)
             .unwrap();

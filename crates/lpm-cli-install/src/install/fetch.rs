@@ -2302,6 +2302,7 @@ pub(super) async fn run_online_fetch_phase(
                         ),
                 }?;
                 if virtual_store_mode == lpm_linker::VirtualStoreMode::Global {
+                    crate::prune_registration::register_before_linking(&project_dir_buf)?;
                     plan = plan
                         .with_virtual_store_mode(virtual_store_mode, &store_v2)
                         .with_workspace_fallback(workspace_fallback_root);

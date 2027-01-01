@@ -975,6 +975,7 @@ mod tests {
                 "old-pkg@1.0.0+1111111111111111".to_string()
             ]),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         };
         original_manifest.write_atomic(project).unwrap();
 

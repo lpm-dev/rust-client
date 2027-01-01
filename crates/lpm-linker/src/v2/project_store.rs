@@ -1004,6 +1004,11 @@ pub struct ProjectOwnershipManifest {
     /// `None` indicates a pre-upgrade manifest written before bin shims were recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bin_shims: Option<Vec<String>>,
+    /// Whose packages those of a global-store project's that no other project
+    /// shares are. A copy of the project links to the original's until it is
+    /// installed, and has another id from then on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packages_owner: Option<String>,
 }
 
 pub(super) fn is_safe_bin_shim_filename(name: &str) -> bool {
@@ -1430,6 +1435,19 @@ fn is_lpm_modules_yaml(node_modules: &Path, name: &str) -> bool {
         && lpm_common::modules_yaml::read_lpm_modules_yaml(node_modules).is_some()
 }
 
+pub(super) fn is_workspace_root(project_dir: &Path) -> bool {
+    lpm_workspace::find_workspace_location(project_dir)
+        .ok()
+        .flatten()
+        .is_some_and(|location| lpm_workspace::is_same_directory(&location.root, project_dir))
+}
+
+/// Whether `name` is LPM's `.modules.yaml` at a workspace root, which may be
+/// there for members and is settled for all of them together.
+pub(super) fn is_modules_yaml_for_members(project_dir: &Path, name: &str) -> bool {
+    is_lpm_modules_yaml(&project_dir.join("node_modules"), name) && is_workspace_root(project_dir)
+}
+
 /// Write LPM's `.modules.yaml` for a project linked into `global_store`, or
 /// remove it when `global_store` is `None`.
 pub(super) fn sync_modules_yaml(
@@ -1509,8 +1527,9 @@ pub fn settle_workspace_global_store(
     if detect_foreign_package_manager(workspace_root).is_some() {
         return Ok(());
     }
-    let mut store_root: Option<PathBuf> = None;
-    let mut tiers: BTreeMap<String, u8> = BTreeMap::new();
+    let mut first_store: Option<PathBuf> = None;
+    // Importers linked by different store versions link into different stores.
+    let mut stores: Vec<(PathBuf, BTreeMap<String, u8>)> = Vec::new();
     let importers = std::iter::once((workspace_root, 2)).chain(
         member_dirs
             .iter()
@@ -1526,9 +1545,16 @@ pub fn settle_workspace_global_store(
         let Some(store) = manifest.resolve_virtual_store_root(dir) else {
             continue;
         };
-        if store_root.get_or_insert_with(|| store.clone()) != &store || manifest.strict_hoist {
+        first_store.get_or_insert_with(|| store.clone());
+        if manifest.strict_hoist {
             continue;
         }
+        let known = stores.iter().position(|(known, _)| *known == store);
+        let index = known.unwrap_or_else(|| {
+            stores.push((store.clone(), BTreeMap::new()));
+            stores.len() - 1
+        });
+        let tiers = &mut stores[index].1;
         let node_modules = dir.join("node_modules");
         for entry in &manifest.root_entries {
             if let Some(key) = global_root_link_key_dir(&node_modules, entry, &store) {
@@ -1540,16 +1566,25 @@ pub fn settle_workspace_global_store(
             tiers.entry(key.clone()).or_default();
         }
     }
-    if store_root.is_some() {
+    if first_store.is_some() {
         super::reconcile::ensure_node_modules_dir(workspace_root)?;
     }
-    sync_modules_yaml(workspace_root, store_root.as_deref())?;
-    let entries = store_root.map_or_else(Vec::new, |store| {
-        hidden_fallback_entries_for_keys(&store, &tiers, true)
-    });
+    sync_modules_yaml(workspace_root, first_store.as_deref())?;
+    let mut entries: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+    for (store, tiers) in &stores {
+        for entry in hidden_fallback_entries_for_keys(store, tiers, true) {
+            let slot = hidden_fallback_slot_key(&entry.0);
+            if !entries
+                .iter()
+                .any(|(name, _, _)| stores.len() > 1 && hidden_fallback_slot_key(name) == slot)
+            {
+                entries.push(entry);
+            }
+        }
+    }
     let fallback = workspace_global_fallback_store(workspace_root);
+    ensure_fallback_path_is_real(&fallback)?;
     if !entries.is_empty() {
-        ensure_fallback_path_is_real(&fallback)?;
         write_hidden_fallback_entries_for_store(&fallback, &entries, true, true)?;
     } else if fallback.symlink_metadata().is_ok() {
         remove_node_modules_entry(&fallback, "shared hidden fallback")?;
@@ -4202,10 +4237,9 @@ pub fn prune_orphaned_local_store_entries(
         let _ = remove_path_entry(&store_id);
     }
     let hidden_nm = local_store.join(PROJECT_HIDDEN_NODE_MODULES);
-    let shares_fallback = workspace_global_fallback_store(project_dir)
-        .symlink_metadata()
-        .is_ok();
-    if (shares_fallback || !manifest.is_global_virtual_store())
+    if (!manifest.is_global_virtual_store()
+        || manifest.strict_hoist
+        || is_workspace_root(project_dir))
         && hidden_nm.symlink_metadata().is_ok()
     {
         let _ = remove_node_modules_entry(&hidden_nm, "orphaned local hidden fallback");
@@ -4261,7 +4295,7 @@ pub fn reconcile_global_hidden_fallback_from_manifest(project_dir: &Path) -> Res
         return remove_hidden_fallback(project_dir);
     }
     if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir)
-        && workspace_global_fallback_store(&workspace.root).is_dir()
+        && detect_foreign_package_manager(&workspace.root).is_none()
     {
         let member_dirs: Vec<PathBuf> = workspace.members.into_iter().map(|m| m.path).collect();
         return settle_workspace_global_store(&workspace.root, &member_dirs);
@@ -5026,6 +5060,7 @@ pub(super) fn write_project_ownership_manifest(
     linker_mode: LinkerMode,
     strict_hoist: bool,
     bin_shims: &[String],
+    packages_owner: Option<&str>,
 ) -> Result<(), LpmError> {
     let mut root_entries = BTreeSet::new();
     let mut store_keys = BTreeSet::new();
@@ -5055,6 +5090,7 @@ pub(super) fn write_project_ownership_manifest(
         root_entries,
         store_keys,
         bin_shims: Some(bin_shims.to_vec()),
+        packages_owner: packages_owner.map(str::to_owned),
     };
     manifest.write_atomic(project_dir)
 }
@@ -5656,6 +5692,7 @@ mod tests {
             root_entries: BTreeSet::from(["lodash".to_string(), "@scope/pkg".to_string()]),
             store_keys: BTreeSet::from(["lodash@4.17.21+0123456789abcdef".to_string()]),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         };
         manifest.write_atomic(project).unwrap();
 
@@ -5718,6 +5755,7 @@ mod tests {
             root_entries: BTreeSet::from(["old".to_string()]),
             store_keys: BTreeSet::new(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&project)
         .unwrap();
@@ -5837,6 +5875,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&ws)
         .unwrap();
@@ -5849,6 +5888,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&member_a)
         .unwrap();
@@ -5933,6 +5973,7 @@ mod tests {
             root_entries: BTreeSet::from(["dep".to_string()]),
             store_keys: BTreeSet::from([k1.clone()]),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&ws)
         .unwrap();
@@ -5945,6 +5986,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::from([k2]),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&member_a)
         .unwrap();
@@ -5995,6 +6037,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         };
         assert_eq!(manifest.resolve_virtual_store_root(&member), None);
 
@@ -6218,6 +6261,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&project)
         .unwrap();
@@ -6299,6 +6343,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::from([new_key.dir_name().to_string()]),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&project)
         .unwrap();
@@ -6397,6 +6442,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&ws)
         .unwrap();
@@ -6410,6 +6456,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&member_missing_rel)
         .unwrap();
@@ -6423,6 +6470,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&member_invalid_rel)
         .unwrap();
@@ -6513,6 +6561,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&ws)
         .unwrap();
@@ -6525,6 +6574,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::from([dep_v2.dir_name().to_string()]),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&member_a)
         .unwrap();
@@ -7478,6 +7528,7 @@ mod tests {
             root_entries: BTreeSet::from(["root-only".to_string()]),
             store_keys: BTreeSet::from([root_key.to_string()]),
             bin_shims: None,
+            packages_owner: None,
         };
         root_manifest.write_atomic(ws_root).unwrap();
 
@@ -7490,6 +7541,7 @@ mod tests {
             root_entries: BTreeSet::from(["member-only".to_string()]),
             store_keys: BTreeSet::from([member_key.to_string()]),
             bin_shims: None,
+            packages_owner: None,
         };
         member_manifest.write_atomic(&member_dir).unwrap();
 
@@ -7565,6 +7617,7 @@ mod tests {
             root_entries: BTreeSet::from(["removed-dep".to_string(), "kept-dep".to_string()]),
             store_keys: BTreeSet::from([removed_key.to_string(), kept_key.to_string()]),
             bin_shims: None,
+            packages_owner: None,
         };
         member_manifest.write_atomic(&member_dir).unwrap();
 

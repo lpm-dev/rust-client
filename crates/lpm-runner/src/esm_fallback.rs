@@ -20,7 +20,9 @@ pub(crate) fn preload_for_hidden_dirs(hidden_dirs: &[PathBuf]) -> Option<PathBuf
             store.ends_with(lpm_common::modules_yaml::WORKSPACE_GLOBAL_FALLBACK_DIRNAME)
                 || store
                     .parent()
-                    .is_some_and(|nm| lpm_common::modules_yaml::read_lpm_modules_yaml(nm).is_some())
+                    .and_then(Path::parent)
+                    .and_then(lpm_common::modules_yaml::installed_global_layout)
+                    .is_some()
         })
     });
     if !any_global {

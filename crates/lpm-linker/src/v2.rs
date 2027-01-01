@@ -233,6 +233,8 @@ pub struct LinkPlanV2 {
     /// In global mode, the workspace root's `node_modules/.lpm` when this
     /// importer shares the hidden fallback there, as importers do in local mode.
     pub workspace_fallback_root: Option<PathBuf>,
+    /// The project that the entries no other project shares belong to.
+    packages_owner: Option<Arc<str>>,
     /// True when `virtual_store_root` is shared across workspace members.
     pub is_shared_workspace_store: bool,
     /// Targets after [`ensure_peer_context`] resolved any missing
@@ -614,10 +616,9 @@ impl LinkPlanV2 {
         })
     }
 
-    /// Build a [`lpm_store::v2::FusedLinkSpec`] for `target` when using the
-    /// machine-global virtual store (`VirtualStoreMode::Global`). Project-local
-    /// virtual store entries materialize from `objects/<sri>/` into
-    /// `<project>/node_modules/.lpm/<graph-key>/` and return `Ok(None)`.
+    /// Project-local virtual store entries materialize directly into
+    /// `<project>/node_modules/.lpm/<graph-key>/` from `~/.lpm/store/v2/objects/<sri>/`,
+    /// so global `links/<graph-key>/` cold fusion is disabled.
     pub fn fused_link_spec_for(
         &self,
         _target: &V2Target,
@@ -1155,6 +1156,9 @@ fn link_v2_prepare_inner(
         ensure_peer_context(&mut augmented_targets, store)?;
     }
     ensure_exact_edge_targets(&mut augmented_targets)?;
+    let packages_owner = augmented_targets
+        .iter()
+        .find_map(|target| target.script_scope.clone());
     scope_scriptable_targets(&mut augmented_targets, store, linker_mode);
     let platform = PlatformTuple::current();
     let linker_tag = match linker_mode {
@@ -1208,6 +1212,7 @@ fn link_v2_prepare_inner(
         virtual_store_root,
         virtual_store_mode: VirtualStoreMode::Local,
         workspace_fallback_root: None,
+        packages_owner,
         is_shared_workspace_store,
         augmented_targets,
         key_map,
@@ -2181,10 +2186,17 @@ fn link_v2_finalize_inner(
         self_is_declared,
     )?;
 
-    project_store::sync_modules_yaml(
-        project_dir,
-        is_global.then_some(plan.virtual_store_root.as_path()),
-    )?;
+    if is_global
+        || !project_store::is_modules_yaml_for_members(
+            project_dir,
+            lpm_common::modules_yaml::MODULES_YAML_FILENAME,
+        )
+    {
+        project_store::sync_modules_yaml(
+            project_dir,
+            is_global.then_some(plan.virtual_store_root.as_path()),
+        )?;
+    }
     project_store::write_project_ownership_manifest(
         project_dir,
         &plan.virtual_store_root,
@@ -2194,6 +2206,7 @@ fn link_v2_finalize_inner(
         plan.linker_mode,
         plan.strict_hoist,
         &emitted_bins,
+        plan.packages_owner.as_deref().filter(|_| is_global),
     )?;
 
     if !plan.defer_store_pruning {

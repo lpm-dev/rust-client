@@ -31,6 +31,7 @@ pub mod patch_fs;
 pub mod patch_state;
 pub mod private_cache_dir;
 pub mod provenance_fetch;
+pub mod prune_registration;
 pub mod rebuild;
 pub mod registry_reads;
 pub mod registry_signatures;

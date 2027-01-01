@@ -2666,11 +2666,7 @@ fn execute_rebuild_packages(
     let total_to_build: usize = to_build_layers.iter().map(Vec::len).sum();
     // The links of a copied project lead to the packages of the original, which
     // a build here would change.
-    if total_to_build > 0
-        && lpm_linker::v2::ProjectOwnershipManifest::read_from(project_dir)
-            .is_some_and(|manifest| manifest.is_global_virtual_store())
-        && !crate::unshared_packages::UnsharedPackages::for_project(project_dir).has_owner_id()
-    {
+    if total_to_build > 0 && !crate::unshared_packages::owns_linked_packages(project_dir) {
         return Err(LpmError::Script(format!(
             "{} links to packages that belong to another project. Run `lpm install` there first",
             project_dir.display()
@@ -3163,6 +3159,11 @@ fn execute_rebuild_packages(
                             .ok()
                             .zip(virtual_store.paths().links_root().canonicalize().ok())
                             .is_some_and(|(live, root)| live.starts_with(root));
+                        // A folder may have changed since this copy of it was made.
+                        let built_from = live_pkg_dir
+                            .ancestors()
+                            .nth(pkg.name.split('/').count() + 1)
+                            .and_then(lpm_store::v2::Store::link_entry_content);
                         // Without a record of the files a build leaves, an
                         // install that compares whole trees takes them for
                         // damage and puts the published ones back.
@@ -3172,10 +3173,11 @@ fn execute_rebuild_packages(
                                 .nth(pkg.name.split('/').count() + 1);
                             if is_global_entry
                                 && let Some(link_dir) = link_dir
-                                && let Err(error) = virtual_store.record_patched_link_snapshot(
+                                && let Err(error) = virtual_store.record_built_link_snapshot(
                                     link_dir,
                                     &live_pkg_dir,
                                     &pkg.source_integrity,
+                                    built_from.as_deref(),
                                 )
                             {
                                 tracing::warn!(
