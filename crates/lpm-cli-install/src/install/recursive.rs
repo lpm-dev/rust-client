@@ -1270,21 +1270,16 @@ async fn run_selected_workspace_install(
                 &workspace_root,
             )
             .ok();
-            match root_linker {
-                Some(lpm_linker::LinkerMode::Hoisted) => true,
-                Some(mode) => {
-                    crate::linker_config::resolve_effective_virtual_store_for_linker(
-                        mode,
-                        crate::linker_config::current_virtual_store_override(),
+            root_linker.is_some_and(|linker| {
+                linker == lpm_linker::LinkerMode::Hoisted
+                    || crate::linker_config::ProjectLayout::of_root(
+                        linker,
                         Some(&workspace.root_package),
                         &global_cfg,
                         &workspace_root,
                     )
-                    .ok()
-                        == Some(lpm_linker::VirtualStoreMode::Global)
-                }
-                None => false,
-            }
+                    .is_ok_and(|layout| layout.is_global())
+            })
         };
         let shared_virtual_store_created =
             if root_selected && !dedupe_skip_workspace_mutation && !root_skips_shared_local_store {
@@ -2711,10 +2706,8 @@ struct SharedWorkspaceSetup {
     object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
     security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
     store_version: lpm_store::StoreVersion,
-    linker_mode: lpm_linker::LinkerMode,
-    virtual_store_mode: lpm_linker::VirtualStoreMode,
+    layout: crate::linker_config::ProjectLayout,
     package_import_method: lpm_common::PackageImportMethod,
-    strict_hoist: bool,
     auto_install_peers: bool,
     force_security_floor: bool,
     release_age_policy_key: Option<String>,
@@ -2934,7 +2927,6 @@ fn try_prepare_shared_workspace_setup(
     let effective_linker_override = options
         .linker_override
         .or_else(crate::linker_config::current_linker_override);
-    let cli_strict_hoist_override = crate::linker_config::current_strict_hoist_override();
     let (linker_mode, _) = crate::linker_config::resolve_effective_linker_with_source(
         effective_linker_override,
         &workspace.root_package,
@@ -2945,34 +2937,13 @@ fn try_prepare_shared_workspace_setup(
     if linker_mode == lpm_linker::LinkerMode::Hoisted {
         return Ok(None);
     }
-    crate::linker_config::validate_linker_strict_hoist_combination(
+    let layout = crate::linker_config::ProjectLayout::of_root(
         linker_mode,
-        cli_strict_hoist_override,
-        Some(&workspace.root_package),
-    )
-    .map_err(LpmError::Config)?;
-    let cli_virtual_store_override = crate::linker_config::current_virtual_store_override();
-    crate::linker_config::validate_linker_virtual_store_combination(
-        linker_mode,
-        cli_virtual_store_override,
-        Some(&workspace.root_package),
-    )
-    .map_err(LpmError::Config)?;
-    let virtual_store_mode = crate::linker_config::resolve_effective_virtual_store_for_linker(
-        linker_mode,
-        cli_virtual_store_override,
         Some(&workspace.root_package),
         &global_config,
         &workspace.root,
     )
     .map_err(LpmError::Config)?;
-    let strict_hoist = crate::linker_config::resolve_effective_strict_hoist_for_linker(
-        linker_mode,
-        cli_strict_hoist_override,
-        Some(&workspace.root_package),
-        &global_config,
-        &workspace.root,
-    );
 
     let mut packages_by_path = HashMap::with_capacity(workspace.members.len() + 1);
     packages_by_path.insert(workspace.root.as_path(), &workspace.root_package);
@@ -3018,32 +2989,20 @@ fn try_prepare_shared_workspace_setup(
         if target_linker != linker_mode {
             return Ok(None);
         }
-        let target_strict_hoist = crate::linker_config::resolve_effective_strict_hoist_for_linker(
+        let inherited = if target.path == workspace.root {
+            crate::linker_config::DeclaredLayout::default()
+        } else {
+            crate::linker_config::DeclaredLayout::of(Some(&workspace.root_package))
+        };
+        let target_layout = crate::linker_config::ProjectLayout::from_declared(
             target_linker,
-            cli_strict_hoist_override,
-            Some(pkg),
+            crate::linker_config::DeclaredLayout::of(Some(pkg)),
+            inherited,
             &global_config,
             &target.path,
-        );
-        if target_strict_hoist != strict_hoist {
-            return Ok(None);
-        }
-        crate::linker_config::validate_linker_virtual_store_combination(
-            target_linker,
-            cli_virtual_store_override,
-            Some(pkg),
         )
         .map_err(LpmError::Config)?;
-        let target_virtual_store =
-            crate::linker_config::resolve_effective_virtual_store_for_linker(
-                target_linker,
-                cli_virtual_store_override,
-                Some(pkg),
-                &global_config,
-                &target.path,
-            )
-            .map_err(LpmError::Config)?;
-        if target_virtual_store != virtual_store_mode {
+        if target_layout != layout {
             return Ok(None);
         }
         if needs_virtual_store_migration(&target.path)
@@ -3336,10 +3295,8 @@ fn try_prepare_shared_workspace_setup(
             object_integrity_policy,
             security_analysis_policy,
             store_version,
-            linker_mode,
-            virtual_store_mode,
+            layout,
             package_import_method,
-            strict_hoist,
             auto_install_peers,
             force_security_floor,
             release_age_policy_key,
@@ -3492,7 +3449,7 @@ async fn try_run_consolidated_workspace_warm_replay(
         .iter()
         .filter_map(|member| member.package.name.clone())
         .collect();
-    let optional_peer_index = (!setup.strict_hoist)
+    let optional_peer_index = (!setup.layout.strict_hoist)
         .then(|| materialization_coordinator.optional_peer_index())
         .flatten();
 
@@ -3870,7 +3827,7 @@ async fn try_run_consolidated_workspace_warm_replay(
                 prepared.package_name.as_deref(),
             );
             let mut v2_targets =
-                super::linking::build_v2_targets(&prepared.path, &prepared.packages, &link_targets)?;
+                super::linking::build_v2_targets(&prepared.path, setup.layout, &prepared.packages, &link_targets)?;
             for v2t in &mut v2_targets {
                 if let Some(reusable) = validation.reusable(&v2t.source_sri) {
                     v2t.verified_object_integrity = Some(reusable.object_integrity.clone());
@@ -3900,24 +3857,17 @@ async fn try_run_consolidated_workspace_warm_replay(
             let plan_dir = prepared.path.clone();
             let store_v2_for_plan = Arc::clone(&setup.store_v2);
             let mat_coord_for_plan = Arc::clone(&mat_coord);
-            let linker_mode = setup.linker_mode;
-            let virtual_store_mode = setup.virtual_store_mode;
+            let layout = setup.layout;
             let package_import_method = setup.package_import_method;
-            let strict_hoist = setup.strict_hoist;
             let authoritative_peer_context = prepared.authoritative_peer_context;
-            let workspace_fallback_root = crate::linker_config::workspace_global_fallback_root(
-                &plan_dir,
-                linker_mode,
-                virtual_store_mode,
-                strict_hoist,
-            );
+            let workspace_fallback_root = crate::linker_config::workspace_global_fallback_root(&plan_dir, layout);
             let plan = lpm_common::platform::with_sync_target_platform(target_platform, || {
                 let mut base_plan = if authoritative_peer_context {
                     lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names_and_graph_key_cache(
                         &plan_dir,
                         v2_targets,
                         &store_v2_for_plan,
-                        linker_mode,
+                        layout.linker,
                         &[],
                         mat_coord_for_plan.graph_key_cache(),
                     )?
@@ -3926,15 +3876,15 @@ async fn try_run_consolidated_workspace_warm_replay(
                         &plan_dir,
                         v2_targets,
                         &store_v2_for_plan,
-                        linker_mode,
+                        layout.linker,
                         &[],
                         mat_coord_for_plan.graph_key_cache(),
                     )?
                 };
-                if virtual_store_mode == lpm_linker::VirtualStoreMode::Global {
+                if layout.is_global() {
                     crate::prune_registration::register_before_linking(&plan_dir)?;
                     base_plan = base_plan
-                        .with_virtual_store_mode(virtual_store_mode, &store_v2_for_plan)
+                        .with_virtual_store_mode(layout.virtual_store, &store_v2_for_plan)
                         .with_workspace_fallback(workspace_fallback_root);
                 }
                 let trust_local_store = crate::linker_config::should_trust_existing_local_store(
@@ -3959,7 +3909,7 @@ async fn try_run_consolidated_workspace_warm_replay(
                     };
                 let mut configured = base_plan
                     .with_package_import_method(package_import_method)
-                    .with_strict_hoist(strict_hoist)
+                    .with_strict_hoist(layout.strict_hoist)
                     .with_trust_existing_local_store(trust_local_store)
                     .with_deferred_store_pruning(true)
                     .with_defer_script_detach(true)
@@ -4061,7 +4011,7 @@ async fn try_run_consolidated_workspace_warm_replay(
                                     }
                                 },
                                 |hasher| file_link_input.feed_to_hasher(hasher),
-                                setup.linker_mode,
+                                setup.layout.linker,
                                 setup.object_integrity_policy,
                                 &platform,
                                 crate::install_state::InstallHashContext {
@@ -4398,7 +4348,7 @@ async fn try_run_consolidated_workspace_warm_replay(
                                             if let Err(error) = crate::install_state::write_install_hash_with_known_runtime_state_and_mtime_policy(
                                                 &path_for_hash,
                                                 &precomputed.hash,
-                                                setup_for_hash.linker_mode,
+                                                setup_for_hash.layout.linker,
                                                 setup_for_hash.object_integrity_policy,
                                                 &platform,
                                                 &precomputed.dependency_engine_key,
@@ -4432,7 +4382,7 @@ async fn try_run_consolidated_workspace_warm_replay(
                                         } else {
                                             super::state::write_post_install_hash_with_proof(
                                                 &path_for_hash,
-                                                setup_for_hash.linker_mode,
+                                                setup_for_hash.layout.linker,
                                                 setup_for_hash.object_integrity_policy,
                                                 setup_for_hash.security_analysis_policy,
                                                 setup_for_hash.dependency_engine_policy.as_ref(),

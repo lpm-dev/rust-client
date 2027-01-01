@@ -5066,24 +5066,18 @@ fn verify_install_subdir_stamp(
 /// commands may have removed or taken over.
 fn global_fallback_in_place(
     project_dir: &Path,
-    linker_mode: lpm_linker::LinkerMode,
-    strict_hoist: bool,
+    layout: crate::linker_config::ProjectLayout,
 ) -> bool {
-    if linker_mode != lpm_linker::LinkerMode::Linked || strict_hoist {
+    if layout.linker != lpm_linker::LinkerMode::Linked || layout.strict_hoist {
         return true;
     }
     let holds_packages = lpm_linker::v2::ProjectOwnershipManifest::read_from(project_dir)
         .is_some_and(|manifest| !manifest.store_keys.is_empty());
     !holds_packages
-        || crate::linker_config::workspace_global_fallback_root(
-            project_dir,
-            linker_mode,
-            lpm_linker::VirtualStoreMode::Global,
-            strict_hoist,
-        )
-        .unwrap_or_else(|| lpm_linker::v2::project_virtual_store_root(project_dir))
-        .join(lpm_linker::v2::PROJECT_HIDDEN_NODE_MODULES)
-        .is_dir()
+        || crate::linker_config::workspace_global_fallback_root(project_dir, layout)
+            .unwrap_or_else(|| lpm_linker::v2::project_virtual_store_root(project_dir))
+            .join(lpm_linker::v2::PROJECT_HIDDEN_NODE_MODULES)
+            .is_dir()
 }
 
 /// The folder of the global store that holds its link entries.
@@ -5726,25 +5720,23 @@ fn strict_hoist_and_virtual_store_current(
         };
     }
     let global = lpm_cli_config::GlobalConfig::load();
-    let member_strict = crate::linker_config::resolve_effective_strict_hoist_for_linker_from_bytes(
+    let Ok(layout) = crate::linker_config::ProjectLayout::for_manifest(
         linker_mode,
-        crate::linker_config::current_strict_hoist_override(),
         manifest,
         &global,
         project_dir,
-    );
-    let expected_hoist = if member_strict { "strict" } else { "fallback" };
+    ) else {
+        return false;
+    };
+    let expected_hoist = if layout.strict_hoist {
+        "strict"
+    } else {
+        "fallback"
+    };
     if recorded_hoist != expected_hoist {
         return false;
     }
-    virtual_store_current_for_project_with_linker_and_strict(
-        install_hash,
-        project_dir,
-        linker_mode,
-        member_strict,
-        manifest,
-        &global,
-    )
+    virtual_store_current_for_project_with_layout(install_hash, project_dir, layout, &global)
 }
 
 fn package_import_method_current_with_resolved(
@@ -5809,29 +5801,18 @@ fn current_virtual_store_signature_with_strict(
     (rel, store_id)
 }
 
-fn current_virtual_store_signature_with_linker_and_strict(
+fn current_virtual_store_signature_with_layout(
     project_dir: &Path,
-    linker_mode: lpm_linker::LinkerMode,
-    member_strict: bool,
-    pkg_content: &str,
+    layout: crate::linker_config::ProjectLayout,
     cfg: &lpm_cli_config::GlobalConfig,
 ) -> Option<(String, Option<String>)> {
-    if linker_mode == lpm_linker::LinkerMode::Hoisted {
+    if layout.linker == lpm_linker::LinkerMode::Hoisted {
         return Some((
             "flat".to_string(),
             lpm_linker::v2::read_hoisted_v2_generation_id(project_dir),
         ));
     }
-    let virtual_store_mode =
-        crate::linker_config::resolve_effective_virtual_store_for_linker_from_bytes(
-            linker_mode,
-            crate::linker_config::current_virtual_store_override(),
-            pkg_content,
-            cfg,
-            project_dir,
-        )
-        .ok()?;
-    if virtual_store_mode == lpm_linker::VirtualStoreMode::Global {
+    if layout.is_global() {
         let store_version = lpm_store::StoreVersion::from_env();
         let lpm_root = lpm_common::LpmRoot::from_env().ok()?;
         let links_root =
@@ -5846,23 +5827,21 @@ fn current_virtual_store_signature_with_linker_and_strict(
                 &project_dir.join("node_modules"),
                 &links_root,
             )
-            && global_fallback_in_place(project_dir, linker_mode, member_strict))
+            && global_fallback_in_place(project_dir, layout))
         .then(|| store_version.to_string());
         return Some(("global".to_string(), id));
     }
     Some(current_virtual_store_signature_with_strict(
         project_dir,
-        member_strict,
+        layout.strict_hoist,
         cfg,
     ))
 }
 
-fn virtual_store_current_for_project_with_linker_and_strict(
+fn virtual_store_current_for_project_with_layout(
     install_hash: &str,
     project_dir: &Path,
-    linker_mode: lpm_linker::LinkerMode,
-    member_strict: bool,
-    pkg_content: &str,
+    layout: crate::linker_config::ProjectLayout,
     cfg: &lpm_cli_config::GlobalConfig,
 ) -> bool {
     let Some(recorded) = install_hash
@@ -5874,13 +5853,9 @@ fn virtual_store_current_for_project_with_linker_and_strict(
     let Some((recorded_rel, recorded_id)) = recorded.rsplit_once(':') else {
         return false;
     };
-    let Some((current_rel, current_id)) = current_virtual_store_signature_with_linker_and_strict(
-        project_dir,
-        linker_mode,
-        member_strict,
-        pkg_content,
-        cfg,
-    ) else {
+    let Some((current_rel, current_id)) =
+        current_virtual_store_signature_with_layout(project_dir, layout, cfg)
+    else {
         return false;
     };
     if recorded_rel != current_rel {
@@ -5921,63 +5896,17 @@ pub(crate) fn virtual_store_current_for_project_with_config(
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     )
     .unwrap_or_default();
-    let linker_mode = crate::linker_config::resolve_effective_linker_from_bytes(
+    let linker = crate::linker_config::resolve_effective_linker_from_bytes(
         crate::linker_config::current_linker_override(),
         &pkg_content,
         cfg,
         project_dir,
     )
     .unwrap_or(lpm_linker::LinkerMode::Linked);
-    let member_strict = crate::linker_config::resolve_effective_strict_hoist_for_linker_from_bytes(
-        linker_mode,
-        crate::linker_config::current_strict_hoist_override(),
-        &pkg_content,
-        cfg,
-        project_dir,
-    );
-    virtual_store_current_for_project_with_linker_and_strict(
-        install_hash,
-        project_dir,
-        linker_mode,
-        member_strict,
-        &pkg_content,
-        cfg,
-    )
-}
-
-fn current_virtual_store_signature(
-    project_dir: &Path,
-    linker_mode: lpm_linker::LinkerMode,
-) -> (String, Option<String>) {
-    if linker_mode == lpm_linker::LinkerMode::Hoisted {
-        return (
-            "flat".to_string(),
-            lpm_linker::v2::read_hoisted_v2_generation_id(project_dir),
-        );
-    }
-    let cfg = lpm_cli_config::GlobalConfig::load();
-    let pkg_content = lpm_common::read_text_file_capped(
-        &project_dir.join("package.json"),
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    )
-    .unwrap_or_default();
-    let member_strict = crate::linker_config::resolve_effective_strict_hoist_for_linker_from_bytes(
-        linker_mode,
-        crate::linker_config::current_strict_hoist_override(),
-        &pkg_content,
-        &cfg,
-        project_dir,
-    );
-    current_virtual_store_signature_with_linker_and_strict(
-        project_dir,
-        linker_mode,
-        member_strict,
-        &pkg_content,
-        &cfg,
-    )
-    .unwrap_or_else(|| {
-        current_virtual_store_signature_with_strict(project_dir, member_strict, &cfg)
-    })
+    crate::linker_config::ProjectLayout::for_manifest(linker, &pkg_content, cfg, project_dir)
+        .is_ok_and(|layout| {
+            virtual_store_current_for_project_with_layout(install_hash, project_dir, layout, cfg)
+        })
 }
 
 fn project_uses_other_virtual_store(project_dir: &Path, selected: lpm_store::StoreVersion) -> bool {
@@ -8118,18 +8047,17 @@ fn write_install_hash_with_metadata(
         content.push_str(configured_linker.as_str());
         content.push('\n');
     }
-    let strict_hoist_tag = if linker_mode == lpm_linker::LinkerMode::Hoisted {
-        "flat"
-    } else if crate::linker_config::resolve_effective_strict_hoist_for_linker_from_bytes(
+    let layout = crate::linker_config::ProjectLayout::for_manifest(
         linker_mode,
-        crate::linker_config::current_strict_hoist_override(),
         &manifest,
         &global_cfg,
         project_dir,
-    ) {
-        "strict"
-    } else {
-        "fallback"
+    )
+    .map_err(|err| std::io::Error::other(format!("failed to resolve the layout: {err}")))?;
+    let strict_hoist_tag = match (linker_mode, layout.strict_hoist) {
+        (lpm_linker::LinkerMode::Hoisted, _) => "flat",
+        (_, true) => "strict",
+        (_, false) => "fallback",
     };
     content.push_str("h:");
     content.push_str(strict_hoist_tag);
@@ -8145,7 +8073,9 @@ fn write_install_hash_with_metadata(
     content.push_str("im:");
     content.push_str(import_method.as_str());
     content.push('\n');
-    let (vs_rel, vs_id) = current_virtual_store_signature(project_dir, linker_mode);
+    let (vs_rel, vs_id) =
+        current_virtual_store_signature_with_layout(project_dir, layout, &global_cfg)
+            .ok_or_else(|| std::io::Error::other("failed to find the global store"))?;
     content.push_str("vs:");
     content.push_str(&vs_rel);
     content.push(':');
@@ -8692,25 +8622,13 @@ pub fn record_omit_install_state(
             .map(|configured| configured.as_str().to_string())
         })
         .flatten();
-    let strict_hoist = Some(
-        crate::linker_config::resolve_effective_strict_hoist_for_linker_from_bytes(
-            linker_mode,
-            crate::linker_config::current_strict_hoist_override(),
-            &pkg_content,
-            &global_cfg,
-            project_dir,
-        ),
-    );
-    let virtual_store =
-        crate::linker_config::resolve_effective_virtual_store_for_linker_from_bytes(
-            linker_mode,
-            crate::linker_config::current_virtual_store_override(),
-            &pkg_content,
-            &global_cfg,
-            project_dir,
-        )
-        .ok()
-        .map(|mode| mode.as_str().to_string());
+    let layout = crate::linker_config::ProjectLayout::for_manifest(
+        linker_mode,
+        &pkg_content,
+        &global_cfg,
+        project_dir,
+    )
+    .ok();
     let state = OmitInstallState {
         install_hash,
         omit_dev: omit_policy.dev,
@@ -8718,8 +8636,8 @@ pub fn record_omit_install_state(
         has_node_modules: project_dir.join("node_modules").is_dir(),
         linker: linker_mode.as_str().to_string(),
         linker_override_base,
-        strict_hoist,
-        virtual_store,
+        strict_hoist: layout.map(|layout| layout.strict_hoist),
+        virtual_store: layout.map(|layout| layout.virtual_store.as_str().to_string()),
         store_version: store_version.to_string(),
         platform: current_platform_key(),
         resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode)

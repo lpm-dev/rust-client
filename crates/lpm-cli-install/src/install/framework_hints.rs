@@ -43,9 +43,7 @@ pub(super) fn warn_if_workspace_next_cannot_read_global_store<'a>(
 
 fn next_global_store_hint(project_dir: &Path) -> Option<String> {
     let node_modules = project_dir.join("node_modules");
-    // The root's `.modules.yaml` may be there for a member only.
-    lpm_linker::v2::ProjectOwnershipManifest::read_from(project_dir)
-        .filter(lpm_linker::v2::ProjectOwnershipManifest::is_global_virtual_store)?;
+    lpm_common::modules_yaml::installed_global_layout(project_dir)?;
     let manifest = read_json(&project_dir.join("package.json"))?;
     let declares_next = ["dependencies", "devDependencies"].iter().any(|field| {
         manifest

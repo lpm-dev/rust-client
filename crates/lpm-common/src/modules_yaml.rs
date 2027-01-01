@@ -39,8 +39,7 @@ pub struct GlobalLayout {
 }
 
 /// [`GlobalLayout`] of the project at `project_dir`, from what its own install
-/// recorded. `.modules.yaml` doesn't tell, as a workspace root has it for its
-/// members too. `None` for a project with a store of its own.
+/// recorded. `None` for a project with a store of its own.
 pub fn installed_global_layout(project_dir: &Path) -> Option<GlobalLayout> {
     #[derive(Deserialize)]
     struct Recorded {
@@ -49,6 +48,10 @@ pub fn installed_global_layout(project_dir: &Path) -> Option<GlobalLayout> {
         #[serde(default)]
         strict_hoist: bool,
     }
+    // Every such project has this small file, so the rest needn't read the
+    // record of all their packages. It isn't proof: a workspace root may have it
+    // for its members only.
+    read_lpm_modules_yaml(&project_dir.join("node_modules"))?;
     let record = project_dir.join("node_modules/.lpm/.manifest.json");
     let content =
         read_text_file_capped_nofollow(&record, crate::CONFIG_FILE_SIZE_CAP_BYTES).ok()?;

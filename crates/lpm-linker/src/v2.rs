@@ -2216,13 +2216,15 @@ fn link_v2_finalize_inner(
     // Remove flat hoisted metadata when converging back to a virtual-store layout.
     flat_hoist::remove_hoisted_v2_state(project_dir)?;
 
-    if (is_global || plan.is_shared_workspace_store)
-        && !plan.defer_store_pruning
-        && !flat_hoist::workspace_members_reference_shared_store(
-            project_dir,
-            &project_store::project_virtual_store_root(project_dir),
-        )
-    {
+    // Only a root holds packages for others, and one that still uses its local
+    // store has nothing pruned from it here.
+    let leaves_own_store = plan.is_shared_workspace_store
+        || (is_global
+            && !flat_hoist::workspace_members_reference_shared_store(
+                project_dir,
+                &project_store::project_virtual_store_root(project_dir),
+            ));
+    if leaves_own_store && !plan.defer_store_pruning {
         let _ = project_store::prune_orphaned_local_store_entries(
             project_dir,
             &plan.virtual_store_root,

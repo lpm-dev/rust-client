@@ -2422,7 +2422,7 @@ async fn async_main(
                 lpm_cli_install::linker_config::validate_linker_virtual_store_combination(
                     cli_linker,
                     cli_virtual_store,
-                    None,
+                    lpm_cli_install::linker_config::DeclaredLayout::default(),
                 )
                 .map_err(|message| lpm_common::LpmError::Usage {
                     kind: lpm_common::UsageKind::ArgumentConflict,
@@ -5250,7 +5250,7 @@ async fn async_main(
                 lpm_cli_install::linker_config::validate_linker_virtual_store_combination(
                     cli_linker,
                     cli_virtual_store,
-                    None,
+                    lpm_cli_install::linker_config::DeclaredLayout::default(),
                 )
                 .map_err(|message| lpm_common::LpmError::Usage {
                     kind: lpm_common::UsageKind::ArgumentConflict,

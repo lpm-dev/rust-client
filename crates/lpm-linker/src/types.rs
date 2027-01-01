@@ -105,6 +105,10 @@ pub enum VirtualStoreMode {
 }
 
 impl VirtualStoreMode {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
     /// Accepted canonical string values across every config surface.
     pub const ACCEPTED_VALUES: &'static [&'static str] = &["local", "global"];
 

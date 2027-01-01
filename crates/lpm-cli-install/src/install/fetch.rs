@@ -1972,36 +1972,21 @@ pub(super) async fn run_online_fetch_phase(
         || linker_mode == lpm_linker::LinkerMode::Hoisted
         || std::env::var("LPM_SERIAL_LINK").is_ok_and(|v| v == "1");
     let v2_mode = store_v2_handle.is_some();
-    let strict_hoist = match linker_mode {
-        lpm_linker::LinkerMode::Isolated => true,
-        lpm_linker::LinkerMode::Hoisted => false,
-        lpm_linker::LinkerMode::Linked => {
-            crate::linker_config::resolve_effective_strict_hoist_for_project(project_dir)
-        }
-    };
-    let virtual_store_mode = {
-        let pkg_content = lpm_common::read_text_file_capped(
-            &project_dir.join("package.json"),
-            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-        )
-        .unwrap_or_default();
-        crate::linker_config::resolve_effective_virtual_store_for_linker_from_bytes(
-            linker_mode,
-            crate::linker_config::current_virtual_store_override(),
-            &pkg_content,
-            global_config,
-            project_dir,
-        )
-        .map_err(LpmError::Config)?
-    };
-    let workspace_fallback_root = crate::linker_config::workspace_global_fallback_root(
-        project_dir,
+    let manifest = lpm_common::read_text_file_capped(
+        &project_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .unwrap_or_default();
+    let layout = crate::linker_config::ProjectLayout::for_manifest(
         linker_mode,
-        virtual_store_mode,
-        strict_hoist,
-    );
+        &manifest,
+        global_config,
+        project_dir,
+    )
+    .map_err(LpmError::Config)?;
+    let strict_hoist = layout.strict_hoist;
     let isolate_for_strict_hoist = linker_mode == lpm_linker::LinkerMode::Hoisted
-        || virtual_store_mode == lpm_linker::VirtualStoreMode::Global
+        || layout.is_global()
         || crate::linker_config::member_strict_hoist_differs_from_workspace_root(
             project_dir,
             strict_hoist,
@@ -2172,7 +2157,7 @@ pub(super) async fn run_online_fetch_phase(
         && member_runtime_abi.is_none()
         // Which packages get an entry of the project's own depends on their
         // install scripts, which are known once they are fetched.
-        && virtual_store_mode != lpm_linker::VirtualStoreMode::Global
+        && !layout.is_global()
     {
         let scopes = super::linking::ProjectScopes::new(project_dir, &packages);
         let mut acc: Vec<lpm_linker::v2::V2Target> = Vec::with_capacity(link_targets.len());
@@ -2301,12 +2286,7 @@ pub(super) async fn run_online_fetch_phase(
                             &compat_bins,
                         ),
                 }?;
-                if virtual_store_mode == lpm_linker::VirtualStoreMode::Global {
-                    crate::prune_registration::register_before_linking(&project_dir_buf)?;
-                    plan = plan
-                        .with_virtual_store_mode(virtual_store_mode, &store_v2)
-                        .with_workspace_fallback(workspace_fallback_root);
-                } else if isolate_for_strict_hoist {
+                if isolate_for_strict_hoist {
                     plan = plan.with_isolated_virtual_store()?;
                 }
                 let resolved_import_method = store_v2.package_import_method();

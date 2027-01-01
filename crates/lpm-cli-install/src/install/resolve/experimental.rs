@@ -653,28 +653,26 @@ pub(in crate::install) async fn run(
     if let Some(store_v2) = store_v2_handle.as_ref() {
         populate_v2_local_source_objects(project_dir, &link_targets, store_v2)?;
     }
+    let layout = crate::linker_config::ProjectLayout::for_project(linker_mode, project_dir)
+        .map_err(LpmError::Config)?;
     let v2_event_plan = match store_v2_handle.as_ref() {
         Some(store_v2)
             if current_patches.is_empty()
-                && !crate::install::linking::links_into_global_store(project_dir)?
+                && !layout.is_global()
                 && stored_integrities_known(&install_packages, &link_targets) =>
         {
             let v2_targets_start = Instant::now();
-            let v2_targets = build_v2_targets(project_dir, &install_packages, &link_targets)?;
+            let v2_targets =
+                build_v2_targets(project_dir, layout, &install_packages, &link_targets)?;
             stage_timings.v2_targets_ms = v2_targets_start.elapsed().as_millis();
             let v2_prepare_start = Instant::now();
-            let base_plan =
-                lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
-                    project_dir,
-                    v2_targets,
-                    store_v2,
-                    linker_mode,
-                    compatibility_bin_names,
-                )?;
-            let plan = crate::linker_config::configure_link_plan_for_project(
+            let plan = crate::install::linking::plan_v2_links(
                 project_dir,
-                base_plan,
+                layout,
+                v2_targets,
                 store_v2,
+                compatibility_bin_names,
+                true,
                 true,
             )?;
             stage_timings.v2_prepare_ms = v2_prepare_start.elapsed().as_millis();
@@ -1252,7 +1250,9 @@ fn link_experimental_targets(
     require_locked_applied_patches: bool,
 ) -> Result<(LinkResult, SealedV2PatchCounts), LpmError> {
     if let Some(store_v2) = store_v2 {
-        let v2_targets = build_v2_targets(project_dir, packages, link_targets)?;
+        let layout = crate::linker_config::ProjectLayout::for_project(linker_mode, project_dir)
+            .map_err(LpmError::Config)?;
+        let v2_targets = build_v2_targets(project_dir, layout, packages, link_targets)?;
         let store_for_link = store_v2
             .clone()
             .with_warm_link_index_bypassed(force)
@@ -1262,7 +1262,7 @@ fn link_experimental_targets(
             v2_targets,
             &store_for_link,
             lpm_root,
-            linker_mode,
+            layout,
             self_package_name,
             compatibility_bin_names,
             true,

@@ -434,31 +434,18 @@ fn check_omit_install_state(
     let resolution_mode_ok =
         crate::resolution_mode_config::lockfile_resolution_mode(current_resolution_mode)
             == state.resolution_mode.as_deref();
-    let current_strict_hoist = crate::linker_config::resolve_effective_strict_hoist_for_linker(
-        linker_mode,
-        None,
-        Some(pkg),
-        global,
-        project_dir,
-    );
-    let strict_hoist_ok = match state.strict_hoist {
-        Some(recorded) => recorded == current_strict_hoist,
-        None => linker_mode != lpm_linker::LinkerMode::Linked,
-    };
-    let Ok(current_virtual_store) =
-        crate::linker_config::resolve_effective_virtual_store_for_linker(
-            linker_mode,
-            None,
-            Some(pkg),
-            global,
-            project_dir,
-        )
+    let Ok(layout) =
+        crate::linker_config::ProjectLayout::resolve(linker_mode, Some(pkg), global, project_dir)
     else {
         return Some((false, omit_policy));
     };
+    let strict_hoist_ok = match state.strict_hoist {
+        Some(recorded) => recorded == layout.strict_hoist,
+        None => linker_mode != lpm_linker::LinkerMode::Linked,
+    };
     let virtual_store_ok = match state.virtual_store.as_deref() {
-        Some(recorded) => recorded == current_virtual_store.as_str(),
-        None => current_virtual_store == lpm_linker::VirtualStoreMode::Local,
+        Some(recorded) => recorded == layout.virtual_store.as_str(),
+        None => !layout.is_global(),
     };
     // A copied project still links to the packages that are the original's own.
     let owns_packages = lpm_cli_install::unshared_packages::owns_linked_packages(project_dir);

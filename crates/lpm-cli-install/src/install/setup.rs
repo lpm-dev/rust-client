@@ -311,31 +311,14 @@ pub(super) fn prepare_install_setup_context(
              `--linker=<linked|isolated|hoisted>`."
             ))
         })?;
-    crate::linker_config::validate_linker_strict_hoist_combination(
+    // Refuse settings the linker can't follow before anything is downloaded.
+    crate::linker_config::ProjectLayout::resolve(
         configured_linker_mode,
-        crate::linker_config::current_strict_hoist_override(),
-        Some(&pkg),
-    )
-    .map_err(LpmError::Config)?;
-    crate::linker_config::validate_linker_virtual_store_combination(
-        configured_linker_mode,
-        crate::linker_config::current_virtual_store_override(),
-        Some(&pkg),
-    )
-    .map_err(LpmError::Config)?;
-    // Refuse a setting the linker can't follow before anything is downloaded.
-    crate::linker_config::resolve_effective_virtual_store_for_linker(
-        configured_linker_mode,
-        crate::linker_config::current_virtual_store_override(),
         Some(&pkg),
         &global_config,
         input.project_dir,
     )
-    .map_err(|e| {
-        LpmError::Config(format!(
-            "{e} Update the offending surface or override with `--virtual-store=<local|global>`."
-        ))
-    })?;
+    .map_err(LpmError::Config)?;
     let package_import_method = crate::linker_config::resolve_effective_package_import_method(
         input.project_dir,
         &global_config,

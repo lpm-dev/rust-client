@@ -126,26 +126,8 @@ pub fn is_up_to_date(
         false,
     )
     .map_err(LpmError::Config)?;
-    crate::linker_config::validate_linker_strict_hoist_combination(
-        linker,
-        crate::linker_config::current_strict_hoist_override(),
-        Some(&package),
-    )
-    .map_err(LpmError::Config)?;
-    crate::linker_config::validate_linker_virtual_store_combination(
-        linker,
-        crate::linker_config::current_virtual_store_override(),
-        Some(&package),
-    )
-    .map_err(LpmError::Config)?;
-    let _ = crate::linker_config::resolve_effective_virtual_store_for_linker(
-        linker,
-        crate::linker_config::current_virtual_store_override(),
-        Some(&package),
-        &global,
-        project_dir,
-    )
-    .map_err(LpmError::Config)?;
+    crate::linker_config::ProjectLayout::of_root(linker, Some(&package), &global, project_dir)
+        .map_err(LpmError::Config)?;
     let integrity = lpm_cli_config::resolve_object_integrity_policy(&global)?;
     let package_import_method = crate::linker_config::resolve_effective_package_import_method(
         project_dir,
@@ -1206,7 +1188,10 @@ pub struct WorkspaceSyncNoopTarget {
     linker: String,
     #[serde(default)]
     strict_hoist: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "lpm_linker::VirtualStoreMode::is_default"
+    )]
     virtual_store: lpm_linker::VirtualStoreMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declared_linker: Option<String>,
@@ -1231,6 +1216,45 @@ pub struct WorkspaceSyncNoopTarget {
 }
 
 impl WorkspaceSyncNoopTarget {
+    /// Whether the layout the target was linked with is the one `linker` gives
+    /// it now, in a workspace whose root declares `root`.
+    fn layout_is_current(
+        &self,
+        linker: lpm_linker::LinkerMode,
+        root: crate::linker_config::DeclaredLayout<'_>,
+        global: &lpm_cli_config::GlobalConfig,
+        workspace_root: &Path,
+    ) -> bool {
+        let is_root = self.rel_path == ".";
+        let target_dir = if is_root {
+            workspace_root.to_path_buf()
+        } else {
+            workspace_root.join(&self.rel_path)
+        };
+        let declared = crate::linker_config::DeclaredLayout {
+            linker: self.declared_linker.as_deref(),
+            strict_hoist: self.declared_strict_hoist,
+            virtual_store: self.declared_virtual_store.as_deref(),
+        };
+        let inherited = if is_root {
+            crate::linker_config::DeclaredLayout::default()
+        } else {
+            root
+        };
+        crate::linker_config::ProjectLayout::from_declared(
+            linker,
+            declared,
+            inherited,
+            global,
+            &target_dir,
+        )
+        .is_ok_and(|layout| {
+            layout.linker.as_str() == self.linker
+                && layout.strict_hoist == self.strict_hoist
+                && layout.virtual_store == self.virtual_store
+        })
+    }
+
     /// Whether the target is checked on its own when its store changes. The
     /// root's store and the global one are checked once for all targets.
     fn has_own_store(&self) -> bool {
@@ -1336,75 +1360,20 @@ fn workspace_targets_linker_matches(
     {
         return true;
     }
-    let root_declared_linker = root_package.lpm.as_ref().and_then(|l| l.linker.as_deref());
-    let root_declared_strict = root_package.lpm.as_ref().and_then(|l| l.strict_hoist);
-    let root_declared_virtual_store = root_package
-        .lpm
-        .as_ref()
-        .and_then(|l| l.virtual_store.as_deref());
+    let root = crate::linker_config::DeclaredLayout::of(Some(root_package));
     for target in &state.targets {
         let is_root = target.rel_path == ".";
         let Some(target_linker) = resolve_target_linker_from_declared(
             cli_linker,
             env_linker,
             target.declared_linker.as_deref(),
-            (!is_root).then_some(root_declared_linker).flatten(),
+            (!is_root).then_some(root.linker).flatten(),
             global,
             target.react_native_auto_hoisted,
         ) else {
             return false;
         };
-        if crate::linker_config::validate_linker_strict_hoist_combination_from_declared(
-            target_linker,
-            cli_strict,
-            target.declared_linker.as_deref(),
-            target.declared_strict_hoist,
-        )
-        .is_err()
-        {
-            return false;
-        }
-        if crate::linker_config::validate_linker_virtual_store_combination_from_declared(
-            target_linker,
-            cli_virtual_store,
-            target.declared_linker.as_deref(),
-            target.declared_virtual_store.as_deref(),
-        )
-        .is_err()
-        {
-            return false;
-        }
-        if target_linker.as_str() != target.linker {
-            return false;
-        }
-        let target_dir = if is_root {
-            workspace_root.to_path_buf()
-        } else {
-            workspace_root.join(&target.rel_path)
-        };
-        let target_strict = crate::linker_config::resolve_effective_strict_hoist_from_declared(
-            target_linker,
-            cli_strict,
-            target.declared_strict_hoist,
-            (!is_root).then_some(root_declared_strict).flatten(),
-            global,
-            &target_dir,
-        );
-        if target_strict != target.strict_hoist {
-            return false;
-        }
-        let Ok(target_virtual_store) =
-            crate::linker_config::resolve_effective_virtual_store_from_declared(
-                target_linker,
-                cli_virtual_store,
-                target.declared_virtual_store.as_deref(),
-                (!is_root).then_some(root_declared_virtual_store).flatten(),
-                global,
-            )
-        else {
-            return false;
-        };
-        if target_virtual_store != target.virtual_store {
+        if !target.layout_is_current(target_linker, root, global, workspace_root) {
             return false;
         }
     }
@@ -1417,66 +1386,12 @@ fn workspace_targets_strict_hoist_matches_recorded_linkers(
     global: &lpm_cli_config::GlobalConfig,
     state: &WorkspaceSyncNoopState,
 ) -> bool {
-    let cli_strict = crate::linker_config::current_strict_hoist_override();
-    let cli_virtual_store = crate::linker_config::current_virtual_store_override();
-    let root_declared_strict = root_package.lpm.as_ref().and_then(|l| l.strict_hoist);
-    let root_declared_virtual_store = root_package
-        .lpm
-        .as_ref()
-        .and_then(|l| l.virtual_store.as_deref());
+    let root = crate::linker_config::DeclaredLayout::of(Some(root_package));
     for target in &state.targets {
         let Ok(target_linker) = lpm_linker::LinkerMode::parse_str(&target.linker) else {
             return false;
         };
-        if crate::linker_config::validate_linker_strict_hoist_combination_from_declared(
-            target_linker,
-            cli_strict,
-            target.declared_linker.as_deref(),
-            target.declared_strict_hoist,
-        )
-        .is_err()
-        {
-            return false;
-        }
-        if crate::linker_config::validate_linker_virtual_store_combination_from_declared(
-            target_linker,
-            cli_virtual_store,
-            target.declared_linker.as_deref(),
-            target.declared_virtual_store.as_deref(),
-        )
-        .is_err()
-        {
-            return false;
-        }
-        let is_root = target.rel_path == ".";
-        let target_dir = if is_root {
-            workspace_root.to_path_buf()
-        } else {
-            workspace_root.join(&target.rel_path)
-        };
-        let target_strict = crate::linker_config::resolve_effective_strict_hoist_from_declared(
-            target_linker,
-            cli_strict,
-            target.declared_strict_hoist,
-            (!is_root).then_some(root_declared_strict).flatten(),
-            global,
-            &target_dir,
-        );
-        if target_strict != target.strict_hoist {
-            return false;
-        }
-        let Ok(target_virtual_store) =
-            crate::linker_config::resolve_effective_virtual_store_from_declared(
-                target_linker,
-                cli_virtual_store,
-                target.declared_virtual_store.as_deref(),
-                (!is_root).then_some(root_declared_virtual_store).flatten(),
-                global,
-            )
-        else {
-            return false;
-        };
-        if target_virtual_store != target.virtual_store {
+        if !target.layout_is_current(target_linker, root, global, workspace_root) {
             return false;
         }
     }
@@ -1542,7 +1457,10 @@ struct WorkspaceSyncNoopState {
     linker: String,
     #[serde(default)]
     strict_hoist: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "lpm_linker::VirtualStoreMode::is_default"
+    )]
     virtual_store: lpm_linker::VirtualStoreMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     virtual_store_id: Option<String>,
@@ -1907,16 +1825,8 @@ fn check_workspace_fresh_fast_inner(
         Some(root_package),
         global,
     );
-    let strict_hoist = crate::linker_config::resolve_effective_strict_hoist_for_linker(
+    let Ok(layout) = crate::linker_config::ProjectLayout::of_root(
         linker,
-        crate::linker_config::current_strict_hoist_override(),
-        Some(root_package),
-        global,
-        workspace_root,
-    );
-    let Ok(virtual_store) = crate::linker_config::resolve_effective_virtual_store_for_linker(
-        linker,
-        crate::linker_config::current_virtual_store_override(),
         Some(root_package),
         global,
         workspace_root,
@@ -1933,38 +1843,26 @@ fn check_workspace_fresh_fast_inner(
         lpm_linker::LinkerMode::parse_str(&state.linker)
             .ok()
             .is_some_and(|recorded_linker| {
-                let recorded_root_strict =
-                    crate::linker_config::resolve_effective_strict_hoist_for_linker(
-                        recorded_linker,
-                        crate::linker_config::current_strict_hoist_override(),
-                        Some(root_package),
-                        global,
-                        workspace_root,
-                    );
-                let Ok(recorded_root_vs) =
-                    crate::linker_config::resolve_effective_virtual_store_for_linker(
-                        recorded_linker,
-                        crate::linker_config::current_virtual_store_override(),
-                        Some(root_package),
-                        global,
-                        workspace_root,
-                    )
-                else {
-                    return false;
-                };
-                recorded_root_strict == state.strict_hoist
-                    && recorded_root_vs == state.virtual_store
-                    && workspace_targets_strict_hoist_matches_recorded_linkers(
-                        workspace_root,
-                        root_package,
-                        global,
-                        &state,
-                    )
+                crate::linker_config::ProjectLayout::of_root(
+                    recorded_linker,
+                    Some(root_package),
+                    global,
+                    workspace_root,
+                )
+                .is_ok_and(|layout| {
+                    layout.strict_hoist == state.strict_hoist
+                        && layout.virtual_store == state.virtual_store
+                }) && workspace_targets_strict_hoist_matches_recorded_linkers(
+                    workspace_root,
+                    root_package,
+                    global,
+                    &state,
+                )
             })
     } else {
         linker.as_str() == state.linker
-            && strict_hoist == state.strict_hoist
-            && virtual_store == state.virtual_store
+            && layout.strict_hoist == state.strict_hoist
+            && layout.virtual_store == state.virtual_store
             && workspace_targets_linker_matches(
                 workspace_root,
                 root_package,
@@ -3344,41 +3242,26 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 .lpm
                 .as_ref()
                 .and_then(|l| l.virtual_store.clone());
-            let root_declared_strict = watch_snapshot
-                .root_package
-                .lpm
-                .as_ref()
-                .and_then(|l| l.strict_hoist);
-            let root_declared_virtual_store = watch_snapshot
-                .root_package
-                .lpm
-                .as_ref()
-                .and_then(|l| l.virtual_store.as_deref());
-            let target_strict_hoist =
-                crate::linker_config::resolve_effective_strict_hoist_from_declared(
-                    target_linker,
-                    crate::linker_config::current_strict_hoist_override(),
-                    declared_strict_hoist,
-                    (!is_root).then_some(root_declared_strict).flatten(),
-                    &global,
-                    input.path,
-                );
-            let target_virtual_store =
-                crate::linker_config::resolve_effective_virtual_store_from_declared(
-                    target_linker,
-                    crate::linker_config::current_virtual_store_override(),
-                    declared_virtual_store.as_deref(),
-                    (!is_root).then_some(root_declared_virtual_store).flatten(),
-                    &global,
-                )
-                .map_err(|e| format!("target virtual-store {}: {e}", input.path.display()))?;
+            let inherited = if is_root {
+                crate::linker_config::DeclaredLayout::default()
+            } else {
+                crate::linker_config::DeclaredLayout::of(Some(&watch_snapshot.root_package))
+            };
+            let target_layout = crate::linker_config::ProjectLayout::from_declared(
+                target_linker,
+                crate::linker_config::DeclaredLayout::of(Some(current_pkg)),
+                inherited,
+                &global,
+                input.path,
+            )
+            .map_err(|e| format!("target layout {}: {e}", input.path.display()))?;
             let target_nm = input.path.join("node_modules");
             let has_node_modules = target_nm.is_dir();
             let nm_dir_stamp = has_node_modules
                 .then(|| NodeModulesDirStamp::from_dir(&target_nm))
                 .flatten();
             let local_store_dir_stamp = has_node_modules
-                .then(|| watched_store_stamp(&target_nm, target_virtual_store))
+                .then(|| watched_store_stamp(&target_nm, target_layout.virtual_store))
                 .flatten();
             let manifest_stamp = has_node_modules
                 .then(|| capture_target_manifest_stamp(input.path, target_linker))
@@ -3423,8 +3306,8 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 manifest_name_absent: current_pkg.name.as_deref().is_none_or(str::is_empty),
                 local_virtual_store_id,
                 linker: target_linker.as_str().to_string(),
-                strict_hoist: target_strict_hoist,
-                virtual_store: target_virtual_store,
+                strict_hoist: target_layout.strict_hoist,
+                virtual_store: target_layout.virtual_store,
                 declared_linker,
                 declared_strict_hoist,
                 declared_virtual_store,
@@ -3443,21 +3326,13 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         }
 
         let canonical = canonical_root(root);
-        let strict_hoist = crate::linker_config::resolve_effective_strict_hoist_for_linker(
+        let layout = crate::linker_config::ProjectLayout::of_root(
             linker,
-            crate::linker_config::current_strict_hoist_override(),
-            Some(&watch_snapshot.root_package),
-            &global,
-            root,
-        );
-        let virtual_store = crate::linker_config::resolve_effective_virtual_store_for_linker(
-            linker,
-            crate::linker_config::current_virtual_store_override(),
             Some(&watch_snapshot.root_package),
             &global,
             root,
         )
-        .map_err(|e| format!("root virtual-store {}: {e}", root.display()))?;
+        .map_err(|e| format!("root layout {}: {e}", root.display()))?;
         let virtual_store_id = read_project_layout_store_id(root);
         let explicit_cli_linker = options
             .linker_override
@@ -3513,8 +3388,8 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             install_script_rules: lpm_security::INSTALL_SCRIPT_RULES.to_string(),
             workspace_link_layout: crate::install_state::WORKSPACE_LINK_LAYOUT.to_string(),
             linker: linker.as_str().to_string(),
-            strict_hoist,
-            virtual_store,
+            strict_hoist: layout.strict_hoist,
+            virtual_store: layout.virtual_store,
             virtual_store_id,
             integrity: integrity.as_str().to_string(),
             package_import_method: Some(package_import_method.as_str().to_string()),
@@ -4039,21 +3914,8 @@ pub fn try_workspace_up_to_date(
         true,
     )
     .map_err(LpmError::Config)?;
-    crate::linker_config::validate_linker_strict_hoist_combination(
+    let layout = crate::linker_config::ProjectLayout::of_root(
         linker,
-        crate::linker_config::current_strict_hoist_override(),
-        Some(&package),
-    )
-    .map_err(LpmError::Config)?;
-    crate::linker_config::validate_linker_virtual_store_combination(
-        linker,
-        crate::linker_config::current_virtual_store_override(),
-        Some(&package),
-    )
-    .map_err(LpmError::Config)?;
-    let virtual_store = crate::linker_config::resolve_effective_virtual_store_for_linker(
-        linker,
-        crate::linker_config::current_virtual_store_override(),
         Some(&package),
         &global,
         workspace_root,
@@ -4077,17 +3939,10 @@ pub fn try_workspace_up_to_date(
         Some(&package),
         &global,
     );
-    let strict_hoist = crate::linker_config::resolve_effective_strict_hoist_for_linker(
-        linker,
-        crate::linker_config::current_strict_hoist_override(),
-        Some(&package),
-        &global,
-        workspace_root,
-    );
     let current_virtual_store_id = read_project_layout_store_id(workspace_root);
     if linker.as_str() != state.linker
-        || strict_hoist != state.strict_hoist
-        || virtual_store != state.virtual_store
+        || layout.strict_hoist != state.strict_hoist
+        || layout.virtual_store != state.virtual_store
         || current_virtual_store_id != state.virtual_store_id
         || integrity.as_str() != state.integrity
         || package_import_method.as_str() != recorded_import_method

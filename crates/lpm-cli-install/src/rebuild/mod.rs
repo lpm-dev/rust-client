@@ -3149,30 +3149,30 @@ fn execute_rebuild_packages(
                         let script_tmpdir = scratch_path.join("tmp");
                         let (project_links_root, _) =
                             lpm_linker::v2::resolve_installed_virtual_store_root(project_dir);
-                        let is_project_local_entry = live_pkg_dir
-                            .canonicalize()
-                            .ok()
-                            .zip(project_links_root.canonicalize().ok())
-                            .is_some_and(|(live, root)| live.starts_with(root));
-                        let is_global_entry = live_pkg_dir
-                            .canonicalize()
-                            .ok()
-                            .zip(virtual_store.paths().links_root().canonicalize().ok())
-                            .is_some_and(|(live, root)| live.starts_with(root));
+                        let live_pkg_dir_real = live_pkg_dir.canonicalize().ok();
+                        let is_entry_of = |root: &Path| {
+                            live_pkg_dir_real
+                                .as_ref()
+                                .zip(root.canonicalize().ok())
+                                .is_some_and(|(live, root)| live.starts_with(root))
+                        };
+                        let is_project_local_entry = is_entry_of(&project_links_root);
+                        let is_global_entry = is_entry_of(&virtual_store.paths().links_root());
+                        let global_link_dir = is_global_entry
+                            .then(|| {
+                                live_pkg_dir
+                                    .ancestors()
+                                    .nth(pkg.name.split('/').count() + 1)
+                            })
+                            .flatten();
                         // A folder may have changed since this copy of it was made.
-                        let built_from = live_pkg_dir
-                            .ancestors()
-                            .nth(pkg.name.split('/').count() + 1)
+                        let built_from = global_link_dir
                             .and_then(lpm_store::v2::Store::link_entry_content);
                         // Without a record of the files a build leaves, an
                         // install that compares whole trees takes them for
                         // damage and puts the published ones back.
                         let record_global_build = || {
-                            let link_dir = live_pkg_dir
-                                .ancestors()
-                                .nth(pkg.name.split('/').count() + 1);
-                            if is_global_entry
-                                && let Some(link_dir) = link_dir
+                            if let Some(link_dir) = global_link_dir
                                 && let Err(error) = virtual_store.record_built_link_snapshot(
                                     link_dir,
                                     &live_pkg_dir,
