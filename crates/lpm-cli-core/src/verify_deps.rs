@@ -448,7 +448,8 @@ fn check_omit_install_state(
         None => !layout.is_global(),
     };
     // A copied project still links to the packages that are the original's own.
-    let owns_packages = lpm_cli_install::unshared_packages::owns_linked_packages(project_dir);
+    let owns_packages = !layout.is_global()
+        || lpm_cli_install::unshared_packages::owns_linked_packages(project_dir);
     let store_version = lpm_store::StoreVersion::from_env();
     let target =
         lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir).target;

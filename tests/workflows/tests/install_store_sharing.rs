@@ -6205,3 +6205,83 @@ async fn cache_prune_of_any_age_removes_what_a_wrong_clock_dated_ahead() {
     run_lpm(&neighbours, "here", &registry, PRUNE_ALL);
     assert_eq!(entries(), Vec::<PathBuf>::new());
 }
+
+#[tokio::test]
+async fn an_up_to_date_answer_knows_what_a_nested_workspace_sets() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let outer = TempProject::empty(
+        r#"{"name":"outer","private":true,"workspaces":["a","inner/packages/*"]}"#,
+    );
+    outer.write_file(
+        "a/package.json",
+        r#"{"name":"a","version":"1.0.0","dependencies":{"undeclared-dep":"1.0.0"}}"#,
+    );
+    let inner = |lpm: &str| {
+        outer.write_file(
+            "inner/package.json",
+            &format!(
+                r#"{{"name":"inner","private":true,"workspaces":["packages/*"],"lpm":{lpm}}}"#
+            ),
+        );
+    };
+    inner(r#"{"virtualStore":"global"}"#);
+    outer.write_file(
+        "inner/packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"honest-parent":"1.0.0"}}"#,
+    );
+    let app = outer.path().join("inner/packages/app");
+    // `--registry` would keep the quick check of an installed workspace out.
+    let install = || {
+        let output = support::lpm(&outer)
+            .args(["install", "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        report["up_to_date"] == serde_json::json!(true)
+    };
+    let links_globally = || {
+        app.join("node_modules/honest-parent")
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .contains("/store/v2/links/")
+    };
+    // Also leaves the registry in the settings that the later ones read.
+    lpm_in(&outer, ".", &registry, &["install"]);
+    assert!(links_globally());
+    assert!(install(), "nothing changed");
+
+    remove_global_entry(&outer, "honest-parent");
+    install();
+    assert_eq!(loads(&app, "honest-parent"), "1");
+
+    inner("{}");
+    install();
+    assert!(!links_globally(), "the nested root no longer asks for it");
+    inner(r#"{"virtualStore":"global"}"#);
+    install();
+    assert!(links_globally());
+    assert!(install(), "nothing changed");
+}
+
+#[tokio::test]
+async fn store_verify_reports_a_global_member_beside_a_local_root_after_store_clean() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let ws = TempProject::empty(
+        r#"{"name":"ws","private":true,"workspaces":["packages/*"],"dependencies":{"honest-parent":"1.0.0"}}"#,
+    );
+    ws.write_file(
+        "packages/a/package.json",
+        r#"{"name":"a","version":"1.0.0","lpm":{"virtualStore":"global"},"dependencies":{"honest-parent":"1.0.0"}}"#,
+    );
+    lpm_in(&ws, ".", &registry, &["install"]);
+    lpm_in(&ws, ".", &registry, &["store", "clean"]);
+    let verify = lpm_with_registry(&ws, &registry.url())
+        .args(["store", "verify"])
+        .output()
+        .unwrap();
+    assert!(!verify.status.success(), "{verify:?}");
+}

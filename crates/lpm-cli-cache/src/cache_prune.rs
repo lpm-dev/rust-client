@@ -3008,8 +3008,8 @@ fn emit_human(summary: &PruneSummary, applied: bool, elapsed: Duration) -> Resul
     }
     if summary.link_entries_kept_recent > 0 {
         install_ui::phase_untrusted(&format!(
-            "Kept {} package{} that no known project uses, installed or linked in the last 30 days; \
-             `--max-age 0d` removes them too",
+            "Kept {} more package{} because of an install in the last 30 days; `--max-age 0d` removes \
+             them too",
             summary.link_entries_kept_recent,
             if summary.link_entries_kept_recent == 1 {
                 ""

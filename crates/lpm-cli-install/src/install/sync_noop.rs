@@ -1517,6 +1517,10 @@ struct WorkspaceSyncNoopState {
     absent_scan_roots: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     skipped_member_symlinks: Vec<lpm_workspace::SkippedMemberSymlink>,
+    /// The manifests that make workspaces of folders inside this one, whose
+    /// settings their members inherit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    nested_roots: Vec<NestedRootStamp>,
     targets: Vec<WorkspaceSyncNoopTarget>,
 }
 
@@ -1571,6 +1575,27 @@ pub enum WorkspaceFastFreshness {
         workspace: Option<std::sync::Arc<lpm_workspace::Workspace>>,
     },
     Unavailable,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct NestedRootStamp {
+    path: std::path::PathBuf,
+    package_json: Option<FileStamp>,
+    pnpm_workspace: Option<FileStamp>,
+}
+
+impl NestedRootStamp {
+    fn of(root: &Path) -> Option<Self> {
+        Some(Self {
+            path: root.to_path_buf(),
+            package_json: FileStamp::from_optional_path(&root.join("package.json"))?,
+            pnpm_workspace: FileStamp::from_optional_path(&root.join("pnpm-workspace.yaml"))?,
+        })
+    }
+
+    fn is_current(&self) -> bool {
+        Self::of(&self.path).as_ref() == Some(self)
+    }
 }
 
 fn skipped_member_symlinks_unchanged(
@@ -1980,7 +2005,9 @@ fn check_workspace_fresh_fast_inner(
             }
         }
     }
-    if !skipped_member_symlinks_unchanged(workspace_root, &state.skipped_member_symlinks) {
+    if !skipped_member_symlinks_unchanged(workspace_root, &state.skipped_member_symlinks)
+        || !state.nested_roots.iter().all(NestedRootStamp::is_current)
+    {
         return WorkspaceFastFreshness::Stale;
     }
 
@@ -3085,6 +3112,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             .collect();
 
         let mut targets = Vec::with_capacity(target_inputs.len());
+        let mut nested_roots: Vec<NestedRootStamp> = Vec::new();
         for input in target_inputs {
             let is_root = input.path == root;
             let pkg_path = input.path.join("package.json");
@@ -3241,19 +3269,38 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                     true,
                 )
                 .map_err(|e| format!("target linker {}: {e}", input.path.display()))?;
-            let declared_linker = current_pkg.lpm.as_ref().and_then(|l| l.linker.clone());
-            let declared_strict_hoist = current_pkg.lpm.as_ref().and_then(|l| l.strict_hoist);
-            let declared_virtual_store = current_pkg
-                .lpm
-                .as_ref()
-                .and_then(|l| l.virtual_store.clone());
+            let mut declared = crate::linker_config::DeclaredLayout::of(Some(current_pkg));
+            let inherited = crate::linker_config::DeclaredLayout::inherited(
+                &watch_snapshot.root_package,
+                is_root,
+            );
+            let nested = (!is_root)
+                .then(|| crate::linker_config::nested_workspace_root(root, input.path))
+                .flatten();
+            if let Some((nested_root, package)) = nested.as_ref() {
+                let nested = crate::linker_config::DeclaredLayout::of(Some(package));
+                if inherited.strict_hoist.is_none() {
+                    declared.strict_hoist = declared.strict_hoist.or(nested.strict_hoist);
+                }
+                if inherited.virtual_store.is_none() {
+                    declared.virtual_store = declared.virtual_store.or(nested.virtual_store);
+                }
+                if !nested_roots
+                    .iter()
+                    .any(|known: &NestedRootStamp| known.path == *nested_root)
+                {
+                    nested_roots.push(NestedRootStamp::of(nested_root).ok_or_else(|| {
+                        format!("nested workspace {} can't be read", nested_root.display())
+                    })?);
+                }
+            }
+            let declared_linker = declared.linker.map(str::to_string);
+            let declared_strict_hoist = declared.strict_hoist;
+            let declared_virtual_store = declared.virtual_store.map(str::to_string);
             let target_layout = crate::linker_config::ProjectLayout::from_declared(
                 target_linker,
-                crate::linker_config::DeclaredLayout::of(Some(current_pkg)),
-                crate::linker_config::DeclaredLayout::inherited(
-                    &watch_snapshot.root_package,
-                    is_root,
-                ),
+                declared,
+                inherited,
                 &global,
                 input.path,
             )
@@ -3426,6 +3473,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             glob_parent_dirs,
             absent_scan_roots,
             skipped_member_symlinks: workspace.skipped_member_symlinks.clone(),
+            nested_roots,
             targets,
         })
     })();
@@ -3533,7 +3581,9 @@ pub fn try_workspace_up_to_date(
             return Ok(None);
         }
     }
-    if !skipped_member_symlinks_unchanged(workspace_root, &state.skipped_member_symlinks) {
+    if !skipped_member_symlinks_unchanged(workspace_root, &state.skipped_member_symlinks)
+        || !state.nested_roots.iter().all(NestedRootStamp::is_current)
+    {
         return Ok(None);
     }
 
@@ -7011,6 +7061,7 @@ mod tests {
                 glob_parent_dirs: Vec::new(),
                 absent_scan_roots: Vec::new(),
                 skipped_member_symlinks: Vec::new(),
+                nested_roots: Vec::new(),
                 targets: vec![
                     super::WorkspaceSyncNoopTarget {
                         name: "ws-root".to_string(),
@@ -7176,6 +7227,7 @@ mod tests {
             glob_parent_dirs: Vec::new(),
             absent_scan_roots: Vec::new(),
             skipped_member_symlinks: Vec::new(),
+            nested_roots: Vec::new(),
             targets: vec![super::WorkspaceSyncNoopTarget {
                 name: "ws-root".to_string(),
                 rel_path: ".".to_string(),

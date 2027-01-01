@@ -1495,6 +1495,31 @@ impl ProjectLayout {
     }
 }
 
+/// The root, and its manifest, of a workspace nested in the one at `outer_root`
+/// that has the project as a member too.
+pub fn nested_workspace_root(
+    outer_root: &Path,
+    project_dir: &Path,
+) -> Option<(std::path::PathBuf, PackageJson)> {
+    // The lookup starts at the project, so it costs more than to see that no
+    // folder on the way can be a root.
+    let may_be_nested = project_dir
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| *dir != outer_root && dir.starts_with(outer_root))
+        .any(|dir| dir.join("package.json").is_file() || dir.join("pnpm-workspace.yaml").is_file());
+    if !may_be_nested {
+        return None;
+    }
+    let (location, package) = lpm_workspace::find_workspace_location_with_package(project_dir)
+        .ok()
+        .flatten()?;
+    (location.undeclared_project.is_none()
+        && !lpm_workspace::is_same_directory(&location.root, project_dir)
+        && !lpm_workspace::is_same_directory(&location.root, outer_root))
+    .then_some((location.root, package))
+}
+
 /// The root of the workspace that declares a project as a member.
 enum OwningRoot {
     Active(std::sync::Arc<lpm_workspace::Workspace>),
@@ -1523,17 +1548,11 @@ impl OwningRoot {
     /// The root of a workspace nested in this one that has the project as a member
     /// too.
     fn nested(&self, project_dir: &Path) -> Option<Self> {
-        // The lookup starts at the project, so it costs more than to see that no
-        // folder on the way can be a root.
-        let is_nested = matches!(self, Self::Active(_))
-            && project_dir
-                .ancestors()
-                .skip(1)
-                .take_while(|dir| *dir != self.dir() && dir.starts_with(self.dir()))
-                .any(|dir| {
-                    dir.join("package.json").is_file() || dir.join("pnpm-workspace.yaml").is_file()
-                });
-        is_nested.then(|| Self::find(project_dir)).flatten()
+        if !matches!(self, Self::Active(_)) {
+            return None;
+        }
+        nested_workspace_root(self.dir(), project_dir)
+            .map(|(root, package)| Self::Found(root, Box::new(package)))
     }
 
     fn dir(&self) -> &Path {
