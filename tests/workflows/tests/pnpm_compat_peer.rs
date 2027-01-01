@@ -767,6 +767,23 @@ async fn peer_conflict_auto_isolates_default_linker_and_stays_up_to_date() {
 }
 
 #[tokio::test]
+async fn peer_conflict_may_isolate_a_v1_install_that_asked_for_hoisting() {
+    let mock = MockRegistry::start().await;
+    mount_conflicting_peer_graph(&mock).await;
+    let project = TempProject::empty(
+        r#"{"name":"app","version":"1.0.0","dependencies":{"peer-consumer-a":"^1.0.0","peer-consumer-b":"^1.0.0"}}"#,
+    );
+    let output = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .arg("--no-strict-hoist")
+        .env("LPM_STORE_VERSION", "v1")
+        .output()
+        .expect("failed to run lpm install");
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_install_hash_linker(project.path(), "isolated");
+}
+
+#[tokio::test]
 async fn peer_conflict_respects_explicit_hoisted_linker() {
     let mock = MockRegistry::start().await;
     mount_conflicting_peer_graph(&mock).await;

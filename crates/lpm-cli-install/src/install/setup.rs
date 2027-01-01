@@ -312,13 +312,20 @@ pub(super) fn prepare_install_setup_context(
             ))
         })?;
     // Refuse settings the linker can't follow before anything is downloaded.
+    crate::linker_config::DeclaredLayout::of(Some(&pkg))
+        .validate(configured_linker_mode)
+        .map_err(LpmError::Config)?;
     crate::linker_config::ProjectLayout::resolve(
         configured_linker_mode,
         Some(&pkg),
         &global_config,
         input.project_dir,
     )
-    .map_err(LpmError::Config)?;
+    .map_err(|e| {
+        LpmError::Config(format!(
+            "{e} Update the offending surface or override with `--virtual-store=<local|global>`."
+        ))
+    })?;
     let package_import_method = crate::linker_config::resolve_effective_package_import_method(
         input.project_dir,
         &global_config,

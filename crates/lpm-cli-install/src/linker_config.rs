@@ -1354,6 +1354,23 @@ impl<'a> DeclaredLayout<'a> {
                 virtual_store: lpm.virtual_store.as_deref(),
             })
     }
+
+    /// What an importer of the workspace whose root manifest is `root` inherits.
+    pub fn inherited(root: &'a PackageJson, is_root: bool) -> Self {
+        Self::of((!is_root).then_some(root))
+    }
+
+    /// Fails when these settings and the command line contradict each other
+    /// under `linker`.
+    pub fn validate(self, linker: LinkerMode) -> Result<(), String> {
+        validate_linker_strict_hoist_combination_from_declared(
+            linker,
+            current_strict_hoist_override(),
+            self.linker,
+            self.strict_hoist,
+        )?;
+        validate_linker_virtual_store_combination(linker, current_virtual_store_override(), self)
+    }
 }
 
 /// How a project's `node_modules` is laid out, once its linker is known.
@@ -1366,7 +1383,9 @@ pub struct ProjectLayout {
 
 impl ProjectLayout {
     /// The layout `linker` gives the project at `project_dir`, whose manifest is
-    /// `pkg`. Fails for settings that contradict each other.
+    /// `pkg`. Fails for a virtual store that doesn't exist. Settings that
+    /// contradict each other pass, as the command line that made sense of them
+    /// may be over: an install asks [`DeclaredLayout::validate`].
     pub fn resolve(
         linker: LinkerMode,
         pkg: Option<&PackageJson>,
@@ -1374,10 +1393,18 @@ impl ProjectLayout {
         project_dir: &Path,
     ) -> Result<Self, String> {
         let declared = DeclaredLayout::of(pkg);
-        let may_inherit = linker != LinkerMode::Hoisted
-            && (declared.strict_hoist.is_none() || declared.virtual_store.is_none());
-        let root = may_inherit.then(|| OwningRoot::of(project_dir)).flatten();
-        let inherited = DeclaredLayout::of(root.as_ref().map(OwningRoot::package));
+        let inherits_strict_hoist = linker == LinkerMode::Linked
+            && declared.strict_hoist.is_none()
+            && current_strict_hoist_override().is_none();
+        let inherits_virtual_store =
+            declared.virtual_store.is_none() && current_virtual_store_override().is_none();
+        let root = (inherits_strict_hoist || inherits_virtual_store)
+            .then(|| OwningRoot::of(project_dir))
+            .flatten();
+        let mut inherited = DeclaredLayout::of(root.as_ref().map(OwningRoot::package));
+        if inherits_strict_hoist {
+            inherited.strict_hoist = inherited_strict_hoist(root.as_ref(), project_dir);
+        }
         Self::from_declared(linker, declared, inherited, cfg, project_dir)
     }
 
@@ -1431,18 +1458,9 @@ impl ProjectLayout {
         cfg: &GlobalConfig,
         project_dir: &Path,
     ) -> Result<Self, String> {
-        let cli_strict_hoist = current_strict_hoist_override();
-        let cli_virtual_store = current_virtual_store_override();
-        validate_linker_strict_hoist_combination_from_declared(
-            linker,
-            cli_strict_hoist,
-            declared.linker,
-            declared.strict_hoist,
-        )?;
-        validate_linker_virtual_store_combination(linker, cli_virtual_store, declared)?;
         let (virtual_store, _) = resolve_effective_virtual_store_with_source_and_workspace_root(
             linker,
-            cli_virtual_store,
+            current_virtual_store_override(),
             declared.virtual_store,
             inherited.virtual_store,
             cfg,
@@ -1451,7 +1469,7 @@ impl ProjectLayout {
             linker,
             strict_hoist: resolve_effective_strict_hoist_from_declared(
                 linker,
-                cli_strict_hoist,
+                current_strict_hoist_override(),
                 declared.strict_hoist,
                 inherited.strict_hoist,
                 cfg,
@@ -1479,6 +1497,10 @@ impl OwningRoot {
         {
             return workspace.map(Self::Active);
         }
+        Self::find(project_dir)
+    }
+
+    fn find(project_dir: &Path) -> Option<Self> {
         let (location, package) = lpm_workspace::find_workspace_location_with_package(project_dir)
             .ok()
             .flatten()?;
@@ -1500,6 +1522,29 @@ impl OwningRoot {
             Self::Found(_, package) => package,
         }
     }
+}
+
+/// What `root` declares, or else the root of a workspace nested in it that has
+/// the project as a member too.
+fn inherited_strict_hoist(root: Option<&OwningRoot>, project_dir: &Path) -> Option<bool> {
+    let declared = |package: &PackageJson| DeclaredLayout::of(Some(package)).strict_hoist;
+    let root = root?;
+    declared(root.package()).or_else(|| {
+        // The lookup below starts at the project, so it costs more than to see
+        // that no folder on the way can be a root.
+        let is_nested = matches!(root, OwningRoot::Active(_))
+            && project_dir
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| *dir != root.dir() && dir.starts_with(root.dir()))
+                .any(|dir| {
+                    dir.join("package.json").is_file() || dir.join("pnpm-workspace.yaml").is_file()
+                });
+        is_nested
+            .then(|| OwningRoot::find(project_dir))
+            .flatten()
+            .and_then(|nested| declared(nested.package()))
+    })
 }
 
 /// Resolve effective `strict_hoist` for a concrete [`LinkerMode`] from
@@ -1595,35 +1640,18 @@ pub fn resolve_effective_strict_hoist(
     cfg: &GlobalConfig,
     project_dir: &Path,
 ) -> bool {
-    if let Some(val) = cli_override {
-        return val;
-    }
-    if let Some(val) = pkg
-        .and_then(|p| p.lpm.as_ref())
-        .and_then(|l| l.strict_hoist)
-    {
-        return val;
-    }
-    if let Some(val) = OwningRoot::of(project_dir)
-        .and_then(|root| DeclaredLayout::of(Some(root.package())).strict_hoist)
-    {
-        return val;
-    }
-    let home = lpm_common::npm_home_dir();
-    if let Some(raw_hoist) =
-        lpm_registry::NpmrcConfig::read_setting(project_dir, home.as_deref(), "hoist")
-    {
-        if raw_hoist.eq_ignore_ascii_case("false") {
-            return true;
-        }
-        if raw_hoist.eq_ignore_ascii_case("true") {
-            return false;
-        }
-    }
-    if let Some(val) = cfg.get_bool("strict-hoist") {
-        return val;
-    }
-    false
+    let declared = DeclaredLayout::of(pkg).strict_hoist;
+    let inherited = (cli_override.is_none() && declared.is_none())
+        .then(|| inherited_strict_hoist(OwningRoot::of(project_dir).as_ref(), project_dir))
+        .flatten();
+    resolve_effective_strict_hoist_from_declared(
+        LinkerMode::Linked,
+        cli_override,
+        declared,
+        inherited,
+        cfg,
+        project_dir,
+    )
 }
 
 /// Resolve `strict_hoist` from raw `package.json` text bytes.
@@ -1698,14 +1726,23 @@ pub fn member_strict_hoist_differs_from_workspace_root(
             .unwrap_or(LinkerMode::Linked);
     // Only a root with a local virtual store has one to share; members of any
     // other must isolate into their own `<member>/node_modules/.lpm`.
-    ProjectLayout::of_root(root_linker, Some(root.package()), cfg, root.dir()).map_or(
-        true,
-        |root| {
-            root.linker == LinkerMode::Hoisted
-                || root.is_global()
-                || root.strict_hoist != member_strict_hoist
-        },
-    )
+    if root_linker == LinkerMode::Hoisted {
+        return true;
+    }
+    match ProjectLayout::of_root(root_linker, Some(root.package()), cfg, root.dir()) {
+        Ok(layout) => layout.is_global() || layout.strict_hoist != member_strict_hoist,
+        // The root's own install says what is wrong with its virtual store.
+        Err(_) => {
+            resolve_effective_strict_hoist_from_declared(
+                root_linker,
+                current_strict_hoist_override(),
+                DeclaredLayout::of(Some(root.package())).strict_hoist,
+                None,
+                cfg,
+                root.dir(),
+            ) != member_strict_hoist
+        }
+    }
 }
 
 /// Whether an existing project-local virtual store can be trusted for warm reuse
@@ -3165,5 +3202,95 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn layout_takes_what_a_project_does_not_declare_from_its_workspace_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let member = root.join("packages/app");
+        std::fs::create_dir_all(&member).unwrap();
+        let layout = |linker, root_lpm: &str, member_lpm: &str| {
+            std::fs::write(
+                root.join("package.json"),
+                format!(r#"{{"name":"ws","workspaces":["packages/*"],"lpm":{root_lpm}}}"#),
+            )
+            .unwrap();
+            std::fs::write(
+                member.join("package.json"),
+                format!(r#"{{"name":"app","lpm":{member_lpm}}}"#),
+            )
+            .unwrap();
+            ProjectLayout::for_project(linker, &member)
+                .map(|layout| (layout.strict_hoist, layout.is_global()))
+        };
+        use LinkerMode::{Hoisted, Isolated, Linked};
+        let global_strict = r#"{"strictHoist":true,"virtualStore":"global"}"#;
+        for (linker, root_lpm, member_lpm, expected) in [
+            (Linked, "{}", "{}", (false, false)),
+            (Linked, global_strict, "{}", (true, true)),
+            (
+                Linked,
+                global_strict,
+                r#"{"strictHoist":false}"#,
+                (false, true),
+            ),
+            (
+                Linked,
+                global_strict,
+                r#"{"virtualStore":"local"}"#,
+                (true, false),
+            ),
+            (Isolated, r#"{"virtualStore":"global"}"#, "{}", (true, true)),
+            (Hoisted, global_strict, "{}", (false, false)),
+            // Only an install refuses these.
+            (
+                Isolated,
+                "{}",
+                r#"{"linker":"isolated","strictHoist":false}"#,
+                (true, false),
+            ),
+            (
+                Hoisted,
+                "{}",
+                r#"{"linker":"hoisted","virtualStore":"global"}"#,
+                (false, false),
+            ),
+        ] {
+            assert_eq!(
+                layout(linker, root_lpm, member_lpm),
+                Ok(expected),
+                "{linker:?} {root_lpm} {member_lpm}"
+            );
+        }
+        for linker in [Linked, Hoisted] {
+            assert!(layout(linker, r#"{"virtualStore":"globl"}"#, "{}").is_err());
+        }
+        assert!(
+            layout(
+                Linked,
+                r#"{"virtualStore":"globl"}"#,
+                r#"{"virtualStore":"local"}"#
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn settings_that_contradict_each_other_are_invalid_under_their_linker_only() {
+        let strict = DeclaredLayout {
+            linker: Some("isolated"),
+            strict_hoist: Some(false),
+            virtual_store: None,
+        };
+        let global = DeclaredLayout {
+            linker: Some("hoisted"),
+            strict_hoist: None,
+            virtual_store: Some("global"),
+        };
+        assert!(strict.validate(LinkerMode::Isolated).is_err());
+        assert!(strict.validate(LinkerMode::Linked).is_ok());
+        assert!(global.validate(LinkerMode::Hoisted).is_err());
+        assert!(global.validate(LinkerMode::Linked).is_ok());
     }
 }

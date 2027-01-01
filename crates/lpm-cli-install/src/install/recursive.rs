@@ -2937,6 +2937,9 @@ fn try_prepare_shared_workspace_setup(
     if linker_mode == lpm_linker::LinkerMode::Hoisted {
         return Ok(None);
     }
+    crate::linker_config::DeclaredLayout::of(Some(&workspace.root_package))
+        .validate(linker_mode)
+        .map_err(LpmError::Config)?;
     let layout = crate::linker_config::ProjectLayout::of_root(
         linker_mode,
         Some(&workspace.root_package),
@@ -2989,15 +2992,20 @@ fn try_prepare_shared_workspace_setup(
         if target_linker != linker_mode {
             return Ok(None);
         }
-        let inherited = if target.path == workspace.root {
-            crate::linker_config::DeclaredLayout::default()
-        } else {
-            crate::linker_config::DeclaredLayout::of(Some(&workspace.root_package))
-        };
+        let declared = crate::linker_config::DeclaredLayout::of(Some(pkg));
+        crate::linker_config::validate_linker_virtual_store_combination(
+            target_linker,
+            crate::linker_config::current_virtual_store_override(),
+            declared,
+        )
+        .map_err(LpmError::Config)?;
         let target_layout = crate::linker_config::ProjectLayout::from_declared(
             target_linker,
-            crate::linker_config::DeclaredLayout::of(Some(pkg)),
-            inherited,
+            declared,
+            crate::linker_config::DeclaredLayout::inherited(
+                &workspace.root_package,
+                target.path == workspace.root,
+            ),
             &global_config,
             &target.path,
         )

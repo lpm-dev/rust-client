@@ -126,6 +126,9 @@ pub fn is_up_to_date(
         false,
     )
     .map_err(LpmError::Config)?;
+    crate::linker_config::DeclaredLayout::of(Some(&package))
+        .validate(linker)
+        .map_err(LpmError::Config)?;
     let layout =
         crate::linker_config::ProjectLayout::of_root(linker, Some(&package), &global, project_dir)
             .map_err(LpmError::Config)?;
@@ -1222,11 +1225,11 @@ pub struct WorkspaceSyncNoopTarget {
 
 impl WorkspaceSyncNoopTarget {
     /// Whether the layout the target was linked with is the one `linker` gives
-    /// it now, in a workspace whose root declares `root`.
-    fn layout_is_current(
+    /// it now, in a workspace whose root manifest is `root`.
+    fn is_linked_as_configured(
         &self,
         linker: lpm_linker::LinkerMode,
-        root: crate::linker_config::DeclaredLayout<'_>,
+        root: &lpm_workspace::PackageJson,
         global: &lpm_cli_config::GlobalConfig,
         workspace_root: &Path,
     ) -> bool {
@@ -1241,15 +1244,13 @@ impl WorkspaceSyncNoopTarget {
             strict_hoist: self.declared_strict_hoist,
             virtual_store: self.declared_virtual_store.as_deref(),
         };
-        let inherited = if is_root {
-            crate::linker_config::DeclaredLayout::default()
-        } else {
-            root
-        };
+        if declared.validate(linker).is_err() {
+            return false;
+        }
         crate::linker_config::ProjectLayout::from_declared(
             linker,
             declared,
-            inherited,
+            crate::linker_config::DeclaredLayout::inherited(root, is_root),
             global,
             &target_dir,
         )
@@ -1378,7 +1379,7 @@ fn workspace_targets_linker_matches(
         ) else {
             return false;
         };
-        if !target.layout_is_current(target_linker, root, global, workspace_root) {
+        if !target.is_linked_as_configured(target_linker, root_package, global, workspace_root) {
             return false;
         }
     }
@@ -1391,12 +1392,11 @@ fn workspace_targets_strict_hoist_matches_recorded_linkers(
     global: &lpm_cli_config::GlobalConfig,
     state: &WorkspaceSyncNoopState,
 ) -> bool {
-    let root = crate::linker_config::DeclaredLayout::of(Some(root_package));
     for target in &state.targets {
         let Ok(target_linker) = lpm_linker::LinkerMode::parse_str(&target.linker) else {
             return false;
         };
-        if !target.layout_is_current(target_linker, root, global, workspace_root) {
+        if !target.is_linked_as_configured(target_linker, root_package, global, workspace_root) {
             return false;
         }
     }
@@ -3247,15 +3247,13 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 .lpm
                 .as_ref()
                 .and_then(|l| l.virtual_store.clone());
-            let inherited = if is_root {
-                crate::linker_config::DeclaredLayout::default()
-            } else {
-                crate::linker_config::DeclaredLayout::of(Some(&watch_snapshot.root_package))
-            };
             let target_layout = crate::linker_config::ProjectLayout::from_declared(
                 target_linker,
                 crate::linker_config::DeclaredLayout::of(Some(current_pkg)),
-                inherited,
+                crate::linker_config::DeclaredLayout::inherited(
+                    &watch_snapshot.root_package,
+                    is_root,
+                ),
                 &global,
                 input.path,
             )
@@ -3919,6 +3917,9 @@ pub fn try_workspace_up_to_date(
         true,
     )
     .map_err(LpmError::Config)?;
+    crate::linker_config::DeclaredLayout::of(Some(&package))
+        .validate(linker)
+        .map_err(LpmError::Config)?;
     let layout = crate::linker_config::ProjectLayout::of_root(
         linker,
         Some(&package),

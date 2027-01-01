@@ -5276,7 +5276,7 @@ async fn a_hoisted_project_does_not_need_the_registry_of_global_projects() {
 }
 
 #[tokio::test]
-async fn a_root_that_turns_strict_or_loses_its_members_leaves_no_dangling_fallback() {
+async fn a_root_that_turns_strict_and_global_leaves_no_dangling_fallback() {
     let registry = MockRegistry::start().await;
     mount_sloppy_packages(&registry).await;
     let ws = workspace("{}", &[("app", SLOPPY_DEPENDENCIES)]);
@@ -5564,4 +5564,214 @@ async fn a_root_cleanup_leaves_what_a_link_put_in_place_of_node_modules_leads_to
         .unwrap();
     assert!(ws.path().join("saved").is_dir());
     assert!(elsewhere.path().join(".lpm/keep.txt").is_file());
+}
+
+#[tokio::test]
+async fn a_root_that_loses_its_members_leaves_no_dangling_fallback() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let ws = workspace(GLOBAL, &[("app", SLOPPY_DEPENDENCIES)]);
+    lpm_in(&ws, ".", &registry, &["install"]);
+    assert!(ws.path().join(SHARED_FALLBACK).join("sloppy").exists());
+    std::fs::remove_dir_all(ws.path().join("packages")).unwrap();
+    ws.write_file(
+        "package.json",
+        r#"{"name":"alone","version":"1.0.0","lpm":{"virtualStore":"global"},"dependencies":{"undeclared-dep":"1.0.0"}}"#,
+    );
+    lpm_in(&ws, ".", &registry, &["install"]);
+    run_lpm_prune(&ws, &registry);
+    for fallback in [SHARED_FALLBACK, "node_modules/.lpm/node_modules"] {
+        let Ok(entries) = std::fs::read_dir(ws.path().join(fallback)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            assert!(entry.path().exists(), "{}", entry.path().display());
+        }
+    }
+    assert_eq!(loads(ws.path(), "undeclared-dep"), "found-undeclared");
+}
+
+fn run_lpm_prune(project: &TempProject, registry: &MockRegistry) {
+    lpm_in(project, ".", registry, &["cache", "prune", "--apply"]);
+}
+
+/// Settings that contradict each other are fine while the command line settles
+/// them, and what is installed then stays current without it.
+#[tokio::test]
+async fn an_install_that_the_command_line_made_valid_stays_current() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    for (lpm, options) in [
+        (
+            r#"{"linker":"isolated","strictHoist":false}"#,
+            &["install", "--strict-hoist"][..],
+        ),
+        (
+            r#"{"linker":"hoisted","strictHoist":true}"#,
+            &["install", "--no-strict-hoist", "--prod"],
+        ),
+        (
+            r#"{"linker":"hoisted","virtualStore":"global"}"#,
+            &["install", "--virtual-store=local", "--prod"],
+        ),
+    ] {
+        let project = TempProject::empty(&format!(
+            r#"{{"name":"app","version":"1.0.0","scripts":{{"hi":"node -e 0"}},"lpm":{lpm},"dependencies":{{"undeclared-dep":"1.0.0"}}}}"#
+        ));
+        lpm_in(&project, ".", &registry, options);
+        let output = lpm_with_registry(&project, &registry.url())
+            .env("LPM_VERIFY_DEPS_BEFORE_RUN", "error")
+            .args(["run", "hi"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{lpm}: {output:?}");
+
+        let refused = lpm_with_registry(&project, &registry.url())
+            .args(["install", "--force"])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("contradictory"),
+            "{lpm}: {refused:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_member_shares_the_store_of_a_root_whose_settings_need_the_command_line() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    for (root, member, root_options) in [
+        (
+            r#"{"linker":"isolated","strictHoist":false}"#,
+            "{}",
+            &["install", "--strict-hoist"][..],
+        ),
+        (
+            r#"{"virtualStore":"globl"}"#,
+            r#"{"virtualStore":"local"}"#,
+            &["install", "--virtual-store=local"],
+        ),
+    ] {
+        let ws = TempProject::empty(&format!(
+            r#"{{"name":"ws","private":true,"workspaces":["packages/*"],"lpm":{root},"dependencies":{{"sloppy":"1.0.0"}}}}"#
+        ));
+        ws.write_file(
+            "packages/app/package.json",
+            &format!(
+                r#"{{"name":"app","version":"1.0.0","lpm":{member},"dependencies":{{"undeclared-dep":"1.0.0"}}}}"#
+            ),
+        );
+        lpm_in(&ws, ".", &registry, root_options);
+        std::fs::remove_dir_all(ws.path().join("packages/app/node_modules")).unwrap();
+        lpm_in(
+            &ws,
+            "packages/app",
+            &registry,
+            &["install", "--no-recursive"],
+        );
+        let installed = ws
+            .path()
+            .join("packages/app/node_modules/undeclared-dep")
+            .canonicalize()
+            .unwrap();
+        let shared = ws.path().canonicalize().unwrap().join("node_modules/.lpm");
+        assert!(
+            installed.starts_with(&shared),
+            "{root}: {}",
+            installed.display()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_hoisted_member_reports_a_store_its_root_names_wrong() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let ws = TempProject::empty(
+        r#"{"name":"ws","private":true,"workspaces":["packages/*"],"lpm":{"virtualStore":"globl"}}"#,
+    );
+    ws.write_file(
+        "packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0","lpm":{"linker":"hoisted"},"dependencies":{"undeclared-dep":"1.0.0"}}"#,
+    );
+    let output = lpm_with_registry(&ws, &registry.url())
+        .current_dir(ws.path().join("packages/app"))
+        .args(["install", "--no-recursive"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("virtualStore") && stderr.contains("--virtual-store"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn a_member_of_two_workspaces_keeps_the_strictness_the_inner_one_sets() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let outer =
+        TempProject::empty(r#"{"name":"outer","private":true,"workspaces":["inner/packages/*"]}"#);
+    outer.write_file(
+        "inner/package.json",
+        r#"{"name":"inner","private":true,"workspaces":["packages/*"],"lpm":{"strictHoist":true}}"#,
+    );
+    outer.write_file(
+        "inner/packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"undeclared-dep":"1.0.0"}}"#,
+    );
+    lpm_in(&outer, ".", &registry, &["install"]);
+    let record = outer.read_file("inner/packages/app/.lpm/install-hash");
+    assert!(record.lines().any(|line| line == "h:strict"), "{record}");
+}
+
+#[tokio::test]
+async fn cache_prune_for_one_project_warns_in_words_and_when_the_registry_is_unusable() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    for (project, dependency) in [("named", "undeclared-dep"), ("other", "sloppy")] {
+        neighbours.write(
+            project,
+            "package.json",
+            &format!(
+                r#"{{"name":"app","version":"1.0.0","lpm":{{"virtualStore":"global"}},"dependencies":{{"{dependency}":"1.0.0"}}}}"#
+            ),
+        );
+        run_lpm(&neighbours, project, &registry, &["install"]);
+    }
+    let prune = |extra: &[&str]| {
+        let output = lpm_with_registry(&neighbours.holder, &registry.url())
+            .current_dir(neighbours.dir("named"))
+            .args(["cache", "prune", "--project", "."])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr)
+    };
+    let known = neighbours.holder.home().join(".lpm/known-projects.json");
+    let registered = std::fs::read(&known).unwrap();
+    std::fs::write(&known, "{").unwrap();
+    let unusable = prune(&[]);
+    assert!(
+        unusable.contains("Could not check every other project"),
+        "{unusable}"
+    );
+    std::fs::write(&known, registered).unwrap();
+
+    let preview = prune(&[]);
+    assert!(
+        preview.contains("--apply would remove packages that 1 other project uses")
+            && preview.contains("other"),
+        "{preview}"
+    );
+    let applied = prune(&["--apply"]);
+    assert!(
+        applied.contains("Removed packages that 1 other project uses"),
+        "{applied}"
+    );
 }

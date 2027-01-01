@@ -39,8 +39,8 @@ pub const PROJECT_STORE_ID_FILENAME: &str = ".store-id";
 /// Hidden private fallback directory inside `<project>/node_modules/.lpm/`.
 pub const PROJECT_HIDDEN_NODE_MODULES: &str = "node_modules";
 
-const PROJECT_MANIFEST_SCHEMA_VERSION: u32 = 1;
-const PROJECT_MANIFEST_LAYOUT: &str = "project-local-v2";
+pub(super) const PROJECT_MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub(super) const PROJECT_MANIFEST_LAYOUT: &str = "project-local-v2";
 const PROJECT_MANIFEST_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const PROJECT_STORE_ID_MAX_BYTES: u64 = 128;
 
@@ -1473,8 +1473,20 @@ pub(super) fn sync_modules_yaml(
 /// Settle the workspace around a project that was linked on its own, which no
 /// workspace-wide install follows up on.
 pub(super) fn settle_workspace_around(project_dir: &Path, is_global: bool) {
-    let Ok(Some(location)) = lpm_workspace::find_workspace_location(project_dir) else {
-        return;
+    let location = match lpm_workspace::find_workspace_location(project_dir) {
+        Ok(Some(location)) => location,
+        Ok(None) => {
+            // The project may have been a workspace root.
+            let fallback = workspace_global_fallback_store(project_dir);
+            if fallback.symlink_metadata().is_ok()
+                && let Err(error) = ensure_fallback_path_is_real(&fallback)
+                    .and_then(|()| remove_node_modules_entry(&fallback, "shared hidden fallback"))
+            {
+                tracing::warn!("failed to remove what the project held for members: {error}");
+            }
+            return;
+        }
+        Err(_) => return,
     };
     if location.undeclared_project.is_some()
         || !(is_global

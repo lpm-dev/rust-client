@@ -8111,6 +8111,58 @@ fn rebuilt_global_store_bin_keeps_the_project_hidden_fallback() {
 
 #[cfg(unix)]
 #[test]
+fn rebuilt_bin_of_a_global_project_follows_how_the_project_was_linked() {
+    for strict_hoist in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg_dir = tmp
+            .path()
+            .join(".lpm/store/v2/links/tool@1.0.0+00000000/node_modules/tool");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"name":"tool","version":"1.0.0","bin":"tool.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(pkg_dir.join("tool.js"), "#!/usr/bin/env node\n").unwrap();
+        let project = tmp.path().join("project");
+        let own_store = project.join("node_modules/.lpm");
+        std::fs::create_dir_all(own_store.join("node_modules")).unwrap();
+        let manifest = crate::v2::ProjectOwnershipManifest {
+            schema_version: crate::v2::project_store::PROJECT_MANIFEST_SCHEMA_VERSION,
+            layout: crate::v2::project_store::PROJECT_MANIFEST_LAYOUT.to_string(),
+            linker_mode: "linked".to_string(),
+            strict_hoist,
+            virtual_store_rel: Some("global:v2".to_string()),
+            root_entries: Default::default(),
+            store_keys: Default::default(),
+            bin_shims: None,
+            packages_owner: None,
+        };
+        std::fs::write(
+            own_store.join(".manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(crate::v2::ProjectOwnershipManifest::read_from(&project).is_some());
+
+        crate::v2::reconcile_rebuilt_package_bins(
+            &project,
+            &[("tool".to_string(), pkg_dir)],
+            false,
+        )
+        .unwrap();
+
+        let shim = std::fs::read_to_string(project.join("node_modules/.bin/tool")).unwrap();
+        assert_eq!(
+            shim.contains(".lpm/node_modules"),
+            !strict_hoist,
+            "strict: {strict_hoist}: {shim}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn entry_made_from_another_ones_files_keeps_build_output_and_its_own_links() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::at(tmp.path().join("store/v2"));
