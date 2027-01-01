@@ -445,6 +445,21 @@ fn check_omit_install_state(
         Some(recorded) => recorded == current_strict_hoist,
         None => linker_mode != lpm_linker::LinkerMode::Linked,
     };
+    let Ok(current_virtual_store) =
+        crate::linker_config::resolve_effective_virtual_store_for_linker(
+            linker_mode,
+            None,
+            Some(pkg),
+            global,
+            project_dir,
+        )
+    else {
+        return Some((false, omit_policy));
+    };
+    let virtual_store_ok = match state.virtual_store.as_deref() {
+        Some(recorded) => recorded == current_virtual_store.as_str(),
+        None => current_virtual_store == lpm_linker::VirtualStoreMode::Local,
+    };
     let store_version = lpm_store::StoreVersion::from_env();
     let target =
         lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir).target;
@@ -452,6 +467,7 @@ fn check_omit_install_state(
         let nm = project_dir.join("node_modules");
         let env_ok = resolution_mode_ok
             && strict_hoist_ok
+            && virtual_store_ok
             && (state.linker.is_empty() || state.linker == linker_mode.as_str())
             && (state.store_version.is_empty() || state.store_version == store_version.to_string())
             && (state.platform.is_empty() || state.platform == current_platform_key());

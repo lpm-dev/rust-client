@@ -1038,8 +1038,12 @@ pub(super) fn refresh_links_after_patches(
                 compatibility_bin_names,
             )?
         };
-        prepared =
-            crate::linker_config::configure_link_plan_for_project(project_dir, base_plan, true)?;
+        prepared = crate::linker_config::configure_link_plan_for_project(
+            project_dir,
+            base_plan,
+            store,
+            true,
+        )?;
         &prepared
     };
     lpm_linker::v2::refresh_links_after_mutated_packages(project_dir, plan, store, &mutated_dirs)
@@ -1420,6 +1424,7 @@ pub(super) fn prune_failed_optional_entries_in_place(
         Some(crate::linker_config::configure_link_plan_for_project(
             project_dir,
             base_plan,
+            &store_v2,
             true,
         )?)
     } else {
@@ -1972,6 +1977,7 @@ pub(super) fn relink_bins_after_lifecycle_build(
             prepared_plan = crate::linker_config::configure_link_plan_for_project(
                 project_dir,
                 base_plan,
+                &store_v2,
                 true,
             )?;
             &prepared_plan
@@ -2262,6 +2268,7 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
         let plan = crate::linker_config::configure_link_plan_for_project(
             project_dir,
             base_plan,
+            store_v2,
             allow_trust_local_store,
         )?;
         let is_shared = plan.is_shared_workspace_store;
@@ -2304,6 +2311,7 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
     let plan = crate::linker_config::configure_link_plan_for_project(
         project_dir,
         base_plan,
+        store_v2,
         allow_trust_local_store,
     )?;
 

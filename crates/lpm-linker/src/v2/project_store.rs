@@ -383,6 +383,26 @@ pub fn resolve_virtual_store_root(project_dir: &Path) -> (PathBuf, bool) {
     (project_virtual_store_root(project_dir), false)
 }
 
+/// Prefix used in `ProjectOwnershipManifest::virtual_store_rel` when a project
+/// uses the machine-global virtual store (`<LPM_HOME>/store/v2/links/` or `v3/links/`).
+pub const GLOBAL_VIRTUAL_STORE_REL_PREFIX: &str = "global:";
+
+/// Format the `virtual_store_rel` sentinel for a global virtual store version
+/// (`"global:v2"` or `"global:v3"`).
+pub fn global_virtual_store_rel_tag(version: lpm_store::StoreVersion) -> String {
+    format!("{GLOBAL_VIRTUAL_STORE_REL_PREFIX}{version}")
+}
+
+/// Parse a `"global:<version>"` sentinel into the corresponding [`lpm_store::StoreVersion`].
+pub fn parse_global_virtual_store_rel_tag(rel: &str) -> Option<lpm_store::StoreVersion> {
+    let raw = rel.strip_prefix(GLOBAL_VIRTUAL_STORE_REL_PREFIX)?;
+    match raw {
+        "v2" => Some(lpm_store::StoreVersion::V2),
+        "v3" => Some(lpm_store::StoreVersion::V3),
+        _ => None,
+    }
+}
+
 /// Resolve the virtual store root currently recorded in `<project>/node_modules/.lpm/.manifest.json`,
 /// falling back to [`resolve_virtual_store_root`] when no manifest exists.
 ///
@@ -395,7 +415,8 @@ pub fn resolve_installed_virtual_store_root(project_dir: &Path) -> (PathBuf, boo
         && let Some(rel) = manifest.virtual_store_rel.as_deref()
         && let Some(resolved) = resolve_manifest_virtual_store_rel(project_dir, &local_store, rel)
     {
-        let is_shared = !lpm_workspace::is_same_directory(&resolved, &local_store);
+        let is_shared = !manifest.is_global_virtual_store()
+            && !lpm_workspace::is_same_directory(&resolved, &local_store);
         return (resolved, is_shared);
     }
     resolve_virtual_store_root(project_dir)
@@ -406,6 +427,16 @@ fn resolve_manifest_virtual_store_rel(
     local_store: &Path,
     rel: &str,
 ) -> Option<PathBuf> {
+    if let Some(store_version) = parse_global_virtual_store_rel_tag(rel) {
+        let lpm_root = lpm_common::LpmRoot::from_env().ok()?;
+        let links_root =
+            lpm_store::v2::StoreV2Paths::from_lpm_root_for_version(&lpm_root, store_version)
+                .links_root();
+        let store_ok = links_root
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m));
+        return store_ok.then_some(links_root);
+    }
     let local_nm = local_store.parent()?;
     let local_nm_ok = local_nm
         .symlink_metadata()
@@ -1151,6 +1182,10 @@ pub fn update_project_store_after_uninstall(
 
     manifest.write_atomic(project_dir)?;
 
+    if manifest.is_global_virtual_store() {
+        return Ok((0, None));
+    }
+
     let Some(virtual_store_root) = manifest.resolve_virtual_store_root(project_dir) else {
         return Ok((0, None));
     };
@@ -1269,6 +1304,16 @@ pub fn prune_removed_packages_from_project_store(
 }
 
 impl ProjectOwnershipManifest {
+    /// Whether this ownership manifest points to the machine-global virtual
+    /// store (`<LPM_HOME>/store/v2/links/` or `v3/links/`) rather than a
+    /// project-local `node_modules/.lpm/` store.
+    pub fn is_global_virtual_store(&self) -> bool {
+        self.virtual_store_rel
+            .as_deref()
+            .and_then(parse_global_virtual_store_rel_tag)
+            .is_some()
+    }
+
     /// Resolve and validate the owning virtual store root recorded in this
     /// manifest. Returns `None` if `virtual_store_rel` escapes the project's
     /// owning workspace root, is a symlink/junction, or does not exist as a
@@ -3584,6 +3629,9 @@ fn scan_shared_workspace_importers(
             }
             continue;
         };
+        if manifest.is_global_virtual_store() {
+            continue;
+        }
         let local_store = project_virtual_store_root(dir);
         let Some(resolved_store) = manifest
             .virtual_store_rel
@@ -3965,12 +4013,15 @@ pub fn prune_orphaned_local_store_entries(
     if rel.is_empty() || rel == "." {
         return Ok(());
     }
-    let Some(recorded_store) = resolve_manifest_virtual_store_rel(project_dir, &local_store, rel)
-    else {
-        return Ok(());
-    };
-    if !lpm_workspace::is_same_directory(&recorded_store, active_virtual_store_root) {
-        return Ok(());
+    if !manifest.is_global_virtual_store() {
+        let Some(recorded_store) =
+            resolve_manifest_virtual_store_rel(project_dir, &local_store, rel)
+        else {
+            return Ok(());
+        };
+        if !lpm_workspace::is_same_directory(&recorded_store, active_virtual_store_root) {
+            return Ok(());
+        }
     }
     if !local_store
         .symlink_metadata()
@@ -3990,6 +4041,9 @@ pub fn prune_orphaned_local_store_entries(
     }
     let empty: HashSet<&str> = HashSet::new();
     prune_stale_project_store_entries(&local_store, &empty)?;
+    if store_index.symlink_metadata().is_ok() {
+        let _ = remove_path_entry(&store_index);
+    }
     if store_index_lock.symlink_metadata().is_ok() {
         let _ = remove_path_entry(&store_index_lock);
     }
@@ -4020,6 +4074,12 @@ pub fn finalize_deferred_isolated_store(
     let Some(manifest) = ProjectOwnershipManifest::read_from(project_dir) else {
         return Ok(());
     };
+    if manifest.is_global_virtual_store() {
+        if let Some(global_root) = manifest.resolve_virtual_store_root(project_dir) {
+            prune_orphaned_local_store_entries(project_dir, &global_root)?;
+        }
+        return Ok(());
+    }
     let active_refs: HashSet<&str> = manifest.store_keys.iter().map(String::as_str).collect();
     prune_stale_project_store_entries(&local_store, &active_refs)?;
     if strict_hoist {
@@ -4623,6 +4683,24 @@ fn is_lpm_managed_symlink_with_lazy_root<'a>(
     {
         return true;
     }
+    if target.is_absolute()
+        && let Ok(lpm_root) = lpm_common::LpmRoot::from_env()
+    {
+        let store_dir = lpm_root.root().join("store");
+        if target.starts_with(&store_dir) {
+            return true;
+        }
+        if let Ok(canon_store) = store_dir.canonicalize() {
+            if target.starts_with(&canon_store) {
+                return true;
+            }
+            if let Ok(resolved) = path.canonicalize()
+                && resolved.starts_with(&canon_store)
+            {
+                return true;
+            }
+        }
+    }
     // Workspace member symlinks resolve to a directory inside the owning
     // workspace root that holds a `package.json`. For legacy trees that predate
     // `.workspace-member-links`, also recognize dangling symlinks whose lexically
@@ -4699,9 +4777,11 @@ pub(super) fn prune_stale_project_store_entries(
 }
 
 /// Collect the current ownership manifest and write it atomically.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write_project_ownership_manifest(
     project_dir: &Path,
     virtual_store_root: &Path,
+    global_store_version: Option<lpm_store::StoreVersion>,
     targets: &[Arc<V2Target>],
     key_map: &KeyMap,
     linker_mode: LinkerMode,
@@ -4718,11 +4798,15 @@ pub(super) fn write_project_ownership_manifest(
             store_keys.insert(key.dir_name().to_string());
         }
     }
-    let local_store_dir = project_virtual_store_root(project_dir);
-    let virtual_store_rel = pathdiff::diff_paths(virtual_store_root, &local_store_dir).map(|rel| {
-        let s = rel.to_string_lossy().replace('\\', "/");
-        if s.is_empty() { ".".to_string() } else { s }
-    });
+    let virtual_store_rel = if let Some(store_version) = global_store_version {
+        Some(global_virtual_store_rel_tag(store_version))
+    } else {
+        let local_store_dir = project_virtual_store_root(project_dir);
+        pathdiff::diff_paths(virtual_store_root, &local_store_dir).map(|rel| {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            if s.is_empty() { ".".to_string() } else { s }
+        })
+    };
     let manifest = ProjectOwnershipManifest {
         schema_version: PROJECT_MANIFEST_SCHEMA_VERSION,
         layout: PROJECT_MANIFEST_LAYOUT.to_string(),
@@ -5085,12 +5169,15 @@ fn rollback_moved_nested_slots(staging_nm: &Path, backup_nm: &Path, slots: &[Str
     }
 }
 
-/// Resolve all relative root symlink pairs for `targets`.
-pub(super) fn collect_relative_root_symlinks(
+/// Resolve all root symlink pairs for `targets`. When `use_absolute_targets`
+/// is `true` (machine-global virtual store), both the Unix symlink target and
+/// Windows junction target use the absolute store link package path.
+pub(super) fn collect_root_symlinks(
     project_dir: &Path,
     virtual_store_root: &Path,
     targets: &[Arc<V2Target>],
     key_map: &KeyMap,
+    use_absolute_targets: bool,
 ) -> Result<Vec<(String, PathBuf, PathBuf)>, LpmError> {
     let mut items = Vec::with_capacity(targets.len());
     let mut seen_names: HashMap<String, usize> = HashMap::with_capacity(targets.len());
@@ -5101,19 +5188,22 @@ pub(super) fn collect_relative_root_symlinks(
         }
         let key = key_map.get_for(v2t).ok_or_else(|| {
             LpmError::Store(format!(
-                "project-local virtual store: missing graph key for {}@{}",
+                "virtual-store linker: missing graph key for {}@{}",
                 v2t.target.name, v2t.target.version
             ))
         })?;
         let abs_target = link_package_dir_in(virtual_store_root, key);
         for root_name in names {
-            let rel_target =
-                relative_root_link_target(project_dir, virtual_store_root, &root_name, key);
+            let link_target = if use_absolute_targets {
+                abs_target.clone()
+            } else {
+                relative_root_link_target(project_dir, virtual_store_root, &root_name, key)
+            };
             if let Some(&existing_idx) = seen_names.get(&root_name) {
-                items[existing_idx] = (root_name, rel_target, abs_target.clone());
+                items[existing_idx] = (root_name, link_target, abs_target.clone());
             } else {
                 seen_names.insert(root_name.clone(), items.len());
-                items.push((root_name, rel_target, abs_target.clone()));
+                items.push((root_name, link_target, abs_target.clone()));
             }
         }
     }

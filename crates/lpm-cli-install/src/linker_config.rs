@@ -23,8 +23,41 @@
 use std::path::Path;
 
 use lpm_cli_config::GlobalConfig;
-use lpm_linker::LinkerMode;
+use lpm_linker::{LinkerMode, VirtualStoreMode};
 use lpm_workspace::PackageJson;
+
+/// Where the resolved [`VirtualStoreMode`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualStoreModeSource {
+    /// Set by `--virtual-store` on the CLI.
+    CliFlag,
+    /// Set by the `LPM_VIRTUAL_STORE` env var.
+    EnvVar,
+    /// Set by `package.json > lpm > virtualStore`.
+    PackageJson,
+    /// Inherited from the owning workspace root's `package.json > lpm > virtualStore`.
+    WorkspacePackageJson,
+    /// Set by `~/.lpm/config.toml > virtual-store`.
+    GlobalConfig,
+    /// Ignored because the effective linker mode is `hoisted` (no virtual store).
+    HoistedIgnored,
+    /// No explicit override — fell through to [`VirtualStoreMode::default`] (`Local`).
+    Default,
+}
+
+impl VirtualStoreModeSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CliFlag => "--virtual-store flag",
+            Self::EnvVar => "LPM_VIRTUAL_STORE env",
+            Self::PackageJson => "package.json > lpm > virtualStore",
+            Self::WorkspacePackageJson => "workspace package.json > lpm > virtualStore",
+            Self::GlobalConfig => "~/.lpm/config.toml",
+            Self::HoistedIgnored => "linker=hoisted",
+            Self::Default => "default",
+        }
+    }
+}
 
 /// Where the resolved [`LinkerMode`] came from.
 ///
@@ -1025,6 +1058,7 @@ pub fn resolve_effective_linker_from_bytes(
 tokio::task_local! {
     static SCOPED_STRICT_HOIST_OVERRIDE: Option<bool>;
     static SCOPED_LINKER_OVERRIDE: Option<LinkerMode>;
+    static SCOPED_VIRTUAL_STORE_OVERRIDE: Option<VirtualStoreMode>;
 }
 
 /// Scope a CLI `--strict-hoist` / `--no-strict-hoist` override for an async install.
@@ -1055,6 +1089,44 @@ pub async fn scope_linker_override<F: std::future::Future>(
 #[cfg(test)]
 pub fn sync_scope_linker_override<R>(override_val: Option<LinkerMode>, f: impl FnOnce() -> R) -> R {
     SCOPED_LINKER_OVERRIDE.sync_scope(override_val, f)
+}
+
+/// Scope a CLI `--virtual-store <local|global>` override for an async install.
+pub async fn scope_virtual_store_override<F: std::future::Future>(
+    override_val: Option<VirtualStoreMode>,
+    fut: F,
+) -> F::Output {
+    SCOPED_VIRTUAL_STORE_OVERRIDE.scope(override_val, fut).await
+}
+
+/// Scope a CLI `--virtual-store <local|global>` override for synchronous code.
+#[cfg(test)]
+pub fn sync_scope_virtual_store_override<R>(
+    override_val: Option<VirtualStoreMode>,
+    f: impl FnOnce() -> R,
+) -> R {
+    SCOPED_VIRTUAL_STORE_OVERRIDE.sync_scope(override_val, f)
+}
+
+/// Current CLI `--virtual-store` override in this scope, if any.
+pub fn current_virtual_store_override() -> Option<VirtualStoreMode> {
+    SCOPED_VIRTUAL_STORE_OVERRIDE
+        .try_with(|val| *val)
+        .ok()
+        .flatten()
+}
+
+/// Read and validate the `LPM_VIRTUAL_STORE` environment override if set and non-empty.
+pub fn read_virtual_store_env() -> Result<Option<VirtualStoreMode>, String> {
+    if let Ok(s) = std::env::var("LPM_VIRTUAL_STORE") {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return VirtualStoreMode::parse_str(trimmed)
+                .map(Some)
+                .map_err(|e| format!("invalid LPM_VIRTUAL_STORE value: {e}"));
+        }
+    }
+    Ok(None)
 }
 
 /// Read and validate the `LPM_LINKER` environment override if set and non-empty.
@@ -1146,6 +1218,237 @@ pub fn validate_linker_strict_hoist_combination_from_declared(
         }
     }
     Ok(())
+}
+
+/// Fail closed on contradictory explicit linker + virtual-store combinations:
+/// - Explicit CLI `--virtual-store=global` combined with `linker=hoisted`
+///   (either via `--linker=hoisted` or a project's effective `hoisted` linker).
+/// - Explicit `package.json > lpm` setting both `lpm.linker = "hoisted"` (or `"flat"`)
+///   and `lpm.virtualStore = "global"`.
+///
+/// Machine-global `~/.lpm/config.toml > virtual-store = "global"`, `LPM_VIRTUAL_STORE=global`,
+/// and workspace-inherited `lpm.virtualStore = "global"` are intentionally ignored (no-op)
+/// when a project uses `hoisted` (including React Native/Expo auto-detected projects).
+pub fn validate_linker_virtual_store_combination(
+    linker_mode: LinkerMode,
+    cli_virtual_store: Option<VirtualStoreMode>,
+    pkg: Option<&PackageJson>,
+) -> Result<(), String> {
+    let declared_linker = pkg
+        .and_then(|p| p.lpm.as_ref())
+        .and_then(|l| l.linker.as_deref());
+    let declared_virtual_store = pkg
+        .and_then(|p| p.lpm.as_ref())
+        .and_then(|l| l.virtual_store.as_deref());
+    validate_linker_virtual_store_combination_from_declared(
+        linker_mode,
+        cli_virtual_store,
+        declared_linker,
+        declared_virtual_store,
+    )
+}
+
+/// Fail closed on contradictory explicit linker + virtual-store combinations
+/// using already-known declared manifest settings (zero `package.json` reads).
+pub fn validate_linker_virtual_store_combination_from_declared(
+    linker_mode: LinkerMode,
+    cli_virtual_store: Option<VirtualStoreMode>,
+    declared_linker: Option<&str>,
+    declared_virtual_store: Option<&str>,
+) -> Result<(), String> {
+    if linker_mode == LinkerMode::Hoisted && cli_virtual_store == Some(VirtualStoreMode::Global) {
+        return Err(
+            "contradictory options: `--linker=hoisted` cannot be combined with \
+             `--virtual-store=global`. Hoisted mode materializes a flat `node_modules` tree \
+             without a virtual store; use `--linker=linked` or `--linker=isolated` with \
+             `--virtual-store=global`."
+                .to_string(),
+        );
+    }
+    if cli_virtual_store.is_none()
+        && let (Some(raw_linker), Some(raw_vs)) = (declared_linker, declared_virtual_store)
+        && let Ok(pkg_linker) = LinkerMode::parse_str(raw_linker)
+        && let Ok(pkg_vs) = VirtualStoreMode::parse_str(raw_vs)
+        && pkg_linker == linker_mode
+        && pkg_linker == LinkerMode::Hoisted
+        && pkg_vs == VirtualStoreMode::Global
+    {
+        return Err(
+            "contradictory `package.json > lpm` config: `lpm.linker = \"hoisted\"` \
+             cannot be combined with `lpm.virtualStore = \"global\"`. Remove `virtualStore` \
+             or set `lpm.linker` to `\"linked\"` or `\"isolated\"`."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Resolve the effective [`VirtualStoreMode`] and its [`VirtualStoreModeSource`]
+/// for a concrete [`LinkerMode`].
+///
+/// Precedence:
+/// 1. CLI `--virtual-store <local|global>`
+/// 2. `LPM_VIRTUAL_STORE` env var
+/// 3. `package.json > lpm > virtualStore`
+/// 4. Owning workspace root `package.json > lpm > virtualStore`
+/// 5. `~/.lpm/config.toml > virtual-store`
+/// 6. Default [`VirtualStoreMode::Local`]
+///
+/// When `linker_mode == LinkerMode::Hoisted`, resolves to
+/// `(VirtualStoreMode::Local, VirtualStoreModeSource::HoistedIgnored)` after
+/// validating any configured values.
+pub fn resolve_effective_virtual_store_with_source_and_workspace_root(
+    linker_mode: LinkerMode,
+    cli_override: Option<VirtualStoreMode>,
+    declared_virtual_store: Option<&str>,
+    workspace_root_virtual_store: Option<&str>,
+    cfg: &GlobalConfig,
+) -> Result<(VirtualStoreMode, VirtualStoreModeSource), String> {
+    if linker_mode == LinkerMode::Hoisted {
+        // Still validate explicit non-CLI surfaces so typos fail loudly.
+        if cli_override.is_none() {
+            let _ = read_virtual_store_env()?;
+            if let Some(raw) = declared_virtual_store {
+                let _ = VirtualStoreMode::parse_str(raw)
+                    .map_err(|e| format!("invalid `lpm.virtualStore` in package.json: {e}"))?;
+            }
+            if let Some(raw) = workspace_root_virtual_store {
+                let _ = VirtualStoreMode::parse_str(raw).map_err(|e| {
+                    format!("invalid `lpm.virtualStore` in workspace root package.json: {e}")
+                })?;
+            }
+        }
+        return Ok((
+            VirtualStoreMode::Local,
+            VirtualStoreModeSource::HoistedIgnored,
+        ));
+    }
+    if let Some(mode) = cli_override {
+        return Ok((mode, VirtualStoreModeSource::CliFlag));
+    }
+    if let Some(mode) = read_virtual_store_env()? {
+        return Ok((mode, VirtualStoreModeSource::EnvVar));
+    }
+    if let Some(raw) = declared_virtual_store {
+        let mode = VirtualStoreMode::parse_str(raw)
+            .map_err(|e| format!("invalid `lpm.virtualStore` in package.json: {e}"))?;
+        return Ok((mode, VirtualStoreModeSource::PackageJson));
+    }
+    if let Some(raw) = workspace_root_virtual_store {
+        let mode = VirtualStoreMode::parse_str(raw).map_err(|e| {
+            format!("invalid `lpm.virtualStore` in workspace root package.json: {e}")
+        })?;
+        return Ok((mode, VirtualStoreModeSource::WorkspacePackageJson));
+    }
+    if let Some(value) = cfg.get_value("virtual-store") {
+        let s = value.as_str().ok_or_else(|| {
+            format!(
+                "invalid `virtual-store` in ~/.lpm/config.toml: expected string (\"local\" or \"global\"), got {}",
+                value.type_str()
+            )
+        })?;
+        let mode = VirtualStoreMode::parse_str(s)
+            .map_err(|e| format!("invalid `virtual-store` in ~/.lpm/config.toml: {e}"))?;
+        return Ok((mode, VirtualStoreModeSource::GlobalConfig));
+    }
+    Ok((VirtualStoreMode::Local, VirtualStoreModeSource::Default))
+}
+
+fn discover_workspace_root_virtual_store(project_dir: &Path) -> Option<String> {
+    if let Some((_, Some(ws))) =
+        crate::workspace_discovery_cache::active_workspace_linker_context(project_dir)
+    {
+        return ws
+            .root_package
+            .lpm
+            .as_ref()
+            .and_then(|l| l.virtual_store.clone());
+    }
+    if let Ok(Some((location, root_pkg))) =
+        lpm_workspace::find_workspace_location_with_package(project_dir)
+        && location.undeclared_project.is_none()
+        && !lpm_workspace::is_same_directory(&location.root, project_dir)
+    {
+        return root_pkg.lpm.and_then(|l| l.virtual_store);
+    }
+    None
+}
+
+/// Resolve the effective [`VirtualStoreMode`] and its source for a concrete
+/// [`LinkerMode`], discovering workspace-root inheritance automatically.
+pub fn resolve_effective_virtual_store_with_source(
+    linker_mode: LinkerMode,
+    cli_override: Option<VirtualStoreMode>,
+    pkg: Option<&PackageJson>,
+    cfg: &GlobalConfig,
+    project_dir: &Path,
+) -> Result<(VirtualStoreMode, VirtualStoreModeSource), String> {
+    let declared = pkg
+        .and_then(|p| p.lpm.as_ref())
+        .and_then(|l| l.virtual_store.as_deref());
+    let ws_declared = if declared.is_none() && cli_override.is_none() {
+        discover_workspace_root_virtual_store(project_dir)
+    } else {
+        None
+    };
+    resolve_effective_virtual_store_with_source_and_workspace_root(
+        linker_mode,
+        cli_override,
+        declared,
+        ws_declared.as_deref(),
+        cfg,
+    )
+}
+
+/// Resolve the effective [`VirtualStoreMode`] for a concrete [`LinkerMode`].
+pub fn resolve_effective_virtual_store_for_linker(
+    linker_mode: LinkerMode,
+    cli_override: Option<VirtualStoreMode>,
+    pkg: Option<&PackageJson>,
+    cfg: &GlobalConfig,
+    project_dir: &Path,
+) -> Result<VirtualStoreMode, String> {
+    resolve_effective_virtual_store_with_source(linker_mode, cli_override, pkg, cfg, project_dir)
+        .map(|(mode, _)| mode)
+}
+
+/// Resolve the effective [`VirtualStoreMode`] from raw `package.json` bytes for
+/// a concrete [`LinkerMode`].
+pub fn resolve_effective_virtual_store_for_linker_from_bytes(
+    linker_mode: LinkerMode,
+    cli_override: Option<VirtualStoreMode>,
+    pkg_content: &str,
+    cfg: &GlobalConfig,
+    project_dir: &Path,
+) -> Result<VirtualStoreMode, String> {
+    let pkg: Option<PackageJson> =
+        serde_json::from_str(lpm_common::strip_utf8_bom_str(pkg_content)).ok();
+    resolve_effective_virtual_store_for_linker(
+        linker_mode,
+        cli_override,
+        pkg.as_ref(),
+        cfg,
+        project_dir,
+    )
+}
+
+/// Resolve the effective [`VirtualStoreMode`] from already-known declared
+/// manifest settings (zero `package.json` disk reads).
+pub fn resolve_effective_virtual_store_from_declared(
+    linker_mode: LinkerMode,
+    cli_override: Option<VirtualStoreMode>,
+    declared_virtual_store: Option<&str>,
+    workspace_root_virtual_store: Option<&str>,
+    cfg: &GlobalConfig,
+) -> Result<VirtualStoreMode, String> {
+    resolve_effective_virtual_store_with_source_and_workspace_root(
+        linker_mode,
+        cli_override,
+        declared_virtual_store,
+        workspace_root_virtual_store,
+        cfg,
+    )
+    .map(|(mode, _)| mode)
 }
 
 /// Resolve effective `strict_hoist` for a concrete [`LinkerMode`] from
@@ -1336,10 +1639,22 @@ pub fn member_strict_hoist_differs_from_workspace_root(
     };
     let root_linker = resolve_effective_linker(current_linker_override(), &root_pkg, cfg, &ws_root)
         .unwrap_or(LinkerMode::Linked);
-    // Flat `--linker=hoisted` at the workspace root has no shared
-    // `<root>/node_modules/.lpm` virtual store; virtual-store members must
-    // isolate into their own `<member>/node_modules/.lpm`.
+    // Flat `--linker=hoisted` or `--virtual-store=global` at the workspace root
+    // has no shared `<root>/node_modules/.lpm` virtual store; local virtual-store
+    // members must isolate into their own `<member>/node_modules/.lpm`.
     if root_linker == LinkerMode::Hoisted {
+        return true;
+    }
+    if resolve_effective_virtual_store_for_linker(
+        root_linker,
+        current_virtual_store_override(),
+        Some(&root_pkg),
+        cfg,
+        &ws_root,
+    )
+    .unwrap_or(VirtualStoreMode::Local)
+        == VirtualStoreMode::Global
+    {
         return true;
     }
     let root_strict_hoist = resolve_effective_strict_hoist_for_linker(
@@ -1544,15 +1859,17 @@ pub fn recorded_install_hash_package_import_method(
         .and_then(lpm_common::PackageImportMethod::parse)
 }
 
-/// Configure `strict_hoist`, mixed-workspace virtual store isolation,
-/// local-store reuse trust, and recursive deferred pruning on a prepared
-/// [`lpm_linker::v2::LinkPlanV2`].
+/// Configure `virtual_store_mode`, `strict_hoist`, mixed-workspace virtual
+/// store isolation, local-store reuse trust, and recursive deferred pruning
+/// on a prepared [`lpm_linker::v2::LinkPlanV2`].
 pub fn configure_link_plan_for_project(
     project_dir: &Path,
     mut plan: lpm_linker::v2::LinkPlanV2,
+    store: &lpm_store::v2::Store,
     allow_trust_existing_local_store: bool,
 ) -> Result<lpm_linker::v2::LinkPlanV2, lpm_common::LpmError> {
     let cli_override = current_strict_hoist_override();
+    let cli_virtual_store = current_virtual_store_override();
     let cfg = GlobalConfig::load_checked()?;
     let package_import_method = resolve_effective_package_import_method(project_dir, &cfg, None)?;
     let pkg_content = lpm_common::read_text_file_capped(
@@ -1567,6 +1884,17 @@ pub fn configure_link_plan_for_project(
         &cfg,
         project_dir,
     );
+    let virtual_store_mode = resolve_effective_virtual_store_for_linker_from_bytes(
+        plan.linker_mode,
+        cli_virtual_store,
+        &pkg_content,
+        &cfg,
+        project_dir,
+    )
+    .map_err(lpm_common::LpmError::Config)?;
+    if virtual_store_mode == VirtualStoreMode::Global {
+        plan = plan.with_virtual_store_mode(VirtualStoreMode::Global, store);
+    }
     if plan.linker_mode == LinkerMode::Hoisted {
         let reserved_slots =
             collect_reserved_workspace_root_slots(project_dir, &pkg_content, &plan);
@@ -2317,7 +2645,8 @@ mod tests {
             LinkerMode::Linked,
         )
         .unwrap();
-        let plan_auto = configure_link_plan_for_project(&project, raw_auto, true).unwrap();
+        let plan_auto =
+            configure_link_plan_for_project(&project, raw_auto, &store_auto, true).unwrap();
         assert_eq!(
             plan_auto.package_import_method,
             lpm_common::PackageImportMethod::Auto
@@ -2375,7 +2704,8 @@ mod tests {
             LinkerMode::Linked,
         )
         .unwrap();
-        let plan_copy = configure_link_plan_for_project(&project, raw_copy, true).unwrap();
+        let plan_copy =
+            configure_link_plan_for_project(&project, raw_copy, &store_copy, true).unwrap();
         assert_eq!(
             plan_copy.package_import_method,
             lpm_common::PackageImportMethod::Copy
@@ -2679,6 +3009,127 @@ mod tests {
         assert_eq!(
             jest_transform_ignore_patterns_for_framework("react-native"),
             REACT_NATIVE_JEST_TRANSFORM_IGNORE_PATTERNS
+        );
+    }
+
+    #[test]
+    fn virtual_store_precedence_cli_beats_manifest_workspace_and_global_config() {
+        let value: toml::Value = toml::from_str("virtual-store = \"global\"\n").unwrap();
+        let global = GlobalConfig::from_value(value).unwrap();
+
+        // Global config applies when no higher surface is set.
+        let (mode, src) = resolve_effective_virtual_store_with_source_and_workspace_root(
+            LinkerMode::Linked,
+            None,
+            None,
+            None,
+            &global,
+        )
+        .unwrap();
+        assert_eq!(mode, VirtualStoreMode::Global);
+        assert_eq!(src, VirtualStoreModeSource::GlobalConfig);
+
+        // Workspace root manifest beats global config.
+        let (mode, src) = resolve_effective_virtual_store_with_source_and_workspace_root(
+            LinkerMode::Linked,
+            None,
+            None,
+            Some("local"),
+            &global,
+        )
+        .unwrap();
+        assert_eq!(mode, VirtualStoreMode::Local);
+        assert_eq!(src, VirtualStoreModeSource::WorkspacePackageJson);
+
+        // Project package.json beats workspace root manifest.
+        let (mode, src) = resolve_effective_virtual_store_with_source_and_workspace_root(
+            LinkerMode::Isolated,
+            None,
+            Some("global"),
+            Some("local"),
+            &global,
+        )
+        .unwrap();
+        assert_eq!(mode, VirtualStoreMode::Global);
+        assert_eq!(src, VirtualStoreModeSource::PackageJson);
+
+        // CLI flag beats package.json.
+        let (mode, src) = resolve_effective_virtual_store_with_source_and_workspace_root(
+            LinkerMode::Isolated,
+            Some(VirtualStoreMode::Local),
+            Some("global"),
+            Some("global"),
+            &global,
+        )
+        .unwrap();
+        assert_eq!(mode, VirtualStoreMode::Local);
+        assert_eq!(src, VirtualStoreModeSource::CliFlag);
+
+        // Hoisted mode gracefully ignores global config and workspace root setting.
+        let (mode, src) = resolve_effective_virtual_store_with_source_and_workspace_root(
+            LinkerMode::Hoisted,
+            None,
+            None,
+            Some("global"),
+            &global,
+        )
+        .unwrap();
+        assert_eq!(mode, VirtualStoreMode::Local);
+        assert_eq!(src, VirtualStoreModeSource::HoistedIgnored);
+
+        // Invalid value in package.json fails loudly.
+        let err = resolve_effective_virtual_store_with_source_and_workspace_root(
+            LinkerMode::Linked,
+            None,
+            Some("shared"),
+            None,
+            &empty_cfg(),
+        )
+        .unwrap_err();
+        assert!(err.contains("lpm.virtualStore"), "{err}");
+    }
+
+    #[test]
+    fn virtual_store_combination_fails_closed_for_explicit_hoisted_and_global_only() {
+        // Explicit CLI --linker=hoisted + --virtual-store=global fails closed.
+        let err = validate_linker_virtual_store_combination(
+            LinkerMode::Hoisted,
+            Some(VirtualStoreMode::Global),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("--virtual-store=global"), "{err}");
+
+        // Explicit --virtual-store=local with hoisted is allowed.
+        assert!(
+            validate_linker_virtual_store_combination(
+                LinkerMode::Hoisted,
+                Some(VirtualStoreMode::Local),
+                None,
+            )
+            .is_ok()
+        );
+
+        // Same package.json declaring both hoisted and global fails closed.
+        let bad_pkg: PackageJson = serde_json::from_str(
+            r#"{"name":"app","lpm":{"linker":"hoisted","virtualStore":"global"}}"#,
+        )
+        .unwrap();
+        let err =
+            validate_linker_virtual_store_combination(LinkerMode::Hoisted, None, Some(&bad_pkg))
+                .unwrap_err();
+        assert!(err.contains("lpm.virtualStore"), "{err}");
+
+        // Hoisted project without manifest virtualStore passes even when global config sets global.
+        let hoisted_pkg: PackageJson =
+            serde_json::from_str(r#"{"name":"app","lpm":{"linker":"hoisted"}}"#).unwrap();
+        assert!(
+            validate_linker_virtual_store_combination(
+                LinkerMode::Hoisted,
+                None,
+                Some(&hoisted_pkg),
+            )
+            .is_ok()
         );
     }
 }

@@ -382,6 +382,24 @@ impl StoreV2Paths {
         Self::at(root)
     }
 
+    /// Build the path helper rooted at `<lpm_home>/store/v2/` or `v3/` matching `version`.
+    pub fn from_lpm_root_for_version(lpm_root: &LpmRoot, version: StoreVersion) -> Self {
+        match version {
+            StoreVersion::V3 => Self::from_lpm_root_v3(lpm_root),
+            StoreVersion::V1 | StoreVersion::V2 => Self::from_lpm_root(lpm_root),
+        }
+    }
+
+    /// Store version represented by this path layout (`V3` when rooted at `.../v3`, else `V2`).
+    #[inline]
+    pub fn store_version(&self) -> StoreVersion {
+        if self.root.file_name().and_then(|n| n.to_str()) == Some(STORE_V3_VERSION) {
+            StoreVersion::V3
+        } else {
+            StoreVersion::V2
+        }
+    }
+
     /// Build the path helper at an arbitrary base (test seam).
     pub fn at(root: impl Into<PathBuf>) -> Self {
         let root = root.into();

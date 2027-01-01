@@ -1287,6 +1287,7 @@ impl WorkspaceLockfileCoordinator {
         dependency_engine_policy: &crate::engine_check::DependencyEnginePolicy,
         store_v2: &lpm_store::v2::Store,
         linker_mode: lpm_linker::LinkerMode,
+        virtual_store_mode: lpm_linker::VirtualStoreMode,
         graph_key_cache: &lpm_linker::v2::GraphKeyCache,
         importers: &[(String, PathBuf)],
     ) -> std::collections::HashMap<String, lpm_store::v2::FusedLinkSpec> {
@@ -1488,7 +1489,8 @@ impl WorkspaceLockfileCoordinator {
                     &[],
                     active_cache,
                 )
-                .ok()?;
+                .ok()?
+                .with_virtual_store_mode(virtual_store_mode, store_v2);
                 Some((plan, tainted))
             }) else {
                 continue;
@@ -5950,6 +5952,7 @@ mod tests {
             &engine_policy,
             &store_v2,
             lpm_linker::LinkerMode::Isolated,
+            lpm_linker::VirtualStoreMode::Local,
             &key_cache,
             &[(".".to_string(), member_dir)],
         );

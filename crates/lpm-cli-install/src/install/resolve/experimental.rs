@@ -673,6 +673,7 @@ pub(in crate::install) async fn run(
             let plan = crate::linker_config::configure_link_plan_for_project(
                 project_dir,
                 base_plan,
+                store_v2,
                 true,
             )?;
             stage_timings.v2_prepare_ms = v2_prepare_start.elapsed().as_millis();

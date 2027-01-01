@@ -3306,6 +3306,7 @@ async fn run_with_options_under_store_lock_inner(
         peer_conflict_auto_isolation_allowed,
         auto_isolated_peer_conflicts,
         linker_mode,
+        virtual_store_mode,
         store_version,
         mut manifest_deps,
         mut root_optional_dependency_names,
@@ -5084,7 +5085,7 @@ async fn run_with_options_under_store_lock_inner(
                 .as_deref()
                 .is_some_and(linking::names_stored_object)
         })
-        && lpm_linker::v2::LinkPlanV2::supports_fused_cold_extract()
+        && lpm_linker::v2::LinkPlanV2::supports_fused_cold_extract_for_mode(virtual_store_mode)
         && store_v2_handle
             .as_deref()
             .is_some_and(lpm_store::v2::Store::fused_cold_extract_supported);

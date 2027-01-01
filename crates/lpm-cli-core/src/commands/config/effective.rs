@@ -1889,6 +1889,37 @@ fn add_install_entries(
         GROUP_INSTALL,
     ));
 
+    let (virtual_store, virtual_store_source) =
+        crate::linker_config::resolve_effective_virtual_store_with_source_and_workspace_root(
+            linker,
+            None,
+            package
+                .lpm
+                .as_ref()
+                .and_then(|l| l.virtual_store.as_deref()),
+            owned_root_pkg
+                .and_then(|root| root.lpm.as_ref())
+                .and_then(|l| l.virtual_store.as_deref()),
+            global,
+        )
+        .map_err(LpmError::Config)?;
+    entries.push(EffectiveConfigEntry::new(
+        "virtual-store",
+        virtual_store.as_str(),
+        match virtual_store_source {
+            crate::linker_config::VirtualStoreModeSource::CliFlag => "--virtual-store",
+            crate::linker_config::VirtualStoreModeSource::EnvVar => "LPM_VIRTUAL_STORE",
+            crate::linker_config::VirtualStoreModeSource::PackageJson => PACKAGE_JSON_SOURCE,
+            crate::linker_config::VirtualStoreModeSource::WorkspacePackageJson => {
+                WORKSPACE_PACKAGE_JSON_SOURCE
+            }
+            crate::linker_config::VirtualStoreModeSource::GlobalConfig => user_source,
+            crate::linker_config::VirtualStoreModeSource::HoistedIgnored => "linker=hoisted",
+            crate::linker_config::VirtualStoreModeSource::Default => DEFAULT_SOURCE,
+        },
+        GROUP_INSTALL,
+    ));
+
     let read_toml_import_method =
         |table: &toml::map::Map<String, toml::Value>,
          path: &Path|

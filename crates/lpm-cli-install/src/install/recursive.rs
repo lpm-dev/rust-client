@@ -1258,9 +1258,9 @@ async fn run_selected_workspace_install(
         let pre_install_root_strict_hoist =
             capture_pre_install_workspace_root_strict_hoist(&workspace_root);
         let root_selected = targets.iter().any(|target| target.kind == "root");
-        let root_uses_flat_hoisted = {
+        let root_skips_shared_local_store = {
             let global_cfg = lpm_cli_config::GlobalConfig::load();
-            crate::linker_config::resolve_effective_linker(
+            let root_linker = crate::linker_config::resolve_effective_linker(
                 options
                     .linker_override
                     .or_else(crate::linker_config::current_linker_override),
@@ -1268,11 +1268,25 @@ async fn run_selected_workspace_install(
                 &global_cfg,
                 &workspace_root,
             )
-            .ok()
-                == Some(lpm_linker::LinkerMode::Hoisted)
+            .ok();
+            match root_linker {
+                Some(lpm_linker::LinkerMode::Hoisted) => true,
+                Some(mode) => {
+                    crate::linker_config::resolve_effective_virtual_store_for_linker(
+                        mode,
+                        crate::linker_config::current_virtual_store_override(),
+                        Some(&workspace.root_package),
+                        &global_cfg,
+                        &workspace_root,
+                    )
+                    .ok()
+                        == Some(lpm_linker::VirtualStoreMode::Global)
+                }
+                None => false,
+            }
         };
         let shared_virtual_store_created =
-            if root_selected && !dedupe_skip_workspace_mutation && !root_uses_flat_hoisted {
+            if root_selected && !dedupe_skip_workspace_mutation && !root_skips_shared_local_store {
             let root_nm = workspace_root.join("node_modules");
             let root_lpm = root_nm.join(".lpm");
             if let Ok(meta) = root_nm.symlink_metadata()
@@ -2675,6 +2689,7 @@ struct SharedWorkspaceSetup {
     security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
     store_version: lpm_store::StoreVersion,
     linker_mode: lpm_linker::LinkerMode,
+    virtual_store_mode: lpm_linker::VirtualStoreMode,
     package_import_method: lpm_common::PackageImportMethod,
     strict_hoist: bool,
     auto_install_peers: bool,
@@ -2913,6 +2928,21 @@ fn try_prepare_shared_workspace_setup(
         Some(&workspace.root_package),
     )
     .map_err(LpmError::Config)?;
+    let cli_virtual_store_override = crate::linker_config::current_virtual_store_override();
+    crate::linker_config::validate_linker_virtual_store_combination(
+        linker_mode,
+        cli_virtual_store_override,
+        Some(&workspace.root_package),
+    )
+    .map_err(LpmError::Config)?;
+    let virtual_store_mode = crate::linker_config::resolve_effective_virtual_store_for_linker(
+        linker_mode,
+        cli_virtual_store_override,
+        Some(&workspace.root_package),
+        &global_config,
+        &workspace.root,
+    )
+    .map_err(LpmError::Config)?;
     let strict_hoist = crate::linker_config::resolve_effective_strict_hoist_for_linker(
         linker_mode,
         cli_strict_hoist_override,
@@ -2973,6 +3003,24 @@ fn try_prepare_shared_workspace_setup(
             &target.path,
         );
         if target_strict_hoist != strict_hoist {
+            return Ok(None);
+        }
+        crate::linker_config::validate_linker_virtual_store_combination(
+            target_linker,
+            cli_virtual_store_override,
+            Some(pkg),
+        )
+        .map_err(LpmError::Config)?;
+        let target_virtual_store =
+            crate::linker_config::resolve_effective_virtual_store_for_linker(
+                target_linker,
+                cli_virtual_store_override,
+                Some(pkg),
+                &global_config,
+                &target.path,
+            )
+            .map_err(LpmError::Config)?;
+        if target_virtual_store != virtual_store_mode {
             return Ok(None);
         }
         if needs_virtual_store_migration(&target.path)
@@ -3266,6 +3314,7 @@ fn try_prepare_shared_workspace_setup(
             security_analysis_policy,
             store_version,
             linker_mode,
+            virtual_store_mode,
             package_import_method,
             strict_hoist,
             auto_install_peers,
@@ -3829,11 +3878,12 @@ async fn try_run_consolidated_workspace_warm_replay(
             let store_v2_for_plan = Arc::clone(&setup.store_v2);
             let mat_coord_for_plan = Arc::clone(&mat_coord);
             let linker_mode = setup.linker_mode;
+            let virtual_store_mode = setup.virtual_store_mode;
             let package_import_method = setup.package_import_method;
             let strict_hoist = setup.strict_hoist;
             let authoritative_peer_context = prepared.authoritative_peer_context;
             let plan = lpm_common::platform::with_sync_target_platform(target_platform, || {
-                let base_plan = if authoritative_peer_context {
+                let mut base_plan = if authoritative_peer_context {
                     lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names_and_graph_key_cache(
                         &plan_dir,
                         v2_targets,
@@ -3852,6 +3902,12 @@ async fn try_run_consolidated_workspace_warm_replay(
                         mat_coord_for_plan.graph_key_cache(),
                     )?
                 };
+                if virtual_store_mode == lpm_linker::VirtualStoreMode::Global {
+                    base_plan = base_plan.with_virtual_store_mode(
+                        virtual_store_mode,
+                        &store_v2_for_plan,
+                    );
+                }
                 let trust_local_store = crate::linker_config::should_trust_existing_local_store(
                     &plan_dir,
                     &base_plan.virtual_store_root,
@@ -4680,7 +4736,9 @@ fn maybe_spawn_workspace_replay_prefetch(
     let streaming_fetch = std::env::var("LPM_STREAM_FETCH").map_or(true, |v| v != "0");
     let fused_specs = if !options.force
         && std::env::var("LPM_SERIAL_LINK").as_deref() != Ok("1")
-        && lpm_linker::v2::LinkPlanV2::supports_fused_cold_extract()
+        && lpm_linker::v2::LinkPlanV2::supports_fused_cold_extract_for_mode(
+            setup.virtual_store_mode,
+        )
         && store_v2.fused_cold_extract_supported()
     {
         // Order importers heaviest-first so large members' primary GraphKeys
@@ -4709,6 +4767,7 @@ fn maybe_spawn_workspace_replay_prefetch(
         let engine_policy_for_specs = dependency_engine_policy;
         let store_v2_for_specs = Arc::clone(&store_v2);
         let linker_mode = setup.linker_mode;
+        let virtual_store_mode = setup.virtual_store_mode;
         let materialization_for_specs = Arc::clone(materialization_coordinator);
         let workspace_for_specs = Arc::clone(workspace);
         let freshness_for_specs = Arc::clone(workspace_freshness_cache);
@@ -4727,6 +4786,7 @@ fn maybe_spawn_workspace_replay_prefetch(
                             &engine_policy_for_specs,
                             &store_v2_for_specs,
                             linker_mode,
+                            virtual_store_mode,
                             materialization_for_specs.graph_key_cache(),
                             &ordered_importers,
                         )
@@ -4943,6 +5003,8 @@ fn reconcile_workspace_hidden_fallback_with_strict_hoist(
     in_memory_entries: Option<&HashMap<String, lpm_linker::v2::SharedFallbackEntryMeta>>,
 ) -> Result<(bool, Option<lpm_linker::v2::SharedWorkspaceScan>), LpmError> {
     if lpm_linker::v2::hoisted_v2_manifest_path(workspace_root).is_file()
+        || lpm_linker::v2::ProjectOwnershipManifest::read_from(workspace_root)
+            .is_some_and(|manifest| manifest.is_global_virtual_store())
         || !lpm_linker::v2::project_virtual_store_root(workspace_root).is_dir()
     {
         return Ok((false, None));
@@ -5047,9 +5109,27 @@ fn finalize_workspace_virtual_stores_after_commit(
     shared_store_created_fresh: bool,
     linker_override: Option<lpm_linker::LinkerMode>,
 ) {
+    let root_global_manifest = lpm_linker::v2::ProjectOwnershipManifest::read_from(workspace_root)
+        .filter(lpm_linker::v2::ProjectOwnershipManifest::is_global_virtual_store);
     let root_uses_flat_hoisted = lpm_linker::v2::hoisted_v2_manifest_path(workspace_root).is_file()
+        || root_global_manifest.is_some()
         || !lpm_linker::v2::project_virtual_store_root(workspace_root).is_dir();
-    if !shared_store_created_fresh && !root_uses_flat_hoisted {
+    if let Some(global_manifest) = root_global_manifest.as_ref() {
+        let root_lpm = lpm_linker::v2::project_virtual_store_root(workspace_root);
+        if root_lpm.symlink_metadata().is_ok()
+            && !lpm_linker::v2::workspace_members_reference_shared_store(workspace_root, &root_lpm)
+            && let Some(global_store_root) =
+                global_manifest.resolve_virtual_store_root(workspace_root)
+            && let Err(error) = lpm_linker::v2::prune_orphaned_local_store_entries(
+                workspace_root,
+                &global_store_root,
+            )
+        {
+            tracing::warn!(
+                "failed to clean up unreferenced root local virtual store entries after global store migration: {error}"
+            );
+        }
+    } else if !shared_store_created_fresh && !root_uses_flat_hoisted {
         let prune_result = if let Some(scan) = shared_scan {
             lpm_linker::v2::prune_shared_workspace_virtual_store_with_scan(workspace_root, scan)
         } else {

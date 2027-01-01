@@ -26,6 +26,7 @@ const KNOWN_SCALAR_KEYS: &[&str] = &[
     "verify-deps-before-run",
     "resolution-mode",
     "linker",
+    "virtual-store",
     "package-import-method",
     "strict-hoist",
     "key-storage",
@@ -73,6 +74,7 @@ const ALL_SUGGESTABLE_KEYS: &[&str] = &[
     "verify-deps-before-run",
     "resolution-mode",
     "linker",
+    "virtual-store",
     "package-import-method",
     "strict-hoist",
     "key-storage",
@@ -225,6 +227,7 @@ pub(super) fn validate_scalar(key: &str, value: &str) -> Result<(), LpmError> {
             crate::workspace_concurrency_config::parse_workspace_concurrency(value).is_ok()
         }
         "linker" => matches!(value, "linked" | "isolated" | "hoisted" | "flat"),
+        "virtual-store" => matches!(value, "local" | "global"),
         "key-storage" => lpm_common::key_storage::KeyStorageMode::parse(value).is_ok(),
         "triage-advisor" => super::TRIAGE_ADVISOR_VALUES.contains(&value),
         _ => true,
@@ -247,6 +250,7 @@ pub(super) fn validate_scalar(key: &str, value: &str) -> Result<(), LpmError> {
 fn allowed_values_hint(key: &str) -> Option<&'static str> {
     match key {
         "linker" => Some("linked, isolated, hoisted, flat"),
+        "virtual-store" => Some("local, global"),
         "save-prefix" => Some("^, ~, \"\""),
         "resolution-mode" => Some("highest, lowest-direct"),
         "pm-on-fail" => Some("warn, error, ignore, download"),
@@ -284,6 +288,7 @@ mod tests {
                 "hoist",
                 &["linked", "isolated", "hoisted", "flat"][..],
             ),
+            ("virtual-store", "shared", &["local", "global"][..]),
             ("save-prefix", "bad", &["^", "~", ""][..]),
             (
                 "resolution-mode",

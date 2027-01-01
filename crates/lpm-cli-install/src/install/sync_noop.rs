@@ -132,6 +132,20 @@ pub fn is_up_to_date(
         Some(&package),
     )
     .map_err(LpmError::Config)?;
+    crate::linker_config::validate_linker_virtual_store_combination(
+        linker,
+        crate::linker_config::current_virtual_store_override(),
+        Some(&package),
+    )
+    .map_err(LpmError::Config)?;
+    let _ = crate::linker_config::resolve_effective_virtual_store_for_linker(
+        linker,
+        crate::linker_config::current_virtual_store_override(),
+        Some(&package),
+        &global,
+        project_dir,
+    )
+    .map_err(LpmError::Config)?;
     let integrity = lpm_cli_config::resolve_object_integrity_policy(&global)?;
     let package_import_method = crate::linker_config::resolve_effective_package_import_method(
         project_dir,
@@ -1163,10 +1177,14 @@ pub struct WorkspaceSyncNoopTarget {
     linker: String,
     #[serde(default)]
     strict_hoist: bool,
+    #[serde(default)]
+    virtual_store: lpm_linker::VirtualStoreMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declared_linker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declared_strict_hoist: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    declared_virtual_store: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     react_native_auto_hoisted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1193,6 +1211,13 @@ fn read_project_layout_store_id(dir: &Path) -> Option<String> {
         || lpm_linker::v2::hoisted_v2_nm_id_path(dir).is_file()
     {
         return lpm_linker::v2::read_hoisted_v2_generation_id(dir).map(|id| format!("flat:{id}"));
+    }
+    if let Some(manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(dir)
+        && manifest.is_global_virtual_store()
+    {
+        return manifest
+            .resolve_virtual_store_root(dir)
+            .and(manifest.virtual_store_rel);
     }
     lpm_linker::v2::read_virtual_store_id(&lpm_linker::v2::project_virtual_store_root(dir))
         .map(|id| format!("vs:{id}"))
@@ -1238,21 +1263,32 @@ fn workspace_targets_linker_matches(
     let Ok(env_linker) = crate::linker_config::read_linker_env() else {
         return false;
     };
+    let Ok(env_virtual_store) = crate::linker_config::read_virtual_store_env() else {
+        return false;
+    };
     let cli_strict = crate::linker_config::current_strict_hoist_override();
+    let cli_virtual_store = crate::linker_config::current_virtual_store_override();
     let effective_linker_override = cli_linker.or(env_linker);
-    let has_mixed_targets = state
-        .targets
-        .iter()
-        .any(|t| t.linker != state.linker || t.strict_hoist != state.strict_hoist);
+    let has_mixed_targets = state.targets.iter().any(|t| {
+        t.linker != state.linker
+            || t.strict_hoist != state.strict_hoist
+            || t.virtual_store != state.virtual_store
+    });
     if !state.linker_override_active
         && effective_linker_override.is_none()
         && cli_strict.is_none()
+        && cli_virtual_store.is_none()
+        && env_virtual_store.is_none()
         && !has_mixed_targets
     {
         return true;
     }
     let root_declared_linker = root_package.lpm.as_ref().and_then(|l| l.linker.as_deref());
     let root_declared_strict = root_package.lpm.as_ref().and_then(|l| l.strict_hoist);
+    let root_declared_virtual_store = root_package
+        .lpm
+        .as_ref()
+        .and_then(|l| l.virtual_store.as_deref());
     for target in &state.targets {
         let is_root = target.rel_path == ".";
         let Some(target_linker) = resolve_target_linker_from_declared(
@@ -1270,6 +1306,16 @@ fn workspace_targets_linker_matches(
             cli_strict,
             target.declared_linker.as_deref(),
             target.declared_strict_hoist,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        if crate::linker_config::validate_linker_virtual_store_combination_from_declared(
+            target_linker,
+            cli_virtual_store,
+            target.declared_linker.as_deref(),
+            target.declared_virtual_store.as_deref(),
         )
         .is_err()
         {
@@ -1294,6 +1340,20 @@ fn workspace_targets_linker_matches(
         if target_strict != target.strict_hoist {
             return false;
         }
+        let Ok(target_virtual_store) =
+            crate::linker_config::resolve_effective_virtual_store_from_declared(
+                target_linker,
+                cli_virtual_store,
+                target.declared_virtual_store.as_deref(),
+                (!is_root).then_some(root_declared_virtual_store).flatten(),
+                global,
+            )
+        else {
+            return false;
+        };
+        if target_virtual_store != target.virtual_store {
+            return false;
+        }
     }
     true
 }
@@ -1305,7 +1365,12 @@ fn workspace_targets_strict_hoist_matches_recorded_linkers(
     state: &WorkspaceSyncNoopState,
 ) -> bool {
     let cli_strict = crate::linker_config::current_strict_hoist_override();
+    let cli_virtual_store = crate::linker_config::current_virtual_store_override();
     let root_declared_strict = root_package.lpm.as_ref().and_then(|l| l.strict_hoist);
+    let root_declared_virtual_store = root_package
+        .lpm
+        .as_ref()
+        .and_then(|l| l.virtual_store.as_deref());
     for target in &state.targets {
         let Ok(target_linker) = lpm_linker::LinkerMode::parse_str(&target.linker) else {
             return false;
@@ -1315,6 +1380,16 @@ fn workspace_targets_strict_hoist_matches_recorded_linkers(
             cli_strict,
             target.declared_linker.as_deref(),
             target.declared_strict_hoist,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        if crate::linker_config::validate_linker_virtual_store_combination_from_declared(
+            target_linker,
+            cli_virtual_store,
+            target.declared_linker.as_deref(),
+            target.declared_virtual_store.as_deref(),
         )
         .is_err()
         {
@@ -1335,6 +1410,20 @@ fn workspace_targets_strict_hoist_matches_recorded_linkers(
             &target_dir,
         );
         if target_strict != target.strict_hoist {
+            return false;
+        }
+        let Ok(target_virtual_store) =
+            crate::linker_config::resolve_effective_virtual_store_from_declared(
+                target_linker,
+                cli_virtual_store,
+                target.declared_virtual_store.as_deref(),
+                (!is_root).then_some(root_declared_virtual_store).flatten(),
+                global,
+            )
+        else {
+            return false;
+        };
+        if target_virtual_store != target.virtual_store {
             return false;
         }
     }
@@ -1397,6 +1486,8 @@ struct WorkspaceSyncNoopState {
     linker: String,
     #[serde(default)]
     strict_hoist: bool,
+    #[serde(default)]
+    virtual_store: lpm_linker::VirtualStoreMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     virtual_store_id: Option<String>,
     integrity: String,
@@ -1767,6 +1858,15 @@ fn check_workspace_fresh_fast_inner(
         global,
         workspace_root,
     );
+    let Ok(virtual_store) = crate::linker_config::resolve_effective_virtual_store_for_linker(
+        linker,
+        crate::linker_config::current_virtual_store_override(),
+        Some(root_package),
+        global,
+        workspace_root,
+    ) else {
+        return WorkspaceFastFreshness::Stale;
+    };
     let one_run_linker_override_matches = cli_linker.is_none()
         && crate::linker_config::read_linker_env()
             .ok()
@@ -1785,7 +1885,19 @@ fn check_workspace_fresh_fast_inner(
                         global,
                         workspace_root,
                     );
+                let Ok(recorded_root_vs) =
+                    crate::linker_config::resolve_effective_virtual_store_for_linker(
+                        recorded_linker,
+                        crate::linker_config::current_virtual_store_override(),
+                        Some(root_package),
+                        global,
+                        workspace_root,
+                    )
+                else {
+                    return false;
+                };
                 recorded_root_strict == state.strict_hoist
+                    && recorded_root_vs == state.virtual_store
                     && workspace_targets_strict_hoist_matches_recorded_linkers(
                         workspace_root,
                         root_package,
@@ -1796,6 +1908,7 @@ fn check_workspace_fresh_fast_inner(
     } else {
         linker.as_str() == state.linker
             && strict_hoist == state.strict_hoist
+            && virtual_store == state.virtual_store
             && workspace_targets_linker_matches(
                 workspace_root,
                 root_package,
@@ -3164,11 +3277,20 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 .map_err(|e| format!("target linker {}: {e}", input.path.display()))?;
             let declared_linker = current_pkg.lpm.as_ref().and_then(|l| l.linker.clone());
             let declared_strict_hoist = current_pkg.lpm.as_ref().and_then(|l| l.strict_hoist);
+            let declared_virtual_store = current_pkg
+                .lpm
+                .as_ref()
+                .and_then(|l| l.virtual_store.clone());
             let root_declared_strict = watch_snapshot
                 .root_package
                 .lpm
                 .as_ref()
                 .and_then(|l| l.strict_hoist);
+            let root_declared_virtual_store = watch_snapshot
+                .root_package
+                .lpm
+                .as_ref()
+                .and_then(|l| l.virtual_store.as_deref());
             let target_strict_hoist =
                 crate::linker_config::resolve_effective_strict_hoist_from_declared(
                     target_linker,
@@ -3178,6 +3300,15 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                     &global,
                     input.path,
                 );
+            let target_virtual_store =
+                crate::linker_config::resolve_effective_virtual_store_from_declared(
+                    target_linker,
+                    crate::linker_config::current_virtual_store_override(),
+                    declared_virtual_store.as_deref(),
+                    (!is_root).then_some(root_declared_virtual_store).flatten(),
+                    &global,
+                )
+                .map_err(|e| format!("target virtual-store {}: {e}", input.path.display()))?;
             let target_nm = input.path.join("node_modules");
             let has_node_modules = target_nm.is_dir();
             let nm_dir_stamp = has_node_modules
@@ -3230,8 +3361,10 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 local_virtual_store_id,
                 linker: target_linker.as_str().to_string(),
                 strict_hoist: target_strict_hoist,
+                virtual_store: target_virtual_store,
                 declared_linker,
                 declared_strict_hoist,
+                declared_virtual_store,
                 react_native_auto_hoisted:
                     crate::linker_config::package_auto_hoists_for_react_native(
                         current_pkg,
@@ -3254,6 +3387,14 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             &global,
             root,
         );
+        let virtual_store = crate::linker_config::resolve_effective_virtual_store_for_linker(
+            linker,
+            crate::linker_config::current_virtual_store_override(),
+            Some(&watch_snapshot.root_package),
+            &global,
+            root,
+        )
+        .map_err(|e| format!("root virtual-store {}: {e}", root.display()))?;
         let virtual_store_id = read_project_layout_store_id(root);
         let explicit_cli_linker = options
             .linker_override
@@ -3263,7 +3404,12 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 .ok()
                 .flatten()
                 .is_some()
-            || crate::linker_config::current_strict_hoist_override().is_some();
+            || crate::linker_config::current_strict_hoist_override().is_some()
+            || crate::linker_config::current_virtual_store_override().is_some()
+            || crate::linker_config::read_virtual_store_env()
+                .ok()
+                .flatten()
+                .is_some();
         let linker_override_base = explicit_cli_linker.and_then(|_| {
             let (root_persistent, _) =
                 crate::linker_config::resolve_persistent_linker_with_source_and_workspace_root(
@@ -3304,6 +3450,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             workspace_link_layout: crate::install_state::WORKSPACE_LINK_LAYOUT.to_string(),
             linker: linker.as_str().to_string(),
             strict_hoist,
+            virtual_store,
             virtual_store_id,
             integrity: integrity.as_str().to_string(),
             package_import_method: Some(package_import_method.as_str().to_string()),
@@ -3827,6 +3974,20 @@ pub fn try_workspace_up_to_date(
         Some(&package),
     )
     .map_err(LpmError::Config)?;
+    crate::linker_config::validate_linker_virtual_store_combination(
+        linker,
+        crate::linker_config::current_virtual_store_override(),
+        Some(&package),
+    )
+    .map_err(LpmError::Config)?;
+    let virtual_store = crate::linker_config::resolve_effective_virtual_store_for_linker(
+        linker,
+        crate::linker_config::current_virtual_store_override(),
+        Some(&package),
+        &global,
+        workspace_root,
+    )
+    .map_err(LpmError::Config)?;
     let integrity = lpm_cli_config::resolve_object_integrity_policy(&global)?;
     let package_import_method = crate::linker_config::resolve_effective_package_import_method(
         workspace_root,
@@ -3855,6 +4016,7 @@ pub fn try_workspace_up_to_date(
     let current_virtual_store_id = read_project_layout_store_id(workspace_root);
     if linker.as_str() != state.linker
         || strict_hoist != state.strict_hoist
+        || virtual_store != state.virtual_store
         || current_virtual_store_id != state.virtual_store_id
         || integrity.as_str() != state.integrity
         || package_import_method.as_str() != recorded_import_method
@@ -6864,6 +7026,7 @@ mod tests {
                 workspace_link_layout: crate::install_state::WORKSPACE_LINK_LAYOUT.to_string(),
                 linker: "linked".to_string(),
                 strict_hoist: false,
+                virtual_store: lpm_linker::VirtualStoreMode::Local,
                 virtual_store_id: None,
                 integrity: "source".to_string(),
                 package_import_method: Some("auto".to_string()),
@@ -6916,8 +7079,10 @@ mod tests {
                         local_virtual_store_id: None,
                         linker: "linked".to_string(),
                         strict_hoist: false,
+                        virtual_store: lpm_linker::VirtualStoreMode::Local,
                         declared_linker: None,
                         declared_strict_hoist: None,
+                        declared_virtual_store: None,
                         react_native_auto_hoisted: false,
                         nm_dir_stamp: None,
                         local_store_dir_stamp: None,
@@ -6944,8 +7109,10 @@ mod tests {
                         local_virtual_store_id: None,
                         linker: member_linker.to_string(),
                         strict_hoist: member_strict,
+                        virtual_store: lpm_linker::VirtualStoreMode::Local,
                         declared_linker: declared_linker.map(str::to_string),
                         declared_strict_hoist: declared_strict,
+                        declared_virtual_store: None,
                         react_native_auto_hoisted: false,
                         nm_dir_stamp: None,
                         local_store_dir_stamp: None,
@@ -7023,6 +7190,7 @@ mod tests {
             workspace_link_layout: crate::install_state::WORKSPACE_LINK_LAYOUT.to_string(),
             linker: "linked".to_string(),
             strict_hoist: false,
+            virtual_store: lpm_linker::VirtualStoreMode::Local,
             virtual_store_id: None,
             integrity: "source".to_string(),
             package_import_method: Some("auto".to_string()),
@@ -7074,8 +7242,10 @@ mod tests {
                 local_virtual_store_id: None,
                 linker: "linked".to_string(),
                 strict_hoist: false,
+                virtual_store: lpm_linker::VirtualStoreMode::Local,
                 declared_linker: None,
                 declared_strict_hoist: None,
+                declared_virtual_store: None,
                 react_native_auto_hoisted: false,
                 nm_dir_stamp: None,
                 local_store_dir_stamp: None,

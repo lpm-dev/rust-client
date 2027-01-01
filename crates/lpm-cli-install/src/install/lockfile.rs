@@ -2822,8 +2822,12 @@ pub(super) async fn run_empty_dependency_install_phase(
         );
         let base_plan =
             lpm_linker::v2::link_v2_prepare(project_dir, Vec::new(), &store, linker_mode)?;
-        let plan =
-            crate::linker_config::configure_link_plan_for_project(project_dir, base_plan, true)?;
+        let plan = crate::linker_config::configure_link_plan_for_project(
+            project_dir,
+            base_plan,
+            &store,
+            true,
+        )?;
         let is_shared = plan.is_shared_workspace_store;
         crate::install_recovery::mark_mutation_started();
         lpm_linker::v2::link_packages_v2_with_plan(project_dir, plan, &store, project_name)?;

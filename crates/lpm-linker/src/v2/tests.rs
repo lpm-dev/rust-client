@@ -7849,3 +7849,227 @@ fn populate_project_link_entry_rejects_existing_on_disk_collision_even_under_for
         "staging files must not leak into live directory on rejected publish"
     );
 }
+
+#[test]
+fn global_virtual_store_populates_global_links_and_reuses_across_projects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::at(tmp.path().join("store/v2"));
+    let project_a = tmp.path().join("proj-a");
+    let project_b = tmp.path().join("proj-b");
+    std::fs::create_dir_all(&project_a).unwrap();
+    std::fs::create_dir_all(&project_b).unwrap();
+
+    let sri = synthetic_sri(b"global-vstore-shared-pkg@1.0.0");
+    write_object(
+        &store,
+        &sri,
+        &[
+            (
+                "package.json",
+                br#"{"name":"shared-pkg","version":"1.0.0","main":"index.js"}"#,
+            ),
+            ("index.js", b"module.exports = 'shared';\n"),
+        ],
+    );
+
+    let make_target = || V2Target {
+        instance_id: lpm_common::PackageInstanceId::derive(
+            "shared-pkg",
+            "1.0.0",
+            "registry+npm",
+            &sri,
+        ),
+        target: Arc::new(LinkTarget {
+            name: "shared-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            store_path: PathBuf::new(),
+            dependencies: Vec::new(),
+            aliases: HashMap::new(),
+            is_direct: true,
+            root_link_names: None,
+            wrapper_id: None,
+            materialization: Materialization::CasBacked,
+            peers: Vec::new(),
+            patch_fingerprint: None,
+        }),
+        dependency_targets: HashMap::new(),
+        peer_targets: HashMap::new(),
+        source_sri: sri.clone(),
+        runtime_abi: None,
+        project_scope: None,
+        project_scope_writes_beside_only: false,
+        verified_object_integrity: None,
+        fresh_object: None,
+        warm_object_hints: None,
+    };
+
+    let plan_a = link_v2_prepare(&project_a, vec![make_target()], &store, LinkerMode::Linked)
+        .unwrap()
+        .with_virtual_store_mode(crate::VirtualStoreMode::Global, &store);
+    assert_eq!(plan_a.virtual_store_mode, crate::VirtualStoreMode::Global);
+    assert_eq!(plan_a.virtual_store_root, store.paths().links_root());
+    assert!(!plan_a.is_shared_workspace_store);
+
+    let key = plan_a.graph_key_for(&make_target()).unwrap();
+    let res_a = link_packages_v2_with_plan(&project_a, plan_a, &store, None).unwrap();
+    assert_eq!(res_a.linked, 1);
+
+    let global_pkg_dir = store.paths().link_package_dir(&key);
+    assert!(
+        global_pkg_dir.join("index.js").is_file(),
+        "global links dir must contain materialized package"
+    );
+    assert!(
+        !store
+            .paths()
+            .links_root()
+            .join(crate::v2::PROJECT_HIDDEN_NODE_MODULES)
+            .exists(),
+        "global links root must never contain a hidden fallback node_modules"
+    );
+    assert!(
+        !store
+            .paths()
+            .links_root()
+            .join(crate::v2::PROJECT_STORE_ID_FILENAME)
+            .exists(),
+        "global links root must never contain a project .store-id file"
+    );
+    assert!(
+        !project_a
+            .join("node_modules/.lpm")
+            .join(key.dir_name())
+            .exists(),
+        "project-local .lpm must not materialize package dirs in global mode"
+    );
+
+    let manifest_a = crate::v2::ProjectOwnershipManifest::read_from(&project_a)
+        .expect("ownership manifest must exist for global mode");
+    assert!(manifest_a.is_global_virtual_store());
+    assert_eq!(manifest_a.virtual_store_rel.as_deref(), Some("global:v2"));
+
+    let plan_b = link_v2_prepare(&project_b, vec![make_target()], &store, LinkerMode::Linked)
+        .unwrap()
+        .with_virtual_store_mode(crate::VirtualStoreMode::Global, &store);
+    let res_b = link_packages_v2_with_plan(&project_b, plan_b, &store, None).unwrap();
+    assert_eq!(res_b.linked, 0);
+
+    assert_eq!(
+        project_a
+            .join("node_modules/shared-pkg")
+            .canonicalize()
+            .unwrap(),
+        project_b
+            .join("node_modules/shared-pkg")
+            .canonicalize()
+            .unwrap(),
+        "both projects must resolve to the exact same global link package dir"
+    );
+
+    let (removed_bytes, deferred) = crate::v2::update_project_store_after_uninstall(
+        &project_a,
+        &["shared-pkg"],
+        &[("shared-pkg", "1.0.0")],
+        &[],
+        true,
+    )
+    .unwrap();
+    assert_eq!(removed_bytes, 0);
+    assert!(deferred.is_none());
+    assert!(
+        global_pkg_dir.join("index.js").is_file(),
+        "project uninstall must never delete entries from global store links/"
+    );
+}
+
+#[test]
+fn switching_local_to_global_prunes_orphaned_project_local_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::at(tmp.path().join("store/v2"));
+    let project = tmp.path().join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let sri = synthetic_sri(b"local-to-global-pkg@1.0.0");
+    write_object(
+        &store,
+        &sri,
+        &[
+            (
+                "package.json",
+                br#"{"name":"switch-pkg","version":"1.0.0"}"#,
+            ),
+            ("index.js", b"module.exports = 1;\n"),
+        ],
+    );
+
+    let make_target = || V2Target {
+        instance_id: lpm_common::PackageInstanceId::derive(
+            "switch-pkg",
+            "1.0.0",
+            "registry+npm",
+            &sri,
+        ),
+        target: Arc::new(LinkTarget {
+            name: "switch-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            store_path: PathBuf::new(),
+            dependencies: Vec::new(),
+            aliases: HashMap::new(),
+            is_direct: true,
+            root_link_names: None,
+            wrapper_id: None,
+            materialization: Materialization::CasBacked,
+            peers: Vec::new(),
+            patch_fingerprint: None,
+        }),
+        dependency_targets: HashMap::new(),
+        peer_targets: HashMap::new(),
+        source_sri: sri.clone(),
+        runtime_abi: None,
+        project_scope: None,
+        project_scope_writes_beside_only: false,
+        verified_object_integrity: None,
+        fresh_object: None,
+        warm_object_hints: None,
+    };
+
+    let local_plan =
+        link_v2_prepare(&project, vec![make_target()], &store, LinkerMode::Linked).unwrap();
+    let key = local_plan.graph_key_for(&make_target()).unwrap();
+    link_packages_v2_with_plan(&project, local_plan, &store, None).unwrap();
+    assert!(
+        project
+            .join("node_modules/.lpm")
+            .join(key.dir_name())
+            .is_dir(),
+        "local mode must materialize package dir under node_modules/.lpm"
+    );
+
+    let global_plan = link_v2_prepare(&project, vec![make_target()], &store, LinkerMode::Linked)
+        .unwrap()
+        .with_virtual_store_mode(crate::VirtualStoreMode::Global, &store);
+    link_packages_v2_with_plan(&project, global_plan, &store, None).unwrap();
+
+    assert!(
+        !project
+            .join("node_modules/.lpm")
+            .join(key.dir_name())
+            .exists(),
+        "switching local -> global must prune orphaned project-local package dirs"
+    );
+    assert!(
+        !project.join("node_modules/.lpm/.store-id").exists(),
+        "switching local -> global must remove orphaned .store-id"
+    );
+    assert!(
+        !project.join("node_modules/.lpm/node_modules").exists(),
+        "switching local -> global must remove orphaned hidden fallback node_modules"
+    );
+    assert_eq!(
+        project
+            .join("node_modules/switch-pkg")
+            .canonicalize()
+            .unwrap(),
+        store.paths().link_package_dir(&key).canonicalize().unwrap(),
+    );
+}

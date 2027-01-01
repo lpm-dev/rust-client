@@ -450,9 +450,9 @@ fn discover_workspace_member_dirs(
 
 use super::args::{
     Cli, Commands, DoctorAction, InitPackageTargetCli, LinkerCli, OutdatedRegistryScope,
-    ReleaseCommands, ReleaseSelectionArgs, SetupAction, StageCommands, build as build_args,
-    lifecycle as lifecycle_args, network as network_args, registry as registry_args,
-    release as release_args, security as security_args,
+    ReleaseCommands, ReleaseSelectionArgs, SetupAction, StageCommands, VirtualStoreCli,
+    build as build_args, lifecycle as lifecycle_args, network as network_args,
+    registry as registry_args, release as release_args, security as security_args,
 };
 use super::format::{
     argv_has_global_registry_flag, argv_has_setup_ci_registry_flag, exit_with_lpm_error,
@@ -2415,6 +2415,7 @@ async fn async_main(
                 unverified_provenance,
                 unverified_provenance_all,
                 linker,
+                virtual_store,
                 skills,
                 no_skills,
                 no_security_summary,
@@ -2456,10 +2457,20 @@ async fn async_main(
                 (false, true) => Some(false),
                 _ => None,
             };
+            let cli_virtual_store = virtual_store.map(VirtualStoreCli::into_virtual_store_mode);
             if let Some(cli_linker) = linker.map(LinkerCli::into_linker_mode) {
                 lpm_cli_install::linker_config::validate_linker_strict_hoist_combination(
                     cli_linker,
                     cli_strict_hoist,
+                    None,
+                )
+                .map_err(|message| lpm_common::LpmError::Usage {
+                    kind: lpm_common::UsageKind::ArgumentConflict,
+                    message,
+                })?;
+                lpm_cli_install::linker_config::validate_linker_virtual_store_combination(
+                    cli_linker,
+                    cli_virtual_store,
                     None,
                 )
                 .map_err(|message| lpm_common::LpmError::Usage {
@@ -2556,13 +2567,16 @@ async fn async_main(
                 let client = prefer_offline_client.as_ref().unwrap_or(&client);
                 return lpm_cli_install::linker_config::scope_strict_hoist_override(
                     cli_strict_hoist,
-                    crate::trust_snapshot::scope_install(commands::install_global::run(
-                        client,
-                        package,
-                        resolution,
-                        cli.json,
-                        overrides,
-                    )),
+                    lpm_cli_install::linker_config::scope_virtual_store_override(
+                        cli_virtual_store,
+                        crate::trust_snapshot::scope_install(commands::install_global::run(
+                            client,
+                            package,
+                            resolution,
+                            cli.json,
+                            overrides,
+                        )),
+                    ),
                 )
                 .await;
             }
@@ -2815,7 +2829,9 @@ async fn async_main(
                 add_options.linker_override,
                 lpm_cli_install::linker_config::scope_strict_hoist_override(
                     cli_strict_hoist,
-                    async {
+                    lpm_cli_install::linker_config::scope_virtual_store_override(
+                        cli_virtual_store,
+                        async {
                     if packages.is_empty() {
                 if !cwd.join("package.json").exists() {
                     return Err(lpm_common::LpmError::NotFound(format!(
@@ -3115,7 +3131,7 @@ async fn async_main(
                 )
                 .await
                 }
-            }))
+            })))
             .await;
             if installed.is_err() && created_manifest {
                 remove_created_manifest(&cwd);
@@ -5238,6 +5254,7 @@ async fn async_main(
                 unverified_provenance,
                 unverified_provenance_all,
                 linker,
+                virtual_store,
                 skills,
                 no_skills,
                 no_security_summary,
@@ -5268,10 +5285,20 @@ async fn async_main(
                 (false, true) => Some(false),
                 _ => None,
             };
+            let cli_virtual_store = virtual_store.map(VirtualStoreCli::into_virtual_store_mode);
             if let Some(cli_linker) = linker.map(LinkerCli::into_linker_mode) {
                 lpm_cli_install::linker_config::validate_linker_strict_hoist_combination(
                     cli_linker,
                     cli_strict_hoist,
+                    None,
+                )
+                .map_err(|message| lpm_common::LpmError::Usage {
+                    kind: lpm_common::UsageKind::ArgumentConflict,
+                    message,
+                })?;
+                lpm_cli_install::linker_config::validate_linker_virtual_store_combination(
+                    cli_linker,
+                    cli_virtual_store,
                     None,
                 )
                 .map_err(|message| lpm_common::LpmError::Usage {
@@ -5424,7 +5451,9 @@ async fn async_main(
                     cli_linker,
                     lpm_cli_install::linker_config::scope_strict_hoist_override(
                         cli_strict_hoist,
-                        async {
+                        lpm_cli_install::linker_config::scope_virtual_store_override(
+                            cli_virtual_store,
+                            async {
                 if recursive_install {
                     Box::pin(commands::install::run_recursive_workspace_install(
                         client,
@@ -5542,7 +5571,7 @@ async fn async_main(
                     .await
                 }
             },
-            )));
+            ))));
             let installed = if let Some(scope) = committed_scope {
                 security_approval::scope_committed_approval_options(scope, ci_install_future).await
             } else {

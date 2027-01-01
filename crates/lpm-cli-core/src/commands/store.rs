@@ -2033,22 +2033,26 @@ fn list_project_local_verify_entries(lpm_root: &LpmRoot) -> VirtualVerifyListing
         // Reconcile the project's ownership manifest so deleted owned graph
         // directories in `node_modules/.lpm/` are flagged instead of silently
         // skipped.
-        if let Some(manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(&project)
-            && manifest
+        if let Some(manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(&project) {
+            if manifest.is_global_virtual_store() {
+                continue;
+            }
+            if manifest
                 .resolve_virtual_store_root(&project)
                 .and_then(|p| p.canonicalize().ok())
                 .as_deref()
                 == Some(canonical_store.as_path())
-        {
-            for store_key in &manifest.store_keys {
-                let key_dir = canonical_store.join(store_key);
-                match key_dir.symlink_metadata() {
-                    Ok(md) if md.is_dir() && !lpm_common::is_symlink_or_junction(&md) => {}
-                    _ => {
-                        issues.push(format!(
-                            "project-local link {} — referenced by ownership manifest but missing or invalid",
-                            sanitize_for_terminal(store_key),
-                        ));
+            {
+                for store_key in &manifest.store_keys {
+                    let key_dir = canonical_store.join(store_key);
+                    match key_dir.symlink_metadata() {
+                        Ok(md) if md.is_dir() && !lpm_common::is_symlink_or_junction(&md) => {}
+                        _ => {
+                            issues.push(format!(
+                                "project-local link {} — referenced by ownership manifest but missing or invalid",
+                                sanitize_for_terminal(store_key),
+                            ));
+                        }
                     }
                 }
             }

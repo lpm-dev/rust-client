@@ -180,8 +180,10 @@ pub(super) fn remove_node_modules_entry(path: &Path, label: &str) -> Result<(), 
     }
 }
 
-/// Create `<project>/node_modules/<root_link_name>` relative symlinks pointing
-/// into `<project>/node_modules/.lpm/<key>/node_modules/<pkg>`.
+/// Create `<project>/node_modules/<root_link_name>` symlinks pointing into
+/// `virtual_store_root/<key>/node_modules/<pkg>` (relative for project-local
+/// stores, absolute for the global virtual store).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn create_root_symlinks(
     project_dir: &Path,
     virtual_store_root: &Path,
@@ -190,13 +192,15 @@ pub(super) fn create_root_symlinks(
     key_map: &KeyMap,
     _compatibility_links: &super::compat_island::CompatibilityLinks,
     fresh_node_modules: bool,
+    use_absolute_targets: bool,
 ) -> Result<usize, LpmError> {
     let nm = ensure_node_modules_dir(project_dir)?;
-    let items = super::project_store::collect_relative_root_symlinks(
+    let items = super::project_store::collect_root_symlinks(
         project_dir,
         virtual_store_root,
         targets,
         key_map,
+        use_absolute_targets,
     )?;
 
     let mut seen: HashSet<String> = HashSet::with_capacity(items.len());

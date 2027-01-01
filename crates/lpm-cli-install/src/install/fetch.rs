@@ -1979,7 +1979,23 @@ pub(super) async fn run_online_fetch_phase(
             crate::linker_config::resolve_effective_strict_hoist_for_project(project_dir)
         }
     };
+    let virtual_store_mode = {
+        let pkg_content = lpm_common::read_text_file_capped(
+            &project_dir.join("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .unwrap_or_default();
+        crate::linker_config::resolve_effective_virtual_store_for_linker_from_bytes(
+            linker_mode,
+            crate::linker_config::current_virtual_store_override(),
+            &pkg_content,
+            global_config,
+            project_dir,
+        )
+        .map_err(LpmError::Config)?
+    };
     let isolate_for_strict_hoist = linker_mode == lpm_linker::LinkerMode::Hoisted
+        || virtual_store_mode == lpm_linker::VirtualStoreMode::Global
         || crate::linker_config::member_strict_hoist_differs_from_workspace_root(
             project_dir,
             strict_hoist,
@@ -2274,7 +2290,9 @@ pub(super) async fn run_online_fetch_phase(
                             &compat_bins,
                         ),
                 }?;
-                if isolate_for_strict_hoist {
+                if virtual_store_mode == lpm_linker::VirtualStoreMode::Global {
+                    plan = plan.with_virtual_store_mode(virtual_store_mode, &store_v2);
+                } else if isolate_for_strict_hoist {
                     plan = plan.with_isolated_virtual_store()?;
                 }
                 let resolved_import_method = store_v2.package_import_method();

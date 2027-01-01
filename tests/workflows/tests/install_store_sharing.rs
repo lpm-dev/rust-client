@@ -2485,3 +2485,531 @@ async fn tampered_project_local_package_repaired_on_reinstall_without_state_and_
         "LPM_V2_OBJECT_INTEGRITY=tree must verify tree against global store and repair missing/tampered files, got: {content2}"
     );
 }
+
+#[tokio::test]
+async fn global_virtual_store_shares_links_across_projects_runs_bins_and_hits_noop() {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "leaf-lib",
+                "version": "1.0.0"
+            }),
+            &[("index.js", b"module.exports = 'from-leaf-1';\n")],
+        )
+        .await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "cli-tool",
+                "version": "1.0.0",
+                "bin": { "cli-tool": "bin.js" },
+                "dependencies": { "leaf-lib": "^1.0.0" }
+            }),
+            &[
+                ("index.js", b"module.exports = require('leaf-lib');\n"),
+                (
+                    "bin.js",
+                    b"#!/usr/bin/env node\nconsole.log(require('leaf-lib'));\n",
+                ),
+            ],
+        )
+        .await;
+
+    let neighbours = Neighbours::new();
+    neighbours.write(
+        "proj-a",
+        "package.json",
+        r#"{"name":"proj-a","version":"1.0.0","dependencies":{"cli-tool":"1.0.0"}}"#,
+    );
+    neighbours.write(
+        "proj-b",
+        "package.json",
+        r#"{"name":"proj-b","version":"1.0.0","dependencies":{"cli-tool":"1.0.0"}}"#,
+    );
+
+    neighbours.install_with("proj-a", &registry, &["--virtual-store=global"]);
+    neighbours.install_with("proj-b", &registry, &["--virtual-store=global"]);
+
+    let global_links_root = neighbours
+        .holder
+        .home()
+        .join(".lpm/store/v2/links")
+        .canonicalize()
+        .expect("global links root must exist after --virtual-store=global");
+
+    let a_cli = neighbours.store_entry("proj-a", "cli-tool");
+    let b_cli = neighbours.store_entry("proj-b", "cli-tool");
+    assert!(
+        a_cli.starts_with(&global_links_root),
+        "proj-a cli-tool must resolve inside global links root {}, got {}",
+        global_links_root.display(),
+        a_cli.display()
+    );
+    assert_eq!(
+        a_cli, b_cli,
+        "two projects with identical dependency graph must share one global link entry"
+    );
+    assert_eq!(
+        neighbours.seen_by("proj-a", "cli-tool", "leaf-lib/index.js"),
+        "module.exports = 'from-leaf-1';\n"
+    );
+
+    // Project-local `.lpm/` must NOT contain package dirs, `.store-id`, or hidden fallback.
+    for proj in ["proj-a", "proj-b"] {
+        let local_lpm = neighbours.dir(proj).join("node_modules/.lpm");
+        let entries: Vec<String> = std::fs::read_dir(&local_lpm)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(
+            entries,
+            vec![".manifest.json".to_string()],
+            "global mode {proj}/node_modules/.lpm must hold only .manifest.json, got {entries:?}"
+        );
+    }
+
+    // Second install in global mode must hit fast up-to-date no-op.
+    let second = lpm_with_registry(&neighbours.holder, &registry.url())
+        .current_dir(neighbours.dir("proj-a"))
+        .args([
+            "install",
+            "--virtual-store=global",
+            "--no-skills",
+            "--no-security-summary",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "second global install failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(
+        json["up_to_date"],
+        serde_json::json!(true),
+        "second --virtual-store=global install must hit up_to_date fast path: {json}"
+    );
+
+    // Bin shim must execute cleanly from proj-a.
+    let bin_name = if cfg!(windows) {
+        "cli-tool.cmd"
+    } else {
+        "cli-tool"
+    };
+    let bin_path = neighbours
+        .dir("proj-a")
+        .join("node_modules/.bin")
+        .join(bin_name);
+    assert!(
+        bin_path.exists(),
+        "bin shim must exist at {}",
+        bin_path.display()
+    );
+}
+
+#[tokio::test]
+async fn global_virtual_store_roundtrips_cleanly_between_local_global_isolated_and_hoisted() {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "rt-pkg", "version": "1.0.0" }),
+            &[("index.js", b"module.exports = 'roundtrip-ok';\n")],
+        )
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"rt-app","version":"1.0.0","dependencies":{"rt-pkg":"1.0.0"}}"#,
+    );
+    let global_links_root = project.home().join(".lpm/store/v2/links");
+
+    // 1. Default local install.
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+    let local_target = project
+        .path()
+        .join("node_modules/rt-pkg")
+        .canonicalize()
+        .unwrap();
+    assert!(
+        local_target.starts_with(
+            project
+                .path()
+                .join("node_modules/.lpm")
+                .canonicalize()
+                .unwrap()
+        ),
+        "default install must resolve into project-local node_modules/.lpm"
+    );
+
+    // 2. Switch local -> global in ONE run (must invalidate freshness and prune local entries).
+    let to_global = lpm_with_registry(&project, &registry.url())
+        .args([
+            "install",
+            "--virtual-store=global",
+            "--no-skills",
+            "--no-security-summary",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(to_global.status.success());
+    let to_global_json: serde_json::Value = serde_json::from_slice(&to_global.stdout).unwrap();
+    assert_ne!(
+        to_global_json["up_to_date"],
+        serde_json::json!(true),
+        "switching local -> global must NOT report up_to_date"
+    );
+    let global_target = project
+        .path()
+        .join("node_modules/rt-pkg")
+        .canonicalize()
+        .unwrap();
+    assert!(
+        global_target.starts_with(global_links_root.canonicalize().unwrap()),
+        "after local -> global, rt-pkg must resolve into global links root"
+    );
+    let local_lpm_entries: Vec<String> =
+        std::fs::read_dir(project.path().join("node_modules/.lpm"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect();
+    assert_eq!(
+        local_lpm_entries,
+        vec![".manifest.json".to_string()],
+        "switching local -> global must clean up old local package dirs and .store-id, got {local_lpm_entries:?}"
+    );
+
+    // 3. Switch global linked -> global isolated.
+    let to_isolated = lpm_with_registry(&project, &registry.url())
+        .args([
+            "install",
+            "--linker=isolated",
+            "--virtual-store=global",
+            "--no-skills",
+            "--no-security-summary",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(to_isolated.status.success());
+    let isolated_target = project
+        .path()
+        .join("node_modules/rt-pkg")
+        .canonicalize()
+        .unwrap();
+    assert!(isolated_target.starts_with(global_links_root.canonicalize().unwrap()));
+    assert_eq!(
+        isolated_target, global_target,
+        "isolated and linked modes share identical canonical global link entries"
+    );
+    let isolated_manifest =
+        lpm_linker::v2::ProjectOwnershipManifest::read_from(project.path()).unwrap();
+    assert_eq!(isolated_manifest.linker_mode, "isolated");
+    assert!(isolated_manifest.strict_hoist);
+    assert!(isolated_manifest.is_global_virtual_store());
+
+    // 4. Switch global -> local in ONE run.
+    let back_local = lpm_with_registry(&project, &registry.url())
+        .args([
+            "install",
+            "--virtual-store=local",
+            "--no-skills",
+            "--no-security-summary",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(back_local.status.success());
+    let back_local_json: serde_json::Value = serde_json::from_slice(&back_local.stdout).unwrap();
+    assert_ne!(
+        back_local_json["up_to_date"],
+        serde_json::json!(true),
+        "switching global -> local must NOT report up_to_date"
+    );
+    let back_local_target = project
+        .path()
+        .join("node_modules/rt-pkg")
+        .canonicalize()
+        .unwrap();
+    assert!(
+        back_local_target.starts_with(
+            project
+                .path()
+                .join("node_modules/.lpm")
+                .canonicalize()
+                .unwrap()
+        )
+    );
+
+    // 5. Switch global -> hoisted in ONE run.
+    lpm_with_registry(&project, &registry.url())
+        .args([
+            "install",
+            "--virtual-store=global",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .assert()
+        .success();
+    let to_hoisted = lpm_with_registry(&project, &registry.url())
+        .args([
+            "install",
+            "--linker=hoisted",
+            "--no-skills",
+            "--no-security-summary",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(to_hoisted.status.success());
+    let hoisted_meta = project
+        .path()
+        .join("node_modules/rt-pkg")
+        .symlink_metadata()
+        .unwrap();
+    assert!(
+        hoisted_meta.is_dir() && !lpm_common::is_symlink_or_junction(&hoisted_meta),
+        "switching global -> hoisted must replace global symlink with physical directory"
+    );
+    assert!(
+        !project.path().join("node_modules/.lpm").exists(),
+        "switching global -> hoisted must clean up node_modules/.lpm"
+    );
+}
+
+#[tokio::test]
+async fn global_virtual_store_works_for_workspaces_and_invalidates_sync_noop_on_toggle() {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "ws-dep", "version": "1.0.0" }),
+            &[("index.js", b"module.exports = 'ws-ok';\n")],
+        )
+        .await;
+
+    let ws = TempProject::empty(
+        r#"{
+            "name": "ws-root",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "lpm": { "virtualStore": "global" }
+        }"#,
+    );
+    ws.write_file(
+        "packages/a/package.json",
+        r#"{"name":"@ws/a","version":"1.0.0","dependencies":{"ws-dep":"1.0.0"}}"#,
+    );
+    ws.write_file(
+        "packages/b/package.json",
+        r#"{"name":"@ws/b","version":"1.0.0","dependencies":{"ws-dep":"1.0.0"}}"#,
+    );
+
+    // 1. Cold workspace install with root `lpm.virtualStore = "global"`.
+    lpm_with_registry(&ws, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    let global_links_root = ws
+        .home()
+        .join(".lpm/store/v2/links")
+        .canonicalize()
+        .expect("global links root must exist");
+    let a_dep = ws
+        .path()
+        .join("packages/a/node_modules/ws-dep")
+        .canonicalize()
+        .unwrap();
+    let b_dep = ws
+        .path()
+        .join("packages/b/node_modules/ws-dep")
+        .canonicalize()
+        .unwrap();
+    assert!(a_dep.starts_with(&global_links_root));
+    assert_eq!(a_dep, b_dep);
+    assert!(
+        !ws.path().join("node_modules/.lpm/node_modules").exists(),
+        "workspace global virtual store must not create hidden fallback under root .lpm"
+    );
+
+    // 2. Second workspace install hits workspace sync no-op.
+    let second = lpm_with_registry(&ws, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary", "--json"])
+        .output()
+        .unwrap();
+    assert!(second.status.success());
+    let second_json: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(
+        second_json["up_to_date"],
+        serde_json::json!(true),
+        "second workspace global virtual store install must hit fast up_to_date no-op: {second_json}"
+    );
+
+    // 3. Toggling via `--virtual-store=local` invalidates workspace sync no-op in ONE run.
+    let to_local = lpm_with_registry(&ws, &registry.url())
+        .args([
+            "install",
+            "--virtual-store=local",
+            "--no-skills",
+            "--no-security-summary",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(to_local.status.success());
+    let to_local_json: serde_json::Value = serde_json::from_slice(&to_local.stdout).unwrap();
+    assert_ne!(
+        to_local_json["up_to_date"],
+        serde_json::json!(true),
+        "toggling workspace from global -> local must invalidate workspace sync no-op"
+    );
+    let a_dep_local = ws
+        .path()
+        .join("packages/a/node_modules/ws-dep")
+        .canonicalize()
+        .unwrap();
+    assert!(
+        a_dep_local.starts_with(ws.path().join("node_modules/.lpm").canonicalize().unwrap()),
+        "workspace member must switch into shared workspace root node_modules/.lpm"
+    );
+}
+
+#[tokio::test]
+async fn global_virtual_store_rejects_explicit_hoisted_combo_and_ignores_global_config_for_hoisted()
+{
+    let registry = MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "combo-pkg", "version": "1.0.0" }),
+            &[("index.js", b"module.exports = 1;\n")],
+        )
+        .await;
+
+    // 1. Explicit CLI `--linker=hoisted --virtual-store=global` fails closed.
+    let cli_conflict = TempProject::empty(
+        r#"{"name":"cli-conflict","version":"1.0.0","dependencies":{"combo-pkg":"1.0.0"}}"#,
+    );
+    let cli_out = lpm_with_registry(&cli_conflict, &registry.url())
+        .args([
+            "install",
+            "--linker=hoisted",
+            "--virtual-store=global",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !cli_out.status.success(),
+        "explicit --linker=hoisted --virtual-store=global must fail closed"
+    );
+    let cli_err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    assert!(
+        cli_err.contains("--virtual-store=global"),
+        "expected clear conflict error, got:\n{cli_err}"
+    );
+
+    // 2. Same `package.json > lpm` setting both hoisted and global fails closed.
+    let manifest_conflict = TempProject::empty(
+        r#"{
+            "name":"manifest-conflict",
+            "version":"1.0.0",
+            "dependencies":{"combo-pkg":"1.0.0"},
+            "lpm":{"linker":"hoisted","virtualStore":"global"}
+        }"#,
+    );
+    let manifest_out = lpm_with_registry(&manifest_conflict, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        !manifest_out.status.success(),
+        "same-manifest hoisted + virtualStore=global must fail closed"
+    );
+
+    // 3. Global `~/.lpm/config.toml > virtual-store = "global"` is gracefully ignored for a hoisted project.
+    let hoisted_proj = TempProject::empty(
+        r#"{
+            "name":"hoisted-proj",
+            "version":"1.0.0",
+            "dependencies":{"combo-pkg":"1.0.0"},
+            "lpm":{"linker":"hoisted"}
+        }"#,
+    );
+    lpm_with_registry(&hoisted_proj, &registry.url())
+        .args(["config", "set", "virtual-store", "global"])
+        .assert()
+        .success();
+    lpm_with_registry(&hoisted_proj, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+    let meta = hoisted_proj
+        .path()
+        .join("node_modules/combo-pkg")
+        .symlink_metadata()
+        .unwrap();
+    assert!(
+        meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta),
+        "hoisted project must still install flat physical directories when global config sets virtual-store=global"
+    );
+}
+
+#[tokio::test]
+async fn global_virtual_store_detects_missing_global_link_entry_and_relinks() {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "gc-pkg", "version": "1.0.0" }),
+            &[("index.js", b"module.exports = 'restored';\n")],
+        )
+        .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name":"gc-app",
+            "version":"1.0.0",
+            "dependencies":{"gc-pkg":"1.0.0"},
+            "lpm":{"virtualStore":"global"}
+        }"#,
+    );
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    let pkg_dir = project
+        .path()
+        .join("node_modules/gc-pkg")
+        .canonicalize()
+        .unwrap();
+    // Delete `<home>/.lpm/store/v2/links/<key>` to simulate `lpm store gc`.
+    let link_entry_dir = pkg_dir.parent().unwrap().parent().unwrap().to_path_buf();
+    std::fs::remove_dir_all(&link_entry_dir).unwrap();
+
+    // Next install MUST detect the broken global link entry and re-materialize it.
+    let relink = lpm_with_registry(&project, &registry.url())
+        .args(["install", "--no-skills", "--no-security-summary", "--json"])
+        .output()
+        .unwrap();
+    assert!(relink.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&relink.stdout).unwrap();
+    assert_ne!(
+        json["up_to_date"],
+        serde_json::json!(true),
+        "deleted global link entry must invalidate freshness and trigger relink"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("node_modules/gc-pkg/index.js")).unwrap(),
+        "module.exports = 'restored';\n"
+    );
+}

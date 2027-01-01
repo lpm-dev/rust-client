@@ -1,5 +1,5 @@
 use super::parsers::{parse_advisor_slug, parse_global_alias, parse_script_policy};
-use super::{InstallOmitCli, LinkerCli, OutdatedRegistryScope};
+use super::{InstallOmitCli, LinkerCli, OutdatedRegistryScope, VirtualStoreCli};
 use crate::commands;
 use clap::Args;
 
@@ -258,6 +258,13 @@ pub(crate) struct InstallArgs {
     /// `LPM_LINKER`.
     #[arg(long, value_enum)]
     pub(crate) linker: Option<LinkerCli>,
+
+    /// Virtual store placement for `linked` and `isolated` linker modes:
+    /// `local` (default `node_modules/.lpm/`) or `global`
+    /// (`~/.lpm/store/v2/links/`). Overrides `package.json > lpm > virtualStore`,
+    /// `~/.lpm/config.toml > virtual-store`, and `LPM_VIRTUAL_STORE`.
+    #[arg(long = "virtual-store", value_enum)]
+    pub(crate) virtual_store: Option<VirtualStoreCli>,
 
     /// Install package-published LPM.dev skills for this invocation.
     #[arg(long, conflicts_with = "no_skills")]

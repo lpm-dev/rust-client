@@ -5060,7 +5060,7 @@ fn tracked_virtual_store_dir(
         .find_map(|line| line.strip_prefix("vs:"))
         && let Some((rel, _id)) = vs_line.rsplit_once(':')
     {
-        if rel == "flat" {
+        if rel == "flat" || rel == "global" {
             return None;
         }
         if rel.is_empty() || rel == "." {
@@ -5682,7 +5682,14 @@ fn strict_hoist_and_virtual_store_current(
     if recorded_hoist != expected_hoist {
         return false;
     }
-    virtual_store_current_for_project_with_strict(install_hash, project_dir, member_strict, &global)
+    virtual_store_current_for_project_with_linker_and_strict(
+        install_hash,
+        project_dir,
+        linker_mode,
+        member_strict,
+        manifest,
+        &global,
+    )
 }
 
 fn package_import_method_current_with_resolved(
@@ -5747,10 +5754,53 @@ fn current_virtual_store_signature_with_strict(
     (rel, store_id)
 }
 
-fn virtual_store_current_for_project_with_strict(
+fn current_virtual_store_signature_with_linker_and_strict(
+    project_dir: &Path,
+    linker_mode: lpm_linker::LinkerMode,
+    member_strict: bool,
+    pkg_content: &str,
+    cfg: &lpm_cli_config::GlobalConfig,
+) -> Option<(String, Option<String>)> {
+    if linker_mode == lpm_linker::LinkerMode::Hoisted {
+        return Some((
+            "flat".to_string(),
+            lpm_linker::v2::read_hoisted_v2_generation_id(project_dir),
+        ));
+    }
+    let virtual_store_mode =
+        crate::linker_config::resolve_effective_virtual_store_for_linker_from_bytes(
+            linker_mode,
+            crate::linker_config::current_virtual_store_override(),
+            pkg_content,
+            cfg,
+            project_dir,
+        )
+        .ok()?;
+    if virtual_store_mode == lpm_linker::VirtualStoreMode::Global {
+        let store_version = lpm_store::StoreVersion::from_env();
+        let lpm_root = lpm_common::LpmRoot::from_env().ok()?;
+        let links_root =
+            lpm_store::v2::StoreV2Paths::from_lpm_root_for_version(&lpm_root, store_version)
+                .links_root();
+        let id = links_root
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+            .then(|| store_version.to_string());
+        return Some(("global".to_string(), id));
+    }
+    Some(current_virtual_store_signature_with_strict(
+        project_dir,
+        member_strict,
+        cfg,
+    ))
+}
+
+fn virtual_store_current_for_project_with_linker_and_strict(
     install_hash: &str,
     project_dir: &Path,
+    linker_mode: lpm_linker::LinkerMode,
     member_strict: bool,
+    pkg_content: &str,
     cfg: &lpm_cli_config::GlobalConfig,
 ) -> bool {
     let Some(recorded) = install_hash
@@ -5762,8 +5812,15 @@ fn virtual_store_current_for_project_with_strict(
     let Some((recorded_rel, recorded_id)) = recorded.rsplit_once(':') else {
         return false;
     };
-    let (current_rel, current_id) =
-        current_virtual_store_signature_with_strict(project_dir, member_strict, cfg);
+    let Some((current_rel, current_id)) = current_virtual_store_signature_with_linker_and_strict(
+        project_dir,
+        linker_mode,
+        member_strict,
+        pkg_content,
+        cfg,
+    ) else {
+        return false;
+    };
     if recorded_rel != current_rel {
         return false;
     }
@@ -5773,9 +5830,10 @@ fn virtual_store_current_for_project_with_strict(
     }
 }
 
-/// Whether the recorded project-local virtual store location and generation ID
-/// in `install_hash` still match disk (catching deleted workspace root
-/// `node_modules` and member-first installs migrating to a shared root store).
+/// Whether the recorded virtual store location and generation ID in
+/// `install_hash` still match disk (catching deleted workspace root
+/// `node_modules`, member-first installs migrating to a shared root store,
+/// and `local` <-> `global` virtual store switches).
 pub(crate) fn virtual_store_current_for_project_with_config(
     install_hash: &str,
     project_dir: &Path,
@@ -5796,13 +5854,28 @@ pub(crate) fn virtual_store_current_for_project_with_config(
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     )
     .unwrap_or_default();
-    let member_strict = crate::linker_config::resolve_effective_strict_hoist_from_bytes(
+    let linker_mode = crate::linker_config::resolve_effective_linker_from_bytes(
+        crate::linker_config::current_linker_override(),
+        &pkg_content,
+        cfg,
+        project_dir,
+    )
+    .unwrap_or(lpm_linker::LinkerMode::Linked);
+    let member_strict = crate::linker_config::resolve_effective_strict_hoist_for_linker_from_bytes(
+        linker_mode,
         crate::linker_config::current_strict_hoist_override(),
         &pkg_content,
         cfg,
         project_dir,
     );
-    virtual_store_current_for_project_with_strict(install_hash, project_dir, member_strict, cfg)
+    virtual_store_current_for_project_with_linker_and_strict(
+        install_hash,
+        project_dir,
+        linker_mode,
+        member_strict,
+        &pkg_content,
+        cfg,
+    )
 }
 
 fn current_virtual_store_signature(
@@ -5828,7 +5901,16 @@ fn current_virtual_store_signature(
         &cfg,
         project_dir,
     );
-    current_virtual_store_signature_with_strict(project_dir, member_strict, &cfg)
+    current_virtual_store_signature_with_linker_and_strict(
+        project_dir,
+        linker_mode,
+        member_strict,
+        &pkg_content,
+        &cfg,
+    )
+    .unwrap_or_else(|| {
+        current_virtual_store_signature_with_strict(project_dir, member_strict, &cfg)
+    })
 }
 
 fn project_uses_other_virtual_store(project_dir: &Path, selected: lpm_store::StoreVersion) -> bool {
@@ -8475,6 +8557,8 @@ pub struct OmitInstallState {
     pub linker_override_base: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strict_hoist: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_store: Option<String>,
     #[serde(default)]
     pub store_version: String,
     #[serde(default)]
@@ -8550,6 +8634,16 @@ pub fn record_omit_install_state(
             project_dir,
         ),
     );
+    let virtual_store =
+        crate::linker_config::resolve_effective_virtual_store_for_linker_from_bytes(
+            linker_mode,
+            crate::linker_config::current_virtual_store_override(),
+            &pkg_content,
+            &global_cfg,
+            project_dir,
+        )
+        .ok()
+        .map(|mode| mode.as_str().to_string());
     let state = OmitInstallState {
         install_hash,
         omit_dev: omit_policy.dev,
@@ -8558,6 +8652,7 @@ pub fn record_omit_install_state(
         linker: linker_mode.as_str().to_string(),
         linker_override_base,
         strict_hoist,
+        virtual_store,
         store_version: store_version.to_string(),
         platform: current_platform_key(),
         resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode)

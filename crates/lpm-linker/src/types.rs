@@ -88,6 +88,52 @@ impl LinkerMode {
     }
 }
 
+/// Virtual store placement for `linked` and `isolated` linker modes.
+///
+/// - [`Local`] (default): project-local virtual store at `<project>/node_modules/.lpm/`
+///   (or shared `<workspace_root>/node_modules/.lpm/` for workspaces).
+/// - [`Global`]: machine-global virtual store at `<LPM_HOME>/store/v2/links/`
+///   (or `v3/links/`), sharing materialized link entries across projects.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum VirtualStoreMode {
+    #[default]
+    Local,
+    Global,
+}
+
+impl VirtualStoreMode {
+    /// Accepted canonical string values across every config surface.
+    pub const ACCEPTED_VALUES: &'static [&'static str] = &["local", "global"];
+
+    /// Parse a virtual store mode string from any non-CLI config surface
+    /// (`package.json`, `config.toml`, env).
+    pub fn parse_str(s: &str) -> Result<Self, String> {
+        match s {
+            "local" => Ok(Self::Local),
+            "global" => Ok(Self::Global),
+            other => Err(format!(
+                "unknown virtual store mode {other:?}. Accepted values: {accepted}.",
+                accepted = Self::ACCEPTED_VALUES
+                    .iter()
+                    .map(|v| format!("{v:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )),
+        }
+    }
+
+    /// Stable canonical string representation that round-trips through `parse_str`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Global => "global",
+        }
+    }
+}
+
 #[cfg(test)]
 mod linker_mode_tests {
     use super::LinkerMode;
@@ -144,6 +190,28 @@ mod linker_mode_tests {
             LinkerMode::Hoisted,
         ] {
             assert_eq!(LinkerMode::parse_str(mode.as_str()).unwrap(), mode);
+        }
+    }
+
+    #[test]
+    fn virtual_store_mode_parses_local_and_global_and_rejects_unknown() {
+        use super::VirtualStoreMode;
+
+        assert_eq!(VirtualStoreMode::default(), VirtualStoreMode::Local);
+        assert_eq!(
+            VirtualStoreMode::parse_str("local").unwrap(),
+            VirtualStoreMode::Local
+        );
+        assert_eq!(
+            VirtualStoreMode::parse_str("global").unwrap(),
+            VirtualStoreMode::Global
+        );
+        for mode in [VirtualStoreMode::Local, VirtualStoreMode::Global] {
+            assert_eq!(VirtualStoreMode::parse_str(mode.as_str()).unwrap(), mode);
+        }
+        for bad in ["shared", "GLOBAL", "Local", "", " global "] {
+            let err = VirtualStoreMode::parse_str(bad).unwrap_err();
+            assert!(err.contains("unknown virtual store mode"), "{bad:?}: {err}");
         }
     }
 }
