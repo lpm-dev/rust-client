@@ -1771,15 +1771,24 @@ pub(super) async fn refresh_missing_range(
         return Ok(info);
     }
     let is_direct = super::edge::is_direct_manifest_edge(edge, state);
+    let parent = (!is_direct && edge.parent != 0).then(|| {
+        let node = &state.nodes[edge.parent as usize];
+        (
+            &node.canonical,
+            &node.version,
+            state.edge_canonical_hops_for(edge),
+        )
+    });
     // A range the earlier document already answers keeps resolving against
     // it, so another edge's refresh never changes this edge's version, in
     // whichever order the edges arrive.
     if let Some(before) = refreshes.documents_before.get(&edge.canonical)
-        && range_resolves_against(before, edge, policy, is_direct)
+        && range_resolves_against_for_parent(before, edge, parent, policy, is_direct)
     {
         return Ok(Arc::clone(before));
     }
-    if !info.workspace_versions.is_empty() || range_resolves_against(&info, edge, policy, is_direct)
+    if !info.workspace_versions.is_empty()
+        || range_resolves_against_for_parent(&info, edge, parent, policy, is_direct)
     {
         return Ok(info);
     }
@@ -1822,9 +1831,10 @@ pub(super) async fn refresh_missing_range(
     // version (e.g. a lagging mirror listing), attempt a bounded exact-version
     // document fetch keyed by `(canonical, version)` so persistent failures on
     // one locked major never poison a different locked major of the same package.
-    if let Some(missing_ver) = super::version::missing_enforced_locked_version_for_direct_named(
+    if let Some(missing_ver) = super::version::missing_enforced_locked_version_for_edge(
         &edge.canonical,
         Some(&edge.local_name),
+        parent,
         &info,
         &edge.range,
         policy,
@@ -1880,9 +1890,24 @@ pub(super) async fn refresh_missing_range(
 /// lifetime. Likewise, an enforced locked version absent from `info` requires
 /// revalidation so stale cache or mirror listings cannot trigger a silent
 /// downgrade.
+#[cfg(test)]
 pub(super) fn range_resolves_against(
     info: &CachedPackageInfo,
     edge: &Edge,
+    policy: &ResolverPolicy,
+    is_direct: bool,
+) -> bool {
+    range_resolves_against_for_parent(info, edge, None, policy, is_direct)
+}
+
+fn range_resolves_against_for_parent(
+    info: &CachedPackageInfo,
+    edge: &Edge,
+    parent: Option<(
+        &CanonicalKey,
+        &NpmVersion,
+        &[crate::policy::EdgeCanonicalHop],
+    )>,
     policy: &ResolverPolicy,
     is_direct: bool,
 ) -> bool {
@@ -1893,9 +1918,10 @@ pub(super) fn range_resolves_against(
     {
         return true;
     }
-    if super::version::missing_enforced_locked_version_for_direct_named(
+    if super::version::missing_enforced_locked_version_for_edge(
         &edge.canonical,
         Some(&edge.local_name),
+        parent,
         info,
         &edge.range,
         policy,
@@ -1904,6 +1930,35 @@ pub(super) fn range_resolves_against(
     .is_some()
     {
         return false;
+    }
+    if !is_direct
+        && super::version::is_pure_dist_tag(&edge.range)
+        && let Some((parent_canonical, parent_version, prior_hops)) = parent
+        && policy.allows_transitive_tag_pin(parent_canonical, parent_version, &edge.local_name)
+        && !info.needs_release_time_metadata(&edge.canonical, policy)
+        && !info.needs_trust_metadata(&edge.canonical, policy)
+        && let Some(edge_pins) = policy.edge_pins_for_edge(
+            parent_canonical,
+            parent_version,
+            &edge.local_name,
+            prior_hops,
+            &edge.canonical,
+        )
+        && edge_pins.iter().any(|v| {
+            info.contains_version(v)
+                && !info.is_version_refused(v)
+                && (!policy.time_cutoff_applies_to_package(&edge.canonical)
+                    || matches!(
+                        release_age_status_for_version_unprofiled(&edge.canonical, info, v, policy),
+                        ReleaseTimeStatus::Allowed
+                    ))
+                && (info.trust_is_empty()
+                    || !policy.trust_policy_applies_to_package(&edge.canonical)
+                    || trust_downgrade_violation_unprofiled(&edge.canonical, info, v, policy)
+                        .is_none())
+        })
+    {
+        return true;
     }
     let tag_on_expired_document =
         info.expired_within_release_age_window && edge.range.dist_tag().is_some();
@@ -2676,7 +2731,7 @@ async fn fetch_full_metadata_for_policy(
         "Worker full metadata for {name} omitted policy fields; falling back to direct npm full metadata"
     );
     let direct_full = client
-        .refetch_npm_metadata_direct_full_for_resolver(name)
+        .refetch_npm_metadata_direct_full_for_resolver_anonymous(name)
         .await
         .map_err(|error| registry_fetch_error(canonical, error))?;
     Ok(parse_full_fetched_metadata_arc(

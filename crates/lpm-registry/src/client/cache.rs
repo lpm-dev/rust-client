@@ -1551,8 +1551,8 @@ impl RegistryClient {
 
         match route {
             crate::UpstreamRoute::NpmDirect => {
-                let cache_key =
-                    self.npm_direct_metadata_cache_key(name, PublicNpmAccess::ANONYMOUS);
+                let access = self.memoized_npm_access_for_package(name, PublicNpmAccess::ANONYMOUS);
+                let cache_key = self.npm_direct_metadata_cache_key(name, access);
                 Some(self.direct_metadata_memory_cache_key(&cache_key))
             }
             crate::UpstreamRoute::LpmWorker => {
@@ -1568,7 +1568,8 @@ impl RegistryClient {
             }
             crate::UpstreamRoute::Custom { target, auth } => {
                 if let Some(access) = self.public_npm_access(route) {
-                    let cache_key = self.npm_direct_metadata_cache_key(name, access);
+                    let effective = self.memoized_npm_access_for_package(name, access);
+                    let cache_key = self.npm_direct_metadata_cache_key(name, effective);
                     return Some(self.direct_metadata_memory_cache_key(&cache_key));
                 }
                 let package_url = format!("{}/{name}", target.base_url.trim_end_matches('/'));
@@ -1654,17 +1655,45 @@ impl RegistryClient {
             if let Some(metadata) = self.npm_metadata_memory_cache(name, route) {
                 return Some(metadata);
             }
-            let key = self.routed_metadata_storage_cache_key(name, route)?;
-            let (metadata, _) = self.read_metadata_cache_async(&key).await?;
-            if metadata.name != name
-                || metadata
-                    .versions
-                    .values()
-                    .any(|version| version.name != name)
+            let key = self
+                .routed_metadata_storage_cache_key_async(name, route)
+                .await?;
+            let read_valid = |metadata: PackageMetadata| -> Option<Arc<PackageMetadata>> {
+                if metadata.name != name
+                    || metadata
+                        .versions
+                        .values()
+                        .any(|version| version.name != name)
+                {
+                    return None;
+                }
+                Some(Arc::new(metadata))
+            };
+            if let Some((metadata, _)) = self.read_metadata_cache_async(&key).await
+                && let Some(valid) = read_valid(metadata)
             {
-                return None;
+                return Some(valid);
             }
-            Some(Arc::new(metadata))
+            // Mixed scopes can have public siblings cached under the anonymous
+            // namespace even when a private-scope marker exists.
+            let anon_key = match route {
+                crate::UpstreamRoute::NpmDirect => {
+                    Some(self.npm_direct_metadata_cache_key(name, PublicNpmAccess::ANONYMOUS))
+                }
+                crate::UpstreamRoute::Custom { target, auth }
+                    if auth.is_none() && self.is_npm_registry(&target.base_url) =>
+                {
+                    Some(self.npm_direct_metadata_cache_key(name, PublicNpmAccess::ANONYMOUS))
+                }
+                _ => None,
+            };
+            if let Some(anon_key) = anon_key
+                && anon_key != key
+                && let Some((metadata, _)) = self.read_metadata_cache_async(&anon_key).await
+            {
+                return read_valid(metadata);
+            }
+            None
         })
     }
 
@@ -1688,8 +1717,38 @@ impl RegistryClient {
                 crate::UpstreamRoute::NpmDirect => {
                     candidate_keys.push(self.npm_direct_full_metadata_cache_key(name));
                     candidate_keys.push(self.npm_direct_full_resolver_metadata_cache_key(name));
+                    if let Some(access) = self.cached_npm_fallback_access_for_package(name).await {
+                        candidate_keys.push(self.npm_access_cache_key(
+                            "npm-direct-full",
+                            name,
+                            access,
+                        ));
+                        candidate_keys.push(self.npm_access_cache_key(
+                            "npm-direct-full-resolver",
+                            name,
+                            access,
+                        ));
+                    }
                 }
                 crate::UpstreamRoute::Custom { target, auth } => {
+                    if auth.is_none() && self.is_npm_registry(&target.base_url) {
+                        candidate_keys.push(self.npm_direct_full_metadata_cache_key(name));
+                        candidate_keys.push(self.npm_direct_full_resolver_metadata_cache_key(name));
+                        if let Some(access) =
+                            self.cached_npm_fallback_access_for_package(name).await
+                        {
+                            candidate_keys.push(self.npm_access_cache_key(
+                                "npm-direct-full",
+                                name,
+                                access,
+                            ));
+                            candidate_keys.push(self.npm_access_cache_key(
+                                "npm-direct-full-resolver",
+                                name,
+                                access,
+                            ));
+                        }
+                    }
                     let base_url = target.base_url.trim_end_matches('/');
                     if let Ok(destination) = super::RequestDestination::parse(
                         &super::metadata::npm_packument_url(base_url, name),
@@ -1778,17 +1837,70 @@ impl RegistryClient {
         route: &'fut crate::UpstreamRoute,
     ) -> lpm_common::BoxFuture<'fut, Option<ReleaseTimeMetadata>> {
         Box::pin(async move {
-            let key = match route {
+            let mut candidate_keys: Vec<String> = Vec::with_capacity(2);
+            match route {
                 crate::UpstreamRoute::LpmWorker => {
-                    self.npm_worker_release_times_cache_key(name).ok()?
+                    if let Ok(key) = self.npm_worker_release_times_cache_key(name) {
+                        candidate_keys.push(key);
+                    }
                 }
-                crate::UpstreamRoute::NpmDirect => self.npm_direct_release_times_cache_key(name),
-                crate::UpstreamRoute::Custom { .. } => return None,
-            };
-            let (cached, _etag) = self
-                .read_metadata_cache_as_async::<ReleaseTimeMetadata>(&key)
-                .await?;
-            (cached.matches_package(name) && !cached.time.is_empty()).then_some(cached)
+                crate::UpstreamRoute::NpmDirect => {
+                    if let Some(access) = self.cached_npm_fallback_access_for_package(name).await {
+                        candidate_keys.push(self.npm_access_cache_key(
+                            "npm-direct-release-times",
+                            name,
+                            access,
+                        ));
+                    }
+                    candidate_keys.push(self.npm_direct_release_times_cache_key(name));
+                }
+                crate::UpstreamRoute::Custom { target, auth } => {
+                    let base_url = target.base_url.trim_end_matches('/');
+                    if let Ok(destination) = super::RequestDestination::parse(
+                        &super::metadata::npm_packument_url(base_url, name),
+                    ) {
+                        let url = destination.as_str();
+                        candidate_keys.push(format!(
+                            "npm-release-times:{}:{url}",
+                            super::principal_fingerprint(
+                                auth.as_deref(),
+                                self.http.identity_fp_for_destination(&destination)
+                            )
+                        ));
+                    }
+                    if self.is_npm_registry(&target.base_url) {
+                        if let Some(auth) = auth.as_deref() {
+                            candidate_keys.push(self.npm_access_cache_key(
+                                "npm-direct-release-times",
+                                name,
+                                PublicNpmAccess::with_auth(Some(auth)),
+                            ));
+                        } else {
+                            if let Some(access) =
+                                self.cached_npm_fallback_access_for_package(name).await
+                            {
+                                candidate_keys.push(self.npm_access_cache_key(
+                                    "npm-direct-release-times",
+                                    name,
+                                    access,
+                                ));
+                            }
+                            candidate_keys.push(self.npm_direct_release_times_cache_key(name));
+                        }
+                    }
+                }
+            }
+            for key in candidate_keys {
+                if let Some((cached, _etag)) = self
+                    .read_metadata_cache_as_async::<ReleaseTimeMetadata>(&key)
+                    .await
+                    && cached.matches_package(name)
+                    && !cached.time.is_empty()
+                {
+                    return Some(cached);
+                }
+            }
+            None
         })
     }
 
@@ -1822,7 +1934,9 @@ impl RegistryClient {
                     versions,
                 });
             }
-            let key = self.routed_metadata_storage_cache_key(name, route)?;
+            let key = self
+                .routed_metadata_storage_cache_key_async(name, route)
+                .await?;
             let (metadata, _) = self
                 .read_metadata_cache_as_async::<CachedPlatformMetadata>(&key)
                 .await?;
@@ -1856,7 +1970,9 @@ impl RegistryClient {
                     bundle_dependencies: version_meta.bundle_dependencies.clone(),
                 });
             }
-            let key = self.routed_metadata_storage_cache_key(name, route)?;
+            let key = self
+                .routed_metadata_storage_cache_key_async(name, route)
+                .await?;
             let (mut metadata, _) = self
                 .read_metadata_cache_as_async::<PartialManifestPackument>(&key)
                 .await?;
@@ -1908,7 +2024,9 @@ impl RegistryClient {
                 }
                 return Some(out);
             }
-            let key = self.routed_metadata_storage_cache_key(name, route)?;
+            let key = self
+                .routed_metadata_storage_cache_key_async(name, route)
+                .await?;
             let (mut metadata, _) = self
                 .read_metadata_cache_as_async::<PartialDepsPackument>(&key)
                 .await?;
@@ -1966,6 +2084,11 @@ impl RegistryClient {
         let route_mode = match route {
             crate::UpstreamRoute::LpmWorker => Some(crate::RouteMode::Proxy),
             crate::UpstreamRoute::NpmDirect => Some(crate::RouteMode::Direct),
+            crate::UpstreamRoute::Custom { target, .. }
+                if self.is_npm_registry(&target.base_url) =>
+            {
+                Some(crate::RouteMode::Direct)
+            }
             crate::UpstreamRoute::Custom { .. } => None,
         };
         if let Some(route_mode) = route_mode {
@@ -2066,6 +2189,47 @@ impl RegistryClient {
             .map(|key| hex::encode(Sha256::digest(key.as_bytes())))
     }
 
+    /// Async counterpart to [`Self::routed_cache_identity`] that resolves any
+    /// persisted private-scope fallback credential before deriving the principal
+    /// fingerprint, preventing private cache entries from landing under `:anon:`.
+    pub fn routed_cache_identity_async<'fut>(
+        &'fut self,
+        name: &'fut str,
+        route: &'fut crate::UpstreamRoute,
+    ) -> lpm_common::BoxFuture<'fut, Option<String>> {
+        Box::pin(async move {
+            use sha2::{Digest, Sha256};
+            self.routed_metadata_storage_cache_key_async(name, route)
+                .await
+                .map(|key| hex::encode(Sha256::digest(key.as_bytes())))
+        })
+    }
+
+    async fn routed_metadata_storage_cache_key_async(
+        &self,
+        name: &str,
+        route: &crate::UpstreamRoute,
+    ) -> Option<String> {
+        match route {
+            crate::UpstreamRoute::NpmDirect => {
+                let access = self
+                    .effective_npm_access_for_cached_read(name, PublicNpmAccess::ANONYMOUS)
+                    .await;
+                Some(self.npm_direct_metadata_cache_key(name, access))
+            }
+            crate::UpstreamRoute::Custom { .. } => {
+                if let Some(access) = self.public_npm_access(route) {
+                    let effective = self
+                        .effective_npm_access_for_cached_read(name, access)
+                        .await;
+                    return Some(self.npm_direct_metadata_cache_key(name, effective));
+                }
+                self.routed_metadata_storage_cache_key(name, route)
+            }
+            crate::UpstreamRoute::LpmWorker => self.routed_metadata_storage_cache_key(name, route),
+        }
+    }
+
     fn routed_metadata_storage_cache_key(
         &self,
         name: &str,
@@ -2073,7 +2237,8 @@ impl RegistryClient {
     ) -> Option<String> {
         match route {
             crate::UpstreamRoute::NpmDirect => {
-                Some(self.npm_direct_metadata_cache_key(name, PublicNpmAccess::ANONYMOUS))
+                let access = self.memoized_npm_access_for_package(name, PublicNpmAccess::ANONYMOUS);
+                Some(self.npm_direct_metadata_cache_key(name, access))
             }
             crate::UpstreamRoute::LpmWorker if name.starts_with("@lpm.dev/") => {
                 self.lpm_metadata_cache_key(name).ok()
@@ -2081,7 +2246,8 @@ impl RegistryClient {
             crate::UpstreamRoute::LpmWorker => self.npm_worker_metadata_cache_key(name).ok(),
             crate::UpstreamRoute::Custom { target, auth } => {
                 if let Some(access) = self.public_npm_access(route) {
-                    return Some(self.npm_direct_metadata_cache_key(name, access));
+                    let effective = self.memoized_npm_access_for_package(name, access);
+                    return Some(self.npm_direct_metadata_cache_key(name, effective));
                 }
                 let destination =
                     RequestDestination::parse(&format!("{}/{name}", target.base_url)).ok()?;
@@ -2342,19 +2508,37 @@ impl RegistryClient {
         tracing::debug!("invalidated metadata cache for {package_name}");
     }
 
-    fn invalidate_public_npm_metadata(&self, package_name: &str, access: PublicNpmAccess<'_>) {
-        let full_resolver_key = self.npm_direct_full_resolver_metadata_cache_key(package_name);
+    fn invalidate_public_npm_metadata_for_access(
+        &self,
+        package_name: &str,
+        access: PublicNpmAccess<'_>,
+    ) {
+        let full_resolver_key =
+            self.npm_access_cache_key("npm-direct-full-resolver", package_name, access);
         let full_resolver_memory_key = self.direct_metadata_memory_cache_key(&full_resolver_key);
         self.invalidate_metadata_memory_cache(&full_resolver_memory_key);
         for key in [
             self.npm_direct_metadata_cache_key(package_name, access),
             self.npm_preferred_metadata_cache_key(package_name, access),
             self.npm_latest_metadata_cache_key(package_name, access),
-            self.npm_direct_release_times_cache_key(package_name),
-            self.npm_direct_full_metadata_cache_key(package_name),
+            self.npm_access_cache_key("npm-direct-release-times", package_name, access),
+            self.npm_access_cache_key("npm-direct-full", package_name, access),
             full_resolver_key,
         ] {
             self.invalidate_metadata_cache_key(&key);
+        }
+    }
+
+    fn invalidate_public_npm_metadata(&self, package_name: &str, access: PublicNpmAccess<'_>) {
+        self.invalidate_public_npm_metadata_for_access(package_name, access);
+        if access.is_anonymous()
+            && package_name.starts_with('@')
+            && let Some(resolved) = self.initialized_npm_fallback_credential()
+        {
+            self.invalidate_public_npm_metadata_for_access(
+                package_name,
+                PublicNpmAccess::with_auth(Some(&resolved.auth)),
+            );
         }
     }
 
@@ -2370,6 +2554,19 @@ impl RegistryClient {
             self.npm_latest_metadata_cache_key(package_name, access),
         ] {
             self.invalidate_metadata_cache_key(&key);
+        }
+        if access.is_anonymous()
+            && package_name.starts_with('@')
+            && let Some(resolved) = self.initialized_npm_fallback_credential()
+        {
+            let fallback = PublicNpmAccess::with_auth(Some(&resolved.auth));
+            for key in [
+                self.npm_direct_version_metadata_cache_key(package_name, version, fallback),
+                self.npm_selected_history_cache_key(package_name, version, fallback),
+                self.npm_latest_metadata_cache_key(package_name, fallback),
+            ] {
+                self.invalidate_metadata_cache_key(&key);
+            }
         }
     }
 
@@ -2393,7 +2590,9 @@ impl RegistryClient {
                     package_name,
                     auth.as_deref(),
                 );
-                if let (Some(version), Some(access)) = (version, self.public_npm_access(route)) {
+                if let Some(access) = self.public_npm_access(route)
+                    && let Some(version) = version
+                {
                     self.invalidate_public_npm_version_metadata(package_name, version, access);
                 }
             }
@@ -2424,12 +2623,41 @@ impl RegistryClient {
         match route {
             crate::UpstreamRoute::Custom { target, auth } => {
                 if let Some(access) = self.public_npm_access(route) {
-                    keys.push(self.npm_direct_metadata_cache_key(package_name, access));
-                    keys.push(self.npm_preferred_metadata_cache_key(package_name, access));
-                    keys.push(self.npm_latest_metadata_cache_key(package_name, access));
-                    keys.push(self.npm_direct_release_times_cache_key(package_name));
-                    keys.push(self.npm_direct_full_metadata_cache_key(package_name));
-                    keys.push(self.npm_direct_full_resolver_metadata_cache_key(package_name));
+                    let mut accesses = vec![access];
+                    if access.is_anonymous()
+                        && package_name.starts_with('@')
+                        && let Some(resolved) = self.initialized_npm_fallback_credential()
+                    {
+                        accesses.push(PublicNpmAccess::with_auth(Some(&resolved.auth)));
+                    }
+                    for acc in accesses {
+                        keys.push(self.npm_direct_metadata_cache_key(package_name, acc));
+                        keys.push(self.npm_preferred_metadata_cache_key(package_name, acc));
+                        keys.push(self.npm_latest_metadata_cache_key(package_name, acc));
+                        keys.push(self.npm_access_cache_key(
+                            "npm-direct-release-times",
+                            package_name,
+                            acc,
+                        ));
+                        keys.push(self.npm_access_cache_key("npm-direct-full", package_name, acc));
+                        keys.push(self.npm_access_cache_key(
+                            "npm-direct-full-resolver",
+                            package_name,
+                            acc,
+                        ));
+                        if let Some(version) = version {
+                            keys.push(self.npm_direct_version_metadata_cache_key(
+                                package_name,
+                                version,
+                                acc,
+                            ));
+                            keys.push(self.npm_selected_history_cache_key(
+                                package_name,
+                                version,
+                                acc,
+                            ));
+                        }
+                    }
                     if let Some(custom_resolver_key) = self
                         .npm_custom_full_resolver_metadata_cache_key(
                             &target.base_url,
@@ -2438,18 +2666,6 @@ impl RegistryClient {
                         )
                     {
                         keys.push(custom_resolver_key);
-                    }
-                    if let Some(version) = version {
-                        keys.push(self.npm_direct_version_metadata_cache_key(
-                            package_name,
-                            version,
-                            access,
-                        ));
-                        keys.push(self.npm_selected_history_cache_key(
-                            package_name,
-                            version,
-                            access,
-                        ));
                     }
                 } else if let Ok(destination) =
                     RequestDestination::parse(&format!("{}/{package_name}", target.base_url))
@@ -2480,12 +2696,40 @@ impl RegistryClient {
                     }
                 } else {
                     let access = PublicNpmAccess::ANONYMOUS;
-                    keys.push(self.npm_direct_metadata_cache_key(package_name, access));
-                    keys.push(self.npm_preferred_metadata_cache_key(package_name, access));
-                    keys.push(self.npm_latest_metadata_cache_key(package_name, access));
-                    keys.push(self.npm_direct_release_times_cache_key(package_name));
-                    keys.push(self.npm_direct_full_metadata_cache_key(package_name));
-                    keys.push(self.npm_direct_full_resolver_metadata_cache_key(package_name));
+                    let mut accesses = vec![access];
+                    if package_name.starts_with('@')
+                        && let Some(resolved) = self.initialized_npm_fallback_credential()
+                    {
+                        accesses.push(PublicNpmAccess::with_auth(Some(&resolved.auth)));
+                    }
+                    for acc in accesses {
+                        keys.push(self.npm_direct_metadata_cache_key(package_name, acc));
+                        keys.push(self.npm_preferred_metadata_cache_key(package_name, acc));
+                        keys.push(self.npm_latest_metadata_cache_key(package_name, acc));
+                        keys.push(self.npm_access_cache_key(
+                            "npm-direct-release-times",
+                            package_name,
+                            acc,
+                        ));
+                        keys.push(self.npm_access_cache_key("npm-direct-full", package_name, acc));
+                        keys.push(self.npm_access_cache_key(
+                            "npm-direct-full-resolver",
+                            package_name,
+                            acc,
+                        ));
+                        if let Some(version) = version {
+                            keys.push(self.npm_direct_version_metadata_cache_key(
+                                package_name,
+                                version,
+                                acc,
+                            ));
+                            keys.push(self.npm_selected_history_cache_key(
+                                package_name,
+                                version,
+                                acc,
+                            ));
+                        }
+                    }
                     if let Ok(worker_key) = self.npm_worker_metadata_cache_key(package_name) {
                         keys.push(worker_key);
                     }
@@ -2493,18 +2737,6 @@ impl RegistryClient {
                         self.npm_worker_full_metadata_cache_key(package_name)
                     {
                         keys.push(worker_full_key);
-                    }
-                    if let Some(version) = version {
-                        keys.push(self.npm_direct_version_metadata_cache_key(
-                            package_name,
-                            version,
-                            access,
-                        ));
-                        keys.push(self.npm_selected_history_cache_key(
-                            package_name,
-                            version,
-                            access,
-                        ));
                     }
                 }
             }

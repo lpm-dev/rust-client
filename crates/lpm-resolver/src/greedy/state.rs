@@ -400,6 +400,15 @@ pub(super) struct ResolveState {
     /// `LocalVersion` that should resolve from `local_override_manifests`
     /// when present.
     pub(super) local_override_alias_edges: AHashSet<(NodeId, String)>,
+    /// Transitive edges redirected by an `npm:` alias override (either
+    /// unconditionally in `enqueue_children` or conditionally in `process_edge`),
+    /// indexed by parent node for O(1) membership checks.
+    pub(super) alias_override_edges: AHashMap<NodeId, AHashSet<String>>,
+    /// Exact sequence of pre-redirect canonical names (and optional natural
+    /// versions evaluated on conditional alias hops) actually traversed for
+    /// transitive edges redirected by manifest `npm:` aliases or alias overrides.
+    pub(super) edge_canonical_hops:
+        AHashMap<NodeId, AHashMap<String, Vec<crate::policy::EdgeCanonicalHop>>>,
     /// Count of optional deps skipped because no platform-compatible version
     /// satisfied the declared range. Surfaced in `ResolveResult.platform_skipped`
     /// for the install pipeline's `--json` output.
@@ -541,6 +550,52 @@ pub(super) struct ResolvedNodeBuilder {
 }
 
 impl ResolveState {
+    #[inline]
+    pub(super) fn is_alias_override_edge(&self, edge: &Edge) -> bool {
+        self.alias_override_edges
+            .get(&edge.parent)
+            .is_some_and(|names| names.contains(&edge.local_name))
+    }
+
+    #[inline]
+    pub(super) fn record_edge_canonical_hop(
+        &mut self,
+        parent: NodeId,
+        local_name: &str,
+        hop: CanonicalKey,
+        natural_version: Option<NpmVersion>,
+    ) {
+        let hop_entry = (hop, natural_version);
+        let hops = self
+            .edge_canonical_hops
+            .entry(parent)
+            .or_default()
+            .entry(local_name.to_owned())
+            .or_default();
+        if let Some(slot) = hops
+            .iter_mut()
+            .find(|(c, nat)| c == &hop_entry.0 && nat.is_none())
+        {
+            slot.1 = hop_entry.1;
+        } else if !hops.contains(&hop_entry) {
+            hops.push(hop_entry);
+        }
+    }
+
+    #[inline]
+    pub(super) fn edge_canonical_hops_for(
+        &self,
+        edge: &Edge,
+    ) -> &[crate::policy::EdgeCanonicalHop] {
+        if self.edge_canonical_hops.is_empty() {
+            return &[];
+        }
+        self.edge_canonical_hops
+            .get(&edge.parent)
+            .and_then(|names| names.get(&edge.local_name))
+            .map_or(&[], Vec::as_slice)
+    }
+
     #[cfg(test)]
     pub(super) fn new(root_deps: HashMap<String, String>, overrides: OverrideSet) -> Self {
         Self::new_with_options(root_deps, overrides, true)
@@ -606,6 +661,8 @@ impl ResolveState {
             children_enqueued: AHashSet::with_capacity(512),
             local_override_nodes: AHashSet::new(),
             local_override_alias_edges: AHashSet::new(),
+            alias_override_edges: AHashMap::new(),
+            edge_canonical_hops: AHashMap::new(),
             platform_skipped: 0,
             root_aliases: HashMap::new(),
             alias_redirect_counts: None,

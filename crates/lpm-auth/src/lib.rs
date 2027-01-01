@@ -980,6 +980,112 @@ pub fn clear_npm_token() -> Result<(), String> {
     clear_stored_token(NPM_REGISTRY_URL).map_err(|e| format!("failed to clear npm token: {e}"))
 }
 
+/// Where an automatic fallback npm install credential came from.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum NpmInstallFallbackSource {
+    /// The `NPM_TOKEN` environment variable.
+    EnvNpmToken,
+    /// Saved `lpm login --npm` credential in LPM's credential store.
+    StoredLogin,
+}
+
+impl NpmInstallFallbackSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EnvNpmToken => "env:NPM_TOKEN",
+            Self::StoredLogin => "stored",
+        }
+    }
+}
+
+/// Fallback npm credential for anonymous-first scoped installs against
+/// `https://registry.npmjs.org`. Never reads `.npmrc` (explicit `.npmrc`
+/// credentials stay inside `lpm-registry`'s layered parser with higher precedence).
+#[derive(Debug)]
+pub struct NpmInstallFallbackCredential {
+    token: SecretString,
+    source: NpmInstallFallbackSource,
+}
+
+impl NpmInstallFallbackCredential {
+    pub fn token(&self) -> &str {
+        self.token.expose_secret()
+    }
+
+    pub const fn source(&self) -> NpmInstallFallbackSource {
+        self.source
+    }
+}
+
+fn is_valid_http_bearer_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| (0x21..=0x7E).contains(&b))
+}
+
+fn allow_stored_npm_install_lookup() -> bool {
+    // Active file-backed auth storage never triggers interactive OS keychain prompts.
+    if use_file_auth_backend().unwrap_or(false) {
+        return true;
+    }
+    if std::env::var_os("CI").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+/// Resolve fallback npm credentials for scoped reads against `https://registry.npmjs.org`
+/// when `.npmrc` defines no auth for that registry.
+///
+/// Priority: non-empty valid `NPM_TOKEN` env var → saved `lpm login --npm` credential
+/// (skipped in CI or non-interactive runs unless file-backed storage is active, so an
+/// install never blocks on an OS keychain unlock prompt). If `NPM_TOKEN` is explicitly
+/// set to a non-empty invalid value, return `None` instead of silently switching to a
+/// different stored identity.
+pub fn resolve_npm_install_fallback_credential(
+    allow_stored_login: bool,
+) -> Option<NpmInstallFallbackCredential> {
+    resolve_npm_install_fallback_credential_with_env(true, allow_stored_login)
+}
+
+pub fn resolve_npm_install_fallback_credential_with_env(
+    allow_env_npm_token: bool,
+    allow_stored_login: bool,
+) -> Option<NpmInstallFallbackCredential> {
+    if allow_env_npm_token {
+        match std::env::var("NPM_TOKEN") {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    if is_valid_http_bearer_token(trimmed) {
+                        return Some(NpmInstallFallbackCredential {
+                            token: SecretString::from(trimmed.to_string()),
+                            source: NpmInstallFallbackSource::EnvNpmToken,
+                        });
+                    }
+                    return None;
+                }
+            }
+            Err(std::env::VarError::NotUnicode(_)) => return None,
+            Err(std::env::VarError::NotPresent) => {}
+        }
+    }
+
+    if allow_stored_login
+        && allow_stored_npm_install_lookup()
+        && let Some(raw) = get_stored_builtin_token(NPM_REGISTRY_URL)
+    {
+        let trimmed = raw.trim();
+        if is_valid_http_bearer_token(trimmed) {
+            return Some(NpmInstallFallbackCredential {
+                token: SecretString::from(trimmed.to_string()),
+                source: NpmInstallFallbackSource::StoredLogin,
+            });
+        }
+    }
+
+    None
+}
+
 // ─── Socket Token ──────────────────────────────────────────────────
 
 /// The key a Socket API token is stored under: not a URL, so no registry
@@ -7718,5 +7824,87 @@ mod tests {
             err.contains("allow-file-key-storage = true"),
             "expected managed policy refusal on macOS/Windows, got: {err}"
         );
+    }
+
+    #[test]
+    fn npm_install_fallback_credential_prefers_npm_token_over_stored_login_and_skips_blank_env() {
+        let home = tempfile::tempdir().unwrap();
+        let lpm_home = home.path().join(".lpm");
+        {
+            let _env = super::test_env::ScopedEnv::set([
+                ("HOME", home.path().as_os_str().to_os_string()),
+                ("USERPROFILE", home.path().as_os_str().to_os_string()),
+                ("LPM_HOME", lpm_home.clone().into_os_string()),
+                ("LPM_FORCE_FILE_AUTH", std::ffi::OsString::from("1")),
+                (
+                    "NPM_TOKEN",
+                    std::ffi::OsString::from("  npm_env_secret_1  "),
+                ),
+                ("CI", std::ffi::OsString::from("true")),
+            ]);
+            lpm_common::key_storage::invalidate_key_storage_cache();
+            set_npm_token("npm_stored_secret_2").unwrap();
+
+            let from_env = resolve_npm_install_fallback_credential(true).unwrap();
+            assert_eq!(from_env.token(), "npm_env_secret_1");
+            assert_eq!(from_env.source(), NpmInstallFallbackSource::EnvNpmToken);
+
+            // When env:NPM_TOKEN is skipped (e.g. bound exclusively to another registry host),
+            // stored `lpm login --npm` still resolves cleanly.
+            let skipped_env =
+                resolve_npm_install_fallback_credential_with_env(false, true).unwrap();
+            assert_eq!(skipped_env.token(), "npm_stored_secret_2");
+            assert_eq!(skipped_env.source(), NpmInstallFallbackSource::StoredLogin);
+        }
+
+        {
+            let _blank_env = super::test_env::ScopedEnv::set([
+                ("HOME", home.path().as_os_str().to_os_string()),
+                ("USERPROFILE", home.path().as_os_str().to_os_string()),
+                ("LPM_HOME", lpm_home.clone().into_os_string()),
+                ("LPM_FORCE_FILE_AUTH", std::ffi::OsString::from("1")),
+                ("NPM_TOKEN", std::ffi::OsString::from("   ")),
+                ("CI", std::ffi::OsString::from("true")),
+            ]);
+            lpm_common::key_storage::invalidate_key_storage_cache();
+            let from_stored = resolve_npm_install_fallback_credential(true).unwrap();
+            assert_eq!(from_stored.token(), "npm_stored_secret_2");
+            assert_eq!(from_stored.source(), NpmInstallFallbackSource::StoredLogin);
+            assert!(resolve_npm_install_fallback_credential(false).is_none());
+        }
+
+        {
+            let _invalid_env = super::test_env::ScopedEnv::set([
+                ("HOME", home.path().as_os_str().to_os_string()),
+                ("USERPROFILE", home.path().as_os_str().to_os_string()),
+                ("LPM_HOME", lpm_home.clone().into_os_string()),
+                ("LPM_FORCE_FILE_AUTH", std::ffi::OsString::from("1")),
+                ("NPM_TOKEN", std::ffi::OsString::from("bad\ntoken")),
+                ("CI", std::ffi::OsString::from("true")),
+            ]);
+            lpm_common::key_storage::invalidate_key_storage_cache();
+            assert!(
+                resolve_npm_install_fallback_credential(true).is_none(),
+                "malformed non-empty NPM_TOKEN must return None instead of switching to stored login"
+            );
+        }
+
+        // CI=true without file-backed auth storage disables stored login lookup so
+        // headless CI never prompts an OS keychain.
+        {
+            let _ci_non_file = super::test_env::ScopedEnv::set([
+                ("HOME", home.path().as_os_str().to_os_string()),
+                ("USERPROFILE", home.path().as_os_str().to_os_string()),
+                ("LPM_HOME", lpm_home.into_os_string()),
+                ("LPM_FORCE_FILE_AUTH", std::ffi::OsString::from("")),
+                ("LPM_KEY_STORAGE", std::ffi::OsString::from("keychain")),
+                ("CI", std::ffi::OsString::from("true")),
+            ]);
+            lpm_common::key_storage::invalidate_key_storage_cache();
+            assert!(
+                !allow_stored_npm_install_lookup(),
+                "CI=true with non-file storage must never trigger interactive keychain lookup"
+            );
+        }
     }
 }

@@ -360,28 +360,39 @@ pub type EdgePinMap = ahash::AHashMap<(CanonicalKey, NpmVersion, String), Vec<Np
 /// Per-edge target canonical name keyed by `(parent_canonical, parent_version, dep_local_name)`.
 pub type EdgePinTargetMap = ahash::AHashMap<(CanonicalKey, NpmVersion, String), CanonicalKey>;
 
+/// Target-qualified per-edge pins keyed by
+/// `(parent_canonical, parent_version, dep_local_name, target_canonical)`.
+pub type EdgePinTargetedMap =
+    ahash::AHashMap<(CanonicalKey, NpmVersion, String, CanonicalKey), Vec<NpmVersion>>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct EdgePinKey {
     parent: CanonicalKey,
     parent_version: NpmVersion,
     local_name: String,
+    target: CanonicalKey,
 }
 
 trait EdgePinLookup {
-    fn parts(&self) -> (&CanonicalKey, &NpmVersion, &str);
+    fn parts(&self) -> (&CanonicalKey, &NpmVersion, &str, &CanonicalKey);
 }
 
 impl EdgePinLookup for EdgePinKey {
     #[inline]
-    fn parts(&self) -> (&CanonicalKey, &NpmVersion, &str) {
-        (&self.parent, &self.parent_version, self.local_name.as_str())
+    fn parts(&self) -> (&CanonicalKey, &NpmVersion, &str, &CanonicalKey) {
+        (
+            &self.parent,
+            &self.parent_version,
+            self.local_name.as_str(),
+            &self.target,
+        )
     }
 }
 
-impl EdgePinLookup for (&CanonicalKey, &NpmVersion, &str) {
+impl EdgePinLookup for (&CanonicalKey, &NpmVersion, &str, &CanonicalKey) {
     #[inline]
-    fn parts(&self) -> (&CanonicalKey, &NpmVersion, &str) {
-        (self.0, self.1, self.2)
+    fn parts(&self) -> (&CanonicalKey, &NpmVersion, &str, &CanonicalKey) {
+        (self.0, self.1, self.2, self.3)
     }
 }
 
@@ -397,10 +408,11 @@ impl Eq for dyn EdgePinLookup + '_ {}
 impl std::hash::Hash for dyn EdgePinLookup + '_ {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        let (parent, parent_version, local_name) = self.parts();
+        let (parent, parent_version, local_name, target) = self.parts();
         parent.hash(state);
         parent_version.hash(state);
         local_name.hash(state);
+        target.hash(state);
     }
 }
 
@@ -411,16 +423,20 @@ impl<'a> std::borrow::Borrow<dyn EdgePinLookup + 'a> for EdgePinKey {
     }
 }
 
+/// A canonical package name traversed before reaching a transitive edge's
+/// final target, paired with the natural version evaluated at that hop when
+/// a conditional override was tested.
+pub type EdgeCanonicalHop = (CanonicalKey, Option<NpmVersion>);
+
 /// Pre-fingerprinted set of per-edge lockfile pins for `ResolverPolicy`.
 ///
-/// Stored as a single flat hash map with borrowed-key lookup so resolver edge
-/// queries perform one hash lookup with zero string allocations.
+/// Stored as a single flat hash map keyed by
+/// `(parent, parent_version, local_name, target)` with borrowed-key lookup so
+/// resolver edge queries perform one hash lookup with zero string allocations.
 #[derive(Debug, Clone)]
 pub struct EdgePinSet {
     pins: ahash::AHashMap<EdgePinKey, Vec<NpmVersion>>,
-    /// Optional target canonical name per edge (for filtering excluded staged
-    /// packages without rebuilding from the lockfile).
-    edge_targets: ahash::AHashMap<EdgePinKey, CanonicalKey>,
+    override_diff: Option<Arc<(crate::OverrideSet, crate::OverrideSet)>>,
     fingerprint: String,
 }
 
@@ -429,7 +445,36 @@ impl EdgePinSet {
         Self::with_targets(raw, ahash::AHashMap::new())
     }
 
-    fn fingerprint_pins(pins: &ahash::AHashMap<EdgePinKey, Vec<NpmVersion>>) -> String {
+    pub fn from_targeted(raw: EdgePinTargetedMap) -> Self {
+        let mut pins: ahash::AHashMap<EdgePinKey, Vec<NpmVersion>> =
+            ahash::AHashMap::with_capacity(raw.len());
+        for ((parent, parent_version, local_name, target), mut versions) in raw {
+            if versions.is_empty() {
+                continue;
+            }
+            versions.sort_unstable_by(|a, b| b.cmp(a));
+            versions.dedup();
+            let key = EdgePinKey {
+                parent,
+                parent_version,
+                local_name,
+                target,
+            };
+            pins.insert(key, versions);
+        }
+
+        let fingerprint = Self::fingerprint_pins(&pins, None);
+        Self {
+            pins,
+            override_diff: None,
+            fingerprint,
+        }
+    }
+
+    fn fingerprint_pins(
+        pins: &ahash::AHashMap<EdgePinKey, Vec<NpmVersion>>,
+        override_diff: Option<&(crate::OverrideSet, crate::OverrideSet)>,
+    ) -> String {
         use sha2::{Digest, Sha256};
 
         let mut entries: Vec<(&EdgePinKey, &[NpmVersion])> =
@@ -438,6 +483,7 @@ impl EdgePinSet {
             CanonicalKey::cmp_display(&a.parent, &b.parent)
                 .then_with(|| a.parent_version.cmp(&b.parent_version))
                 .then_with(|| a.local_name.cmp(&b.local_name))
+                .then_with(|| CanonicalKey::cmp_display(&a.target, &b.target))
         });
 
         let mut hasher = Sha256::new();
@@ -447,12 +493,20 @@ impl EdgePinSet {
             hasher.update(key.parent_version.to_string().as_bytes());
             hasher.update(b"->");
             hasher.update(key.local_name.as_bytes());
+            hasher.update(b"=>");
+            hasher.update(key.target.as_canonical_cow().as_bytes());
             hasher.update(b"=");
             for version in versions {
                 hasher.update(version.to_string().as_bytes());
                 hasher.update(b",");
             }
             hasher.update(b"\0");
+        }
+        if let Some((locked, current)) = override_diff {
+            hasher.update(b"override_diff:locked:");
+            locked.update_hash(&mut hasher);
+            hasher.update(b"override_diff:current:");
+            current.update_hash(&mut hasher);
         }
         let digest = hasher.finalize();
         let mut fingerprint = String::with_capacity(digest.len() * 2);
@@ -465,42 +519,23 @@ impl EdgePinSet {
 
     pub fn with_targets(
         raw: EdgePinMap,
-        targets: ahash::AHashMap<(CanonicalKey, NpmVersion, String), CanonicalKey>,
+        mut targets: ahash::AHashMap<(CanonicalKey, NpmVersion, String), CanonicalKey>,
     ) -> Self {
-        let mut pins: ahash::AHashMap<EdgePinKey, Vec<NpmVersion>> =
-            ahash::AHashMap::with_capacity(raw.len());
-        let mut edge_targets: ahash::AHashMap<EdgePinKey, CanonicalKey> =
-            ahash::AHashMap::with_capacity(targets.len());
-        for ((parent, parent_version, local_name), mut versions) in raw {
+        let mut targeted = EdgePinTargetedMap::with_capacity(raw.len());
+        for (triple, versions) in raw {
             if versions.is_empty() {
                 continue;
             }
-            versions.sort_unstable_by(|a, b| b.cmp(a));
-            versions.dedup();
-            let key = EdgePinKey {
-                parent,
-                parent_version,
-                local_name,
-            };
-            pins.insert(key, versions);
+            let target = targets
+                .remove(&triple)
+                .unwrap_or_else(|| CanonicalKey::from_dep_name(&triple.2));
+            let (parent, parent_version, local_name) = triple;
+            targeted
+                .entry((parent, parent_version, local_name, target))
+                .or_default()
+                .extend(versions);
         }
-        for ((parent, parent_version, local_name), target) in targets {
-            let key = EdgePinKey {
-                parent,
-                parent_version,
-                local_name,
-            };
-            if pins.contains_key(&key) {
-                edge_targets.insert(key, target);
-            }
-        }
-
-        let fingerprint = Self::fingerprint_pins(&pins);
-        Self {
-            pins,
-            edge_targets,
-            fingerprint,
-        }
+        Self::from_targeted(targeted)
     }
 
     /// Return a filtered copy omitting edges whose target package is in `excluded`.
@@ -512,29 +547,41 @@ impl EdgePinSet {
             return (!self.pins.is_empty()).then(|| self.clone());
         }
         let mut pins = ahash::AHashMap::with_capacity(self.pins.len());
-        let mut edge_targets = ahash::AHashMap::with_capacity(self.edge_targets.len());
         for (key, versions) in &self.pins {
-            let target_matches = self.edge_targets.get(key).map_or_else(
-                || excluded.contains(&CanonicalKey::from_dep_name(&key.local_name)),
-                |target| excluded.contains(target),
-            );
-            if target_matches {
+            if excluded.contains(&key.target) {
                 continue;
             }
             pins.insert(key.clone(), versions.clone());
-            if let Some(target) = self.edge_targets.get(key) {
-                edge_targets.insert(key.clone(), target.clone());
-            }
         }
         if pins.is_empty() {
             return None;
         }
-        let fingerprint = Self::fingerprint_pins(&pins);
+        let fingerprint = Self::fingerprint_pins(&pins, self.override_diff.as_deref());
         Some(Self {
             pins,
-            edge_targets,
+            override_diff: self.override_diff.clone(),
             fingerprint,
         })
+    }
+
+    /// Return a copy that suppresses pins for edges whose governing override
+    /// (resolved from the edge's declared pre-override canonical name) changed
+    /// between `locked_overrides` and `current_overrides`.
+    pub fn with_override_diff(
+        &self,
+        locked_overrides: &crate::OverrideSet,
+        current_overrides: &crate::OverrideSet,
+    ) -> Self {
+        if locked_overrides.is_empty() && current_overrides.is_empty() {
+            return self.clone();
+        }
+        let diff = Arc::new((locked_overrides.clone(), current_overrides.clone()));
+        let fingerprint = Self::fingerprint_pins(&self.pins, Some(diff.as_ref()));
+        Self {
+            pins: self.pins.clone(),
+            override_diff: Some(diff),
+            fingerprint,
+        }
     }
 
     #[inline]
@@ -549,7 +596,58 @@ impl EdgePinSet {
         parent_version: &NpmVersion,
         local_name: &str,
     ) -> Option<&[NpmVersion]> {
-        let lookup = (parent, parent_version, local_name);
+        let target = CanonicalKey::from_dep_name(local_name);
+        self.get_for_edge(parent, parent_version, local_name, &[], &target)
+    }
+
+    #[inline]
+    pub fn get_for_target(
+        &self,
+        parent: &CanonicalKey,
+        parent_version: &NpmVersion,
+        local_name: &str,
+        target: &CanonicalKey,
+    ) -> Option<&[NpmVersion]> {
+        self.get_for_edge(parent, parent_version, local_name, &[], target)
+    }
+
+    #[inline]
+    pub fn get_for_edge(
+        &self,
+        parent: &CanonicalKey,
+        parent_version: &NpmVersion,
+        local_name: &str,
+        prior_hops: &[EdgeCanonicalHop],
+        target: &CanonicalKey,
+    ) -> Option<&[NpmVersion]> {
+        if let Some(diff) = &self.override_diff {
+            let parent_name = parent.as_canonical_cow();
+            for (hop, natural_version) in prior_hops {
+                let hop_name = hop.as_canonical_cow();
+                if crate::OverrideSet::canonical_override_changed_between(
+                    &diff.0,
+                    &diff.1,
+                    hop_name.as_ref(),
+                    natural_version.as_ref(),
+                    parent_name.as_ref(),
+                    parent_version,
+                ) {
+                    return None;
+                }
+            }
+            let target_name = target.as_canonical_cow();
+            if crate::OverrideSet::canonical_override_changed_between(
+                &diff.0,
+                &diff.1,
+                target_name.as_ref(),
+                None,
+                parent_name.as_ref(),
+                parent_version,
+            ) {
+                return None;
+            }
+        }
+        let lookup = (parent, parent_version, local_name, target);
         self.pins
             .get(&lookup as &dyn EdgePinLookup)
             .map(Vec::as_slice)
@@ -1017,6 +1115,47 @@ impl ResolverPolicy {
         self.edge_preferred_versions
             .as_deref()
             .and_then(|set| set.get(parent, parent_version, local_name))
+    }
+
+    #[inline]
+    pub fn edge_pins_for_target(
+        &self,
+        parent: &CanonicalKey,
+        parent_version: &NpmVersion,
+        local_name: &str,
+        target: &CanonicalKey,
+    ) -> Option<&[NpmVersion]> {
+        self.edge_preferred_versions
+            .as_deref()
+            .and_then(|set| set.get_for_target(parent, parent_version, local_name, target))
+    }
+
+    #[inline]
+    pub fn edge_pins_for_edge(
+        &self,
+        parent: &CanonicalKey,
+        parent_version: &NpmVersion,
+        local_name: &str,
+        prior_hops: &[EdgeCanonicalHop],
+        target: &CanonicalKey,
+    ) -> Option<&[NpmVersion]> {
+        self.edge_preferred_versions.as_deref().and_then(|set| {
+            set.get_for_edge(parent, parent_version, local_name, prior_hops, target)
+        })
+    }
+
+    #[inline]
+    pub(crate) fn allows_transitive_tag_pin(
+        &self,
+        parent: &CanonicalKey,
+        parent_version: &NpmVersion,
+        local_name: &str,
+    ) -> bool {
+        self.enforces_locked_versions()
+            && !self
+                .package_extensions
+                .as_deref()
+                .is_some_and(|ext| ext.extends_dependency(parent, parent_version, local_name))
     }
 
     #[inline]

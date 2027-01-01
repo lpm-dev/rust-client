@@ -1811,6 +1811,59 @@ pub fn run_package_script_bounded(
     signals: &crate::execution::ExecutionSignals,
     capture: bool,
 ) -> Result<ScriptOutput, LpmError> {
+    run_package_script_bounded_with_env(
+        project_dir,
+        boundary,
+        script_name,
+        extra_args,
+        bin_hint,
+        signals,
+        capture,
+        &[],
+    )
+}
+
+/// Like [`run_package_script_bounded`], injecting `extra_env` into the spawned
+/// script process (and its pre/post hooks).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors run_package_script_bounded with explicit child environment overrides"
+)]
+pub fn run_package_script_bounded_with_env(
+    project_dir: &Path,
+    boundary: &Path,
+    script_name: &str,
+    extra_args: &[String],
+    bin_hint: &ManagedRuntimeHint,
+    signals: &crate::execution::ExecutionSignals,
+    capture: bool,
+    extra_env: &[(&str, &std::ffi::OsStr)],
+) -> Result<ScriptOutput, LpmError> {
+    run_package_script_bounded_with_env_and_stdin(
+        project_dir,
+        boundary,
+        script_name,
+        extra_args,
+        bin_hint,
+        signals,
+        capture,
+        false,
+        extra_env,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_package_script_bounded_with_env_and_stdin(
+    project_dir: &Path,
+    boundary: &Path,
+    script_name: &str,
+    extra_args: &[String],
+    bin_hint: &ManagedRuntimeHint,
+    signals: &crate::execution::ExecutionSignals,
+    capture: bool,
+    null_stdin: bool,
+    extra_env: &[(&str, &std::ffi::OsStr)],
+) -> Result<ScriptOutput, LpmError> {
     let mut capture_session = lpm_common::process_output::CaptureSession::default();
     let path = bin_path::build_path_with_bins_bounded(project_dir, boundary, bin_hint)?;
     run_script_with_output_at_path_bounded(
@@ -1823,11 +1876,20 @@ pub fn run_package_script_bounded(
         false,
         |spec, _| {
             let mut prepared = shell::prepare_shell_command(spec)?;
+            if capture || null_stdin {
+                prepared.command.stdin(std::process::Stdio::null());
+            }
+            for (key, value) in extra_env {
+                prepared.command.env(key, value);
+            }
             if capture {
                 signals.capture_in_session(&mut prepared.command, &mut capture_session)
             } else {
-                let status =
-                    signals.run_with_arg0(&mut prepared.command, prepared.arg0.as_deref())?;
+                let status = signals.run_with_arg0_and_stdin(
+                    &mut prepared.command,
+                    prepared.arg0.as_deref(),
+                    null_stdin,
+                )?;
                 Ok(shell::CapturedOutput {
                     status,
                     stdout: String::new(),
@@ -3195,6 +3257,42 @@ fn resolve_local_bin_path(project_dir: &Path, command_name: &str) -> Result<Path
 
     let bin_dirs = bin_path::find_bin_dirs(project_dir);
     resolve_local_bin_path_from_dirs(command_name, &bin_dirs)
+}
+
+/// Build a bounded project-local tool command (e.g. local Node `oxlint`)
+/// with bounded `node_modules/.bin` + managed runtime `PATH` and `NODE_PATH`
+/// handling, without loading `.env`, Vault secrets, broker sessions, or
+/// runtime `env_schema` validation.
+pub fn build_local_tool_command_bounded(
+    project_dir: &Path,
+    boundary: &Path,
+    command_name: &str,
+    extra_args: &[String],
+    bin_hint: &ManagedRuntimeHint,
+) -> Result<Command, LpmError> {
+    let bin_dirs = bin_path::find_bin_dirs_bounded(project_dir, boundary)?;
+    let bin_path = resolve_local_bin_path_from_dirs(command_name, &bin_dirs)?;
+    let path = bin_path::build_path_from_bin_dirs(project_dir, &bin_dirs, bin_hint)?;
+    let mut command = Command::new(&bin_path);
+    shell::strip_inherited_env_hooks(&mut command);
+    command.env_remove(dotenv::LPM_INJECTED_ENV_MANIFEST);
+    command
+        .args(extra_args)
+        .current_dir(project_dir)
+        .env("PATH", &path);
+    let preserve_inherited_node_path =
+        !lpm_common::child_env::inherited_env_is_stripped_with_policy(
+            "NODE_PATH",
+            shell::active_child_env_policy(),
+        );
+    let resolved_node_path = bin_path::resolve_child_node_path_for_command(
+        project_dir,
+        Some(boundary),
+        &[],
+        preserve_inherited_node_path,
+    );
+    resolved_node_path.apply_to_command(&mut command);
+    Ok(command)
 }
 
 /// Resolve a project-local executable without searching above the project or workspace boundary.

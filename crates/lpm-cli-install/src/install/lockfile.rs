@@ -990,6 +990,14 @@ fn select_lockfile_install_plan_inner(
             && lockfile.metadata.lockfile_version
                 < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
         {
+            if lockfile.metadata.resolved_with.as_deref()
+                == Some(lpm_migrate::MIGRATED_LOCKFILE_RESOLVER)
+            {
+                return Err(LpmError::Lockfile(format!(
+                    "Frozen lockfile mismatch\n  lockfile    v{} (unfinalized migration seed)\n  reason      this lockfile was converted by `lpm migrate` and has no exact package-instance graph yet\n  hint        run `lpm install --no-frozen-lockfile` once locally and commit the updated lpm.lock",
+                    lockfile.metadata.lockfile_version,
+                )));
+            }
             return Err(LpmError::Lockfile(format!(
                 "Frozen lockfile mismatch\n  lockfile    v{}\n  required    v{}\n  hint        this lockfile has no exact package-instance graph; run `lpm install` locally and commit the upgraded lpm.lock",
                 lockfile.metadata.lockfile_version,
@@ -3208,6 +3216,15 @@ pub(super) async fn run_offline_install_phase(
     if offline_lockfile.metadata.lockfile_version
         < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
     {
+        if offline_lockfile.metadata.resolved_with.as_deref()
+            == Some(lpm_migrate::MIGRATED_LOCKFILE_RESOLVER)
+        {
+            return Err(LpmError::Lockfile(format!(
+                "{} cannot replay this lockfile because it was converted by `lpm migrate` and isn't finalized yet. Run `lpm install --no-frozen-lockfile` online once and commit lpm.lock{}.",
+                offline_subject(),
+                then_retry_offline(),
+            )));
+        }
         return Err(LpmError::Lockfile(format!(
             "{} cannot safely replay lockfile v{} because it has no exact package-instance graph. Run `lpm install` online once to upgrade to v{}{}.",
             offline_subject(),

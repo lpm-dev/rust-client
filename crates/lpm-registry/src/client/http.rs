@@ -329,6 +329,27 @@ impl HttpClients {
         self.identity_fp_for_origin(&origin)
     }
 
+    /// Whether custom CA roots, `strict-ssl=false`, or per-origin TLS overrides
+    /// alter TLS verification for `url`. Fails closed on malformed URLs.
+    pub(super) fn has_custom_tls_for_url(&self, url: &str) -> bool {
+        if !self.tls_overrides.extra_roots.is_empty()
+            || !self.tls_overrides.additive_roots.is_empty()
+            || matches!(self.tls_overrides.strict_ssl.as_ref(), Some(setting) if !setting.value)
+        {
+            return true;
+        }
+        if self.tls_overrides.per_origin.is_empty() {
+            return false;
+        }
+        let Some(origin) = OriginKey::from_request_url(url) else {
+            return true;
+        };
+        self.tls_overrides
+            .per_origin
+            .get(&origin)
+            .is_some_and(|overrides| !overrides.is_empty())
+    }
+
     pub(super) fn identity_fp_for_destination(
         &self,
         destination: &RequestDestination,

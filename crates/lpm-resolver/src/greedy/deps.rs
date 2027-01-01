@@ -84,6 +84,16 @@ pub(super) fn enqueue_child_deps(
                 }
             }
 
+            let original_canonical = canonical.clone();
+            if original_canonical.as_canonical_cow().as_ref() != local_name {
+                state.record_edge_canonical_hop(
+                    parent_id,
+                    local_name,
+                    original_canonical.clone(),
+                    None,
+                );
+            }
+
             let range_str_owned: String;
             let range_str = if state.overrides.has_aliases() {
                 let child_name = canonical.as_canonical_cow();
@@ -104,6 +114,20 @@ pub(super) fn enqueue_child_deps(
                     )
                     .with_parent_version(Some(version));
                     state.overrides.record_hit(hit);
+                    let hops = state
+                        .edge_canonical_hops
+                        .entry(parent_id)
+                        .or_default()
+                        .entry(local_name.to_owned())
+                        .or_default();
+                    if !hops.iter().any(|(c, _)| c == &original_canonical) {
+                        hops.push((original_canonical, None));
+                    }
+                    state
+                        .alias_override_edges
+                        .entry(parent_id)
+                        .or_default()
+                        .insert(local_name.to_owned());
                     canonical = CanonicalKey::from_dep_name(alias_pkg);
                     range_str_owned = match alias_target.as_workspace_or_local_version() {
                         Some(ver) => {

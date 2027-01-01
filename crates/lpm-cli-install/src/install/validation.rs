@@ -65,6 +65,14 @@ pub(super) struct LockfileValidationInput<'a> {
     pub(super) json_output: bool,
 }
 
+pub(super) enum ChangedOverrides {
+    Diff {
+        locked: lpm_resolver::OverrideSet,
+        current: lpm_resolver::OverrideSet,
+    },
+    DropAll,
+}
+
 pub(super) struct LockfileValidationState {
     pub(super) current_patches: HashMap<String, PatchedDependencyEntry>,
     pub(super) allow_unused_patches: bool,
@@ -78,6 +86,7 @@ pub(super) struct LockfileValidationState {
     /// Whether `lpm.lock` was resolved with the current overrides; `None`
     /// when the lockfile holds no authoritative importer record.
     pub(super) overrides_match_lockfile: Option<bool>,
+    pub(super) changed_override_set: Option<ChangedOverrides>,
     pub(super) loaded_lockfile: Option<Arc<lpm_lockfile::Lockfile>>,
 }
 
@@ -1044,9 +1053,13 @@ pub(super) fn validate_install_lockfile_state(
         });
     let importer_snapshot_changed =
         fixed_point_needs_rewrite || locked_importer != Some(&current_importer_snapshot);
-    let overrides_match_lockfile = locked_importer
-        .filter(|locked| importer_snapshot_is_authoritative(locked))
+    let authoritative_locked_importer =
+        locked_importer.filter(|locked| importer_snapshot_is_authoritative(locked));
+    let overrides_match_lockfile = authoritative_locked_importer
         .map(|locked| importer_overrides_match(locked, &current_importer_snapshot));
+    let changed_override_set = authoritative_locked_importer
+        .filter(|locked| !importer_overrides_match(locked, &current_importer_snapshot))
+        .map(|locked| diff_changed_override_set(locked, &current_importer_snapshot));
     let prior_verified_provenance = lockfile_for_validation
         .as_ref()
         .map(|lockfile| lockfile.provenance.clone())
@@ -1062,8 +1075,37 @@ pub(super) fn validate_install_lockfile_state(
         workspace_root_provider_state_changed,
         importer_snapshot_changed,
         overrides_match_lockfile,
+        changed_override_set,
         loaded_lockfile: lockfile_for_validation,
     })
+}
+
+fn parse_importer_override_set(
+    snapshot: &lpm_lockfile::ImporterSnapshot,
+) -> Result<lpm_resolver::OverrideSet, lpm_resolver::OverrideError> {
+    let to_hash = |map: &BTreeMap<String, String>| -> HashMap<String, String> {
+        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
+    lpm_resolver::OverrideSet::parse_with_pnpm_overrides(
+        &to_hash(&snapshot.lpm_overrides),
+        &to_hash(&snapshot.overrides),
+        &to_hash(&snapshot.resolutions),
+        &to_hash(&snapshot.pnpm_overrides),
+    )
+}
+
+fn diff_changed_override_set(
+    locked: &lpm_lockfile::ImporterSnapshot,
+    current: &lpm_lockfile::ImporterSnapshot,
+) -> ChangedOverrides {
+    match (
+        parse_importer_override_set(locked),
+        parse_importer_override_set(current),
+    ) {
+        (Ok(locked), Ok(current)) => ChangedOverrides::Diff { locked, current },
+        // Fail closed when either override map fails to parse so stale pins never survive.
+        _ => ChangedOverrides::DropAll,
+    }
 }
 
 fn importer_overrides_match(
@@ -1133,6 +1175,15 @@ fn validate_frozen_importer_snapshot(
     allow_unused_patches: bool,
 ) -> Result<(), LpmError> {
     if lockfile.metadata.lockfile_version < MIN_FROZEN_LOCKFILE_VERSION {
+        if lockfile.metadata.resolved_with.as_deref()
+            == Some(lpm_migrate::MIGRATED_LOCKFILE_RESOLVER)
+        {
+            return Err(LpmError::Lockfile(format!(
+                "Frozen lockfile mismatch\n  lockfile    {} (v{}, unfinalized migration seed)\n  reason      this lockfile was converted by `lpm migrate` and has no exact package-instance graph yet\n  hint        run `lpm install --no-frozen-lockfile` once locally and commit the updated lpm.lock",
+                lockfile_path.display(),
+                lockfile.metadata.lockfile_version,
+            )));
+        }
         return Err(LpmError::Lockfile(format!(
             "Frozen lockfile mismatch\n  lockfile    {}\n  found       v{}\n  required    v{}\n  reason      lockfile has no exact package-instance graph\n  hint        run `lpm install` locally and commit lpm.lock before running a frozen install",
             lockfile_path.display(),
@@ -2298,5 +2349,30 @@ mod tests {
             "lpm ci mismatch hint must not recommend rejected --no-frozen-lockfile flag: {ci_hint}"
         );
         assert!(ci_hint.contains("lpm install"));
+    }
+
+    #[test]
+    fn frozen_validation_error_for_migrated_v12_lockfile_explains_migration_finalization() {
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION_WITH_STRUCTURED_PEERS;
+        lockfile.metadata.resolved_with = Some(lpm_migrate::MIGRATED_LOCKFILE_RESOLVER.to_string());
+        let err = validate_frozen_importer_snapshot(
+            Path::new("lpm.lock"),
+            &lockfile,
+            &lpm_lockfile::ImporterSnapshot::default(),
+            false,
+            None,
+            false,
+        )
+        .expect_err("migrated v12 lockfile must still be rejected by frozen validation");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("lpm migrate"),
+            "error must explain that the lockfile came from lpm migrate: {msg}"
+        );
+        assert!(
+            msg.contains("--no-frozen-lockfile"),
+            "error must give the exact finalization command: {msg}"
+        );
     }
 }

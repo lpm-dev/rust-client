@@ -17039,3 +17039,1248 @@ async fn aliased_own_peer_alongside_deferring_canonical_peer_synthesizes_once() 
         "aliased own peer rx-dom@18.3.1 must not be synthesized twice when canonical rx-dom defers"
     );
 }
+
+#[tokio::test]
+async fn transitive_pure_dist_tag_without_edge_pin_resolves_live_tag_instead_of_unrelated_locked_version()
+ {
+    let client = Arc::new(RegistryClient::new());
+    let cache: SharedCache = Arc::new(dashmap::DashMap::new());
+    cache.insert(
+        CanonicalKey::from_dep_name("@apollo/react-hooks"),
+        peer_test_manifest(&[("4.0.0", &[("@apollo/client", "latest")], &[])]),
+    );
+    cache.insert(
+        CanonicalKey::from_dep_name("@apollo/client"),
+        peer_test_manifest(&[("3.11.8", &[], &[]), ("4.3.12", &[], &[])]),
+    );
+
+    let locked = Arc::new(crate::PreferredVersionSet::new(AHashMap::from([(
+        CanonicalKey::from_dep_name("@apollo/client"),
+        vec![NpmVersion::parse("3.11.8").unwrap()],
+    )])));
+    let policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::clone(&locked))
+        .with_enforced_locked_versions(true)
+        .with_enforced_locked_versions_set(locked);
+
+    let roots = crate::RootDependencies::required(HashMap::from([(
+        "@apollo/react-hooks".to_string(),
+        "4.0.0".to_string(),
+    )]));
+
+    let result = resolve_greedy_fused_with_cache_options_and_policy_roots(
+        client,
+        roots,
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        cache,
+        true,
+        true,
+        policy,
+    )
+    .await
+    .expect("resolve unpinned transitive dist-tag");
+
+    let apollo_client = result
+        .packages
+        .iter()
+        .find(|p| p.package.canonical_name() == "@apollo/client")
+        .expect("@apollo/client must be resolved");
+    assert_eq!(
+        apollo_client.version.to_string(),
+        "4.3.12",
+        "unpinned transitive dist-tag must resolve live latest instead of inheriting an unrelated locked version"
+    );
+}
+
+#[tokio::test]
+async fn transitive_pure_dist_tag_keeps_parent_edge_pin_even_when_root_declares_newer_version() {
+    let client = Arc::new(RegistryClient::new());
+    let cache: SharedCache = Arc::new(dashmap::DashMap::new());
+    cache.insert(
+        CanonicalKey::from_dep_name("@apollo/react-hooks"),
+        peer_test_manifest(&[("4.0.0", &[("@apollo/client", "latest")], &[])]),
+    );
+    cache.insert(
+        CanonicalKey::from_dep_name("@apollo/client"),
+        peer_test_manifest(&[
+            ("3.11.8", &[], &[]),
+            ("4.0.0", &[], &[]),
+            ("4.3.12", &[], &[]),
+        ]),
+    );
+
+    let preferred = Arc::new(crate::PreferredVersionSet::new(AHashMap::from([(
+        CanonicalKey::from_dep_name("@apollo/client"),
+        vec![
+            NpmVersion::parse("4.3.12").unwrap(),
+            NpmVersion::parse("3.11.8").unwrap(),
+        ],
+    )])));
+    let edge_pins = Arc::new(crate::EdgePinSet::new(AHashMap::from([(
+        (
+            CanonicalKey::from_dep_name("@apollo/react-hooks"),
+            NpmVersion::parse("4.0.0").unwrap(),
+            "@apollo/client".to_string(),
+        ),
+        vec![NpmVersion::parse("3.11.8").unwrap()],
+    )])));
+    let policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::clone(&preferred))
+        .with_edge_preferred_versions(edge_pins)
+        .with_enforced_locked_versions(true)
+        .with_enforced_locked_versions_set(preferred);
+
+    let roots = crate::RootDependencies::required(HashMap::from([
+        ("@apollo/react-hooks".to_string(), "4.0.0".to_string()),
+        ("@apollo/client".to_string(), "^4.0.0".to_string()),
+    ]));
+
+    let result = resolve_greedy_fused_with_cache_options_and_policy_roots(
+        client,
+        roots,
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        cache,
+        true,
+        true,
+        policy,
+    )
+    .await
+    .expect("resolve transitive dist-tag with competing root dependency");
+
+    let hooks = result
+        .packages
+        .iter()
+        .find(|p| p.package.canonical_name() == "@apollo/react-hooks")
+        .expect("@apollo/react-hooks must be resolved");
+    assert!(
+        hooks
+            .dependencies
+            .iter()
+            .any(|(dep, ver)| dep == "@apollo/client" && ver == "3.11.8"),
+        "parent edge pin for transitive dist-tag must survive a competing root version; got {:?}",
+        hooks.dependencies
+    );
+}
+
+#[test]
+fn transitive_pure_dist_tag_fails_closed_when_enforced_edge_pin_is_missing() {
+    let canonical = CanonicalKey::from_dep_name("@apollo/client");
+    let parent_canonical = CanonicalKey::from_dep_name("@apollo/react-hooks");
+    let parent_version = NpmVersion::parse("4.0.0").unwrap();
+    let info = peer_test_manifest(&[("4.3.12", &[], &[])]);
+    let range = NpmRange::parse("latest").unwrap();
+
+    let missing_v = NpmVersion::parse("3.11.8").unwrap();
+    let locked = Arc::new(crate::PreferredVersionSet::new(AHashMap::from([(
+        canonical.clone(),
+        vec![missing_v.clone()],
+    )])));
+    let edge_pins = Arc::new(crate::EdgePinSet::new(AHashMap::from([(
+        (
+            parent_canonical.clone(),
+            parent_version.clone(),
+            "@apollo/client".to_string(),
+        ),
+        vec![missing_v.clone()],
+    )])));
+    let policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::clone(&locked))
+        .with_edge_preferred_versions(edge_pins)
+        .with_enforced_locked_versions(true)
+        .with_enforced_locked_versions_set(locked);
+
+    let pick = super::version::find_best_version_with_policy_for_parent_edge(
+        &canonical,
+        "@apollo/client",
+        Some((&parent_canonical, &parent_version, &[])),
+        &info,
+        &range,
+        &policy,
+        false,
+    );
+    assert!(
+        matches!(pick, super::version::VersionPick::MissingLockedVersion { version } if version == missing_v),
+        "missing enforced parent edge pin for transitive pure dist-tag must fail closed"
+    );
+}
+
+#[test]
+fn transitive_pure_dist_tag_moves_to_live_tag_when_locked_versions_not_enforced() {
+    let canonical = CanonicalKey::from_dep_name("@apollo/client");
+    let parent_canonical = CanonicalKey::from_dep_name("@apollo/react-hooks");
+    let parent_version = NpmVersion::parse("4.0.0").unwrap();
+    let info = peer_test_manifest(&[("3.11.8", &[], &[]), ("4.3.12", &[], &[])]);
+    let range = NpmRange::parse("latest").unwrap();
+
+    let locked = Arc::new(crate::PreferredVersionSet::new(AHashMap::from([(
+        canonical.clone(),
+        vec![NpmVersion::parse("3.11.8").unwrap()],
+    )])));
+    let policy = ResolverPolicy::default().with_preferred_versions(locked);
+
+    let pick = super::version::find_best_version_with_policy_for_parent_edge(
+        &canonical,
+        "@apollo/client",
+        Some((&parent_canonical, &parent_version, &[])),
+        &info,
+        &range,
+        &policy,
+        false,
+    );
+    assert!(
+        matches!(pick, super::version::VersionPick::Picked(v) if v.to_string() == "4.3.12"),
+        "when locked versions are not enforced (--update), transitive dist-tag must move to latest"
+    );
+}
+
+#[test]
+fn direct_unpinned_pure_dist_tag_does_not_inherit_unrelated_preferred_version() {
+    let canonical = CanonicalKey::from_dep_name("@apollo/client");
+    let info = peer_test_manifest(&[("3.11.8", &[], &[]), ("4.3.12", &[], &[])]);
+    let range = NpmRange::parse("latest").unwrap();
+
+    let locked = Arc::new(crate::PreferredVersionSet::new(AHashMap::from([(
+        canonical.clone(),
+        vec![NpmVersion::parse("3.11.8").unwrap()],
+    )])));
+    let policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::clone(&locked))
+        .with_enforced_locked_versions(true)
+        .with_enforced_locked_versions_set(locked);
+
+    let pick = super::version::find_best_version_with_policy_for_direct_edge(
+        &canonical,
+        "@apollo/client",
+        &info,
+        &range,
+        &policy,
+        true,
+    );
+    assert!(
+        matches!(pick, super::version::VersionPick::Picked(v) if v.to_string() == "4.3.12"),
+        "newly added direct pure dist-tag without a direct pin must resolve live latest"
+    );
+}
+
+#[test]
+fn transitive_tag_pin_ignores_edge_when_alias_override_changes_target_canonical_name() {
+    let old_canonical = CanonicalKey::from_dep_name("foo");
+    let new_canonical = CanonicalKey::from_dep_name("bar");
+    let parent_canonical = CanonicalKey::from_dep_name("parent");
+    let parent_version = NpmVersion::parse("1.0.0").unwrap();
+    let info = peer_test_manifest(&[("1.0.0", &[], &[]), ("2.0.0", &[], &[])]);
+    let range = NpmRange::parse("latest").unwrap();
+
+    let old_v = NpmVersion::parse("1.0.0").unwrap();
+    let locked = Arc::new(crate::PreferredVersionSet::new(AHashMap::from([(
+        old_canonical.clone(),
+        vec![old_v.clone()],
+    )])));
+    let edge_pins = Arc::new(crate::EdgePinSet::with_targets(
+        AHashMap::from([(
+            (
+                parent_canonical.clone(),
+                parent_version.clone(),
+                "foo".to_string(),
+            ),
+            vec![old_v],
+        )]),
+        AHashMap::from([(
+            (
+                parent_canonical.clone(),
+                parent_version.clone(),
+                "foo".to_string(),
+            ),
+            old_canonical,
+        )]),
+    ));
+    let policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::clone(&locked))
+        .with_edge_preferred_versions(edge_pins)
+        .with_enforced_locked_versions(true)
+        .with_enforced_locked_versions_set(locked);
+
+    let pick = super::version::find_best_version_with_policy_for_parent_edge(
+        &new_canonical,
+        "foo",
+        Some((&parent_canonical, &parent_version, &[])),
+        &info,
+        &range,
+        &policy,
+        false,
+    );
+    assert!(
+        matches!(pick, super::version::VersionPick::Picked(v) if v.to_string() == "2.0.0"),
+        "transitive tag pin targeting `foo` must not apply after alias override switches canonical target to `bar`"
+    );
+}
+
+#[test]
+fn transitive_tag_pin_is_skipped_when_package_extensions_extends_that_edge() {
+    let canonical = CanonicalKey::from_dep_name("dep");
+    let parent_canonical = CanonicalKey::from_dep_name("parent");
+    let parent_version = NpmVersion::parse("1.0.0").unwrap();
+    let info = peer_test_manifest(&[("1.0.0", &[], &[]), ("2.0.0", &[], &[])]);
+    let range = NpmRange::parse("latest").unwrap();
+
+    let locked_v = NpmVersion::parse("1.0.0").unwrap();
+    let locked = Arc::new(crate::PreferredVersionSet::new(AHashMap::from([(
+        canonical.clone(),
+        vec![locked_v.clone()],
+    )])));
+    let edge_pins = Arc::new(crate::EdgePinSet::new(AHashMap::from([(
+        (
+            parent_canonical.clone(),
+            parent_version.clone(),
+            "dep".to_string(),
+        ),
+        vec![locked_v],
+    )])));
+    let extensions = Arc::new(
+        crate::PackageExtensionSet::compile(&std::collections::BTreeMap::from([(
+            "parent@1.0.0".to_string(),
+            crate::PackageExtensionInput {
+                dependencies: std::collections::BTreeMap::from([(
+                    "dep".to_string(),
+                    "latest".to_string(),
+                )]),
+                ..Default::default()
+            },
+        )]))
+        .unwrap(),
+    );
+    let policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::clone(&locked))
+        .with_edge_preferred_versions(edge_pins)
+        .with_package_extensions(extensions)
+        .with_enforced_locked_versions(true)
+        .with_enforced_locked_versions_set(locked);
+
+    let pick = super::version::find_best_version_with_policy_for_parent_edge(
+        &canonical,
+        "dep",
+        Some((&parent_canonical, &parent_version, &[])),
+        &info,
+        &range,
+        &policy,
+        false,
+    );
+    assert!(
+        matches!(pick, super::version::VersionPick::Picked(v) if v.to_string() == "2.0.0"),
+        "packageExtensions changing a transitive dependency to `latest` must not stay pinned to an older locked version"
+    );
+}
+
+#[test]
+fn missing_enforced_locked_version_for_edge_reports_missing_transitive_tag_pin_for_exact_recovery()
+{
+    let canonical = CanonicalKey::from_dep_name("lagging");
+    let parent_canonical = CanonicalKey::from_dep_name("parent");
+    let parent_version = NpmVersion::parse("1.0.0").unwrap();
+    let info = peer_test_manifest(&[("2.0.0", &[], &[])]);
+    let range = NpmRange::parse("latest").unwrap();
+
+    let locked_v = NpmVersion::parse("1.2.0").unwrap();
+    let locked = Arc::new(crate::PreferredVersionSet::new(AHashMap::from([(
+        canonical.clone(),
+        vec![locked_v.clone()],
+    )])));
+    let edge_pins = Arc::new(crate::EdgePinSet::new(AHashMap::from([(
+        (
+            parent_canonical.clone(),
+            parent_version.clone(),
+            "lagging".to_string(),
+        ),
+        vec![locked_v.clone()],
+    )])));
+    let policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::clone(&locked))
+        .with_edge_preferred_versions(edge_pins)
+        .with_enforced_locked_versions(true)
+        .with_enforced_locked_versions_set(locked);
+
+    let missing = super::version::missing_enforced_locked_version_for_edge(
+        &canonical,
+        Some("lagging"),
+        Some((&parent_canonical, &parent_version, &[])),
+        &info,
+        &range,
+        &policy,
+        false,
+    );
+    assert_eq!(
+        missing,
+        Some(&locked_v),
+        "exact-version recovery must see missing enforced transitive dist-tag pin"
+    );
+}
+
+#[test]
+fn edge_pin_set_separates_distinct_alias_targets_and_hashes_target_in_fingerprint() {
+    let parent = CanonicalKey::from_dep_name("host");
+    let parent_v = NpmVersion::parse("1.0.0").unwrap();
+    let target_a = CanonicalKey::from_dep_name("target-a");
+    let target_b = CanonicalKey::from_dep_name("target-b");
+    let v1 = NpmVersion::parse("1.0.0").unwrap();
+    let v2 = NpmVersion::parse("2.0.0").unwrap();
+
+    let combined = crate::EdgePinSet::from_targeted(AHashMap::from([
+        (
+            (
+                parent.clone(),
+                parent_v.clone(),
+                "dep".to_string(),
+                target_a.clone(),
+            ),
+            vec![v1.clone()],
+        ),
+        (
+            (
+                parent.clone(),
+                parent_v.clone(),
+                "dep".to_string(),
+                target_b.clone(),
+            ),
+            vec![v2.clone()],
+        ),
+    ]));
+    assert_eq!(
+        combined.get_for_target(&parent, &parent_v, "dep", &target_a),
+        Some(&[v1.clone()][..])
+    );
+    assert_eq!(
+        combined.get_for_target(&parent, &parent_v, "dep", &target_b),
+        Some(&[v2][..])
+    );
+
+    let only_a = crate::EdgePinSet::from_targeted(AHashMap::from([(
+        (
+            parent.clone(),
+            parent_v.clone(),
+            "dep".to_string(),
+            target_a,
+        ),
+        vec![v1.clone()],
+    )]));
+    let only_b = crate::EdgePinSet::from_targeted(AHashMap::from([(
+        (parent, parent_v, "dep".to_string(), target_b),
+        vec![v1],
+    )]));
+    assert_ne!(
+        only_a.fingerprint(),
+        only_b.fingerprint(),
+        "EdgePinSet fingerprint must incorporate the canonical target name"
+    );
+}
+
+#[test]
+fn alias_override_changing_to_dist_tag_does_not_stay_pinned_or_reuse_stale_root() {
+    let parent_c = CanonicalKey::from_dep_name("parent");
+    let parent_v = NpmVersion::parse("1.0.0").unwrap();
+    let bar_c = CanonicalKey::from_dep_name("bar");
+    let bar_v1 = NpmVersion::parse("1.0.0").unwrap();
+
+    let mut manifests = AHashMap::new();
+    manifests.insert(
+        parent_c.clone(),
+        Arc::new(peer_test_manifest(&[("1.0.0", &[("foo", "^1.0.0")], &[])])),
+    );
+    manifests.insert(
+        CanonicalKey::from_dep_name("foo"),
+        Arc::new(peer_test_manifest(&[("1.0.0", &[], &[])])),
+    );
+    manifests.insert(
+        bar_c.clone(),
+        Arc::new(peer_test_manifest(&[
+            ("1.0.0", &[], &[]),
+            ("2.0.0", &[], &[]),
+        ])),
+    );
+
+    let locked = Arc::new(crate::PreferredVersionSet::new(AHashMap::from([(
+        bar_c.clone(),
+        vec![bar_v1.clone()],
+    )])));
+    let raw_edge_pins = crate::EdgePinSet::from_targeted(AHashMap::from([(
+        (parent_c.clone(), parent_v, "foo".to_string(), bar_c.clone()),
+        vec![bar_v1],
+    )]));
+    let locked_overrides = crate::OverrideSet::parse(
+        &HashMap::from([("parent>foo".to_string(), "npm:bar@^1.0.0".to_string())]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let mut overrides_map = HashMap::new();
+    overrides_map.insert("parent>foo".to_string(), "npm:bar@latest".to_string());
+    let overrides =
+        crate::OverrideSet::parse(&overrides_map, &HashMap::new(), &HashMap::new()).unwrap();
+    let policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::clone(&locked))
+        .with_enforced_locked_versions(true)
+        .with_enforced_locked_versions_set(locked)
+        .with_edge_preferred_versions(Arc::new(
+            raw_edge_pins.with_override_diff(&locked_overrides, &overrides),
+        ));
+
+    // Competing direct `bar@1.0.0` at root must not hijack the redirected `parent>foo` edge.
+    let mut root_deps = HashMap::new();
+    root_deps.insert("bar".to_string(), "1.0.0".to_string());
+    root_deps.insert("parent".to_string(), "1.0.0".to_string());
+    let mut state = ResolveState::new_with_options_and_policy(root_deps, overrides, false, policy);
+    state.seed_root_edges().unwrap();
+    while let Some(edge) = state.task_queue.pop_front() {
+        let info = Arc::clone(manifests.get(&edge.canonical).unwrap());
+        super::edge::process_edge(&edge, &info, &mut state).unwrap();
+    }
+
+    let parent_id = state.resolved.get(&parent_c).unwrap()[0].1;
+    let foo_child_id = state.nodes[parent_id as usize]
+        .children
+        .iter()
+        .find(|(name, _)| name == "foo")
+        .map(|(_, id)| *id)
+        .expect("parent must have a resolved `foo` child edge");
+    let foo_child = &state.nodes[foo_child_id as usize];
+    assert_eq!(foo_child.canonical, bar_c);
+    assert_eq!(
+        foo_child.version.to_string(),
+        "2.0.0",
+        "changed alias override to `npm:bar@latest` must resolve live `latest` instead of sticking to locked or root `bar@1.0.0`"
+    );
+}
+
+#[test]
+fn per_entry_override_diff_drops_removed_and_changed_pins_while_keeping_unchanged_alias_and_semver_root_reuse()
+ {
+    let parent_c = CanonicalKey::from_dep_name("parent");
+    let other_parent_c = CanonicalKey::from_dep_name("other");
+    let parent_v = NpmVersion::parse("1.0.0").unwrap();
+    let foo_c = CanonicalKey::from_dep_name("foo");
+    let bar_c = CanonicalKey::from_dep_name("bar");
+    let baz_c = CanonicalKey::from_dep_name("baz");
+    let qux_c = CanonicalKey::from_dep_name("qux");
+    let v1 = NpmVersion::parse("1.0.0").unwrap();
+    let v125 = NpmVersion::parse("1.2.5").unwrap();
+    let v15 = NpmVersion::parse("1.5.0").unwrap();
+    let v16 = NpmVersion::parse("1.6.0").unwrap();
+
+    // 1. Selector precedence + removed override + aliased dep (`local: npm:foo`) + chained alias (`chain -> bar -> baz`).
+    let pins = crate::EdgePinSet::from_targeted(AHashMap::from([
+        (
+            (
+                parent_c.clone(),
+                parent_v.clone(),
+                "removed".to_string(),
+                foo_c.clone(),
+            ),
+            vec![v1.clone()],
+        ),
+        (
+            (
+                parent_c.clone(),
+                parent_v.clone(),
+                "kept".to_string(),
+                qux_c.clone(),
+            ),
+            vec![v15.clone()],
+        ),
+        (
+            (
+                other_parent_c.clone(),
+                parent_v.clone(),
+                "kept".to_string(),
+                foo_c.clone(),
+            ),
+            vec![v1.clone()],
+        ),
+        (
+            (
+                parent_c.clone(),
+                parent_v.clone(),
+                "local".to_string(),
+                bar_c.clone(),
+            ),
+            vec![v1.clone()],
+        ),
+        (
+            (
+                parent_c.clone(),
+                parent_v.clone(),
+                "chain".to_string(),
+                baz_c.clone(),
+            ),
+            vec![v1.clone()],
+        ),
+        (
+            (
+                other_parent_c.clone(),
+                parent_v.clone(),
+                "bar".to_string(),
+                bar_c.clone(),
+            ),
+            vec![v1],
+        ),
+    ]));
+    let locked_overrides = crate::OverrideSet::parse(
+        &HashMap::from([
+            ("parent>removed".to_string(), "1.0.0".to_string()),
+            ("kept".to_string(), "1.0.0".to_string()),
+            ("parent>kept".to_string(), "npm:qux@latest".to_string()),
+            ("parent>foo".to_string(), "npm:bar@1.0.0".to_string()),
+            ("chain".to_string(), "npm:bar@^1.0.0".to_string()),
+            ("bar".to_string(), "npm:baz@^1.0.0".to_string()),
+        ]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let current_overrides = crate::OverrideSet::parse(
+        &HashMap::from([
+            ("kept".to_string(), "2.0.0".to_string()),
+            ("parent>kept".to_string(), "npm:qux@latest".to_string()),
+            ("parent>foo".to_string(), "npm:bar@latest".to_string()),
+            ("chain".to_string(), "npm:bar@^1.0.0".to_string()),
+            ("bar".to_string(), "npm:baz@latest".to_string()),
+        ]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let diffed = pins.with_override_diff(&locked_overrides, &current_overrides);
+    assert_ne!(
+        pins.fingerprint(),
+        diffed.fingerprint(),
+        "attaching an override diff must update the EdgePinSet fingerprint"
+    );
+    let removed_c = CanonicalKey::from_dep_name("removed");
+    let kept_c = CanonicalKey::from_dep_name("kept");
+    let chain_c = CanonicalKey::from_dep_name("chain");
+    assert!(
+        diffed
+            .get_for_edge(
+                &parent_c,
+                &parent_v,
+                "removed",
+                &[(removed_c, None)],
+                &foo_c
+            )
+            .is_none(),
+        "removed override edge pin must be invalidated"
+    );
+    assert_eq!(
+        diffed.get_for_edge(
+            &parent_c,
+            &parent_v,
+            "kept",
+            &[(kept_c.clone(), None)],
+            &qux_c
+        ),
+        Some(&[v15][..]),
+        "unchanged higher-priority `parent>kept` override must survive editing bare `kept`"
+    );
+    assert!(
+        diffed
+            .get_for_edge(
+                &other_parent_c,
+                &parent_v,
+                "kept",
+                &[(kept_c, None)],
+                &foo_c
+            )
+            .is_none(),
+        "edge governed by edited bare `kept` must be invalidated"
+    );
+    assert!(
+        diffed
+            .get_for_edge(
+                &parent_c,
+                &parent_v,
+                "local",
+                &[(foo_c.clone(), None)],
+                &bar_c
+            )
+            .is_none(),
+        "aliased manifest dep (`local: npm:foo`) must drop pin when `parent>foo -> npm:bar` changes"
+    );
+    assert!(
+        diffed
+            .get_for_edge(
+                &parent_c,
+                &parent_v,
+                "chain",
+                &[(chain_c, None), (bar_c.clone(), None)],
+                &baz_c
+            )
+            .is_none(),
+        "chained alias (`chain -> bar -> baz`) must drop pin when `bar -> npm:baz` changes"
+    );
+
+    // 1b. Ordinary unaliased `other -> bar` pin must survive adding/changing/removing `foo -> npm:bar`.
+    let plain_bar_pins = crate::EdgePinSet::from_targeted(AHashMap::from([(
+        (
+            other_parent_c.clone(),
+            parent_v.clone(),
+            "bar".to_string(),
+            bar_c.clone(),
+        ),
+        vec![v125.clone()],
+    )]));
+    let empty_ov =
+        crate::OverrideSet::parse(&HashMap::new(), &HashMap::new(), &HashMap::new()).unwrap();
+    let alias_to_bar = crate::OverrideSet::parse(
+        &HashMap::from([("foo".to_string(), "npm:bar@latest".to_string())]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let alias_to_bar_v1 = crate::OverrideSet::parse(
+        &HashMap::from([("foo".to_string(), "npm:bar@1.0.0".to_string())]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    for (before, after) in [
+        (&empty_ov, &alias_to_bar),
+        (&alias_to_bar_v1, &alias_to_bar),
+        (&alias_to_bar, &empty_ov),
+    ] {
+        assert_eq!(
+            plain_bar_pins
+                .with_override_diff(before, after)
+                .get_for_edge(&other_parent_c, &parent_v, "bar", &[], &bar_c)
+                .map(|s| s.to_vec()),
+            Some(vec![v125.clone()]),
+            "ordinary `other -> bar` pin must survive adding, editing, or removing unrelated alias `foo -> npm:bar`"
+        );
+    }
+
+    // 1c. Swapping conditional rules across source tiers (`lpm.overrides` vs `overrides`) changes winner.
+    let swapped_locked = crate::OverrideSet::parse(
+        &HashMap::from([("foo@^1.0.0".to_string(), "npm:bar@1.0.0".to_string())]),
+        &HashMap::from([("foo@1.2.3".to_string(), "npm:bar@latest".to_string())]),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let swapped_current = crate::OverrideSet::parse(
+        &HashMap::from([("foo@1.2.3".to_string(), "npm:bar@latest".to_string())]),
+        &HashMap::from([("foo@^1.0.0".to_string(), "npm:bar@1.0.0".to_string())]),
+        &HashMap::new(),
+    )
+    .unwrap();
+    assert!(
+        crate::OverrideSet::canonical_override_changed_between(
+            &swapped_locked,
+            &swapped_current,
+            "foo",
+            None,
+            "parent",
+            &parent_v,
+        ),
+        "swapping conditional override source priorities between lpm.overrides and overrides must invalidate edge pin"
+    );
+
+    // 1d. Unconditional parent-range rank change vs leaf-range conditional rule changes winner.
+    let rank_locked = crate::OverrideSet::parse(
+        &HashMap::from([
+            ("parent@1>foo".to_string(), "npm:bar@1.0.0".to_string()),
+            (
+                "parent>foo@^1.0.0".to_string(),
+                "npm:bar@latest".to_string(),
+            ),
+        ]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let rank_current = crate::OverrideSet::parse(
+        &HashMap::from([
+            ("parent>foo".to_string(), "npm:bar@1.0.0".to_string()),
+            (
+                "parent>foo@^1.0.0".to_string(),
+                "npm:bar@latest".to_string(),
+            ),
+        ]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    assert!(
+        crate::OverrideSet::canonical_override_changed_between(
+            &rank_locked,
+            &rank_current,
+            "foo",
+            None,
+            "parent",
+            &parent_v,
+        ),
+        "relaxing `parent@1>foo` to `parent>foo` beside `parent>foo@^1.0.0` changes winner and must invalidate pin"
+    );
+
+    // 1e. End-to-end resolver: self-named manifest alias (`bar: npm:foo@^1`) drops stale pin when
+    // `parent>foo` changes `npm:bar@1.0.0 -> npm:bar@latest`, while sibling unchanged alias
+    // (`kept_alias: ^1` under `parent>kept_alias: npm:bar@latest`) preserves its pin when unrelated
+    // `parent>baz: npm:bar@^1` changes.
+    let mut e2e_manifests = AHashMap::new();
+    e2e_manifests.insert(
+        parent_c.clone(),
+        Arc::new(peer_test_manifest(&[(
+            "1.0.0",
+            &[("bar", "npm:foo@^1.0.0"), ("kept_alias", "^1.0.0")],
+            &[],
+        )])),
+    );
+    e2e_manifests.insert(
+        foo_c.clone(),
+        Arc::new(peer_test_manifest(&[("1.0.0", &[], &[])])),
+    );
+    e2e_manifests.insert(
+        CanonicalKey::from_dep_name("kept_alias"),
+        Arc::new(peer_test_manifest(&[("1.0.0", &[], &[])])),
+    );
+    e2e_manifests.insert(
+        bar_c.clone(),
+        Arc::new(peer_test_manifest(&[
+            ("1.0.0", &[], &[]),
+            ("2.0.0", &[], &[]),
+        ])),
+    );
+    let e2e_v1 = NpmVersion::parse("1.0.0").unwrap();
+    let e2e_locked_ov = crate::OverrideSet::parse(
+        &HashMap::from([
+            ("parent>foo".to_string(), "npm:bar@1.0.0".to_string()),
+            (
+                "parent>kept_alias".to_string(),
+                "npm:bar@latest".to_string(),
+            ),
+            ("parent>baz".to_string(), "npm:bar@1.0.0".to_string()),
+        ]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let e2e_current_ov = crate::OverrideSet::parse(
+        &HashMap::from([
+            ("parent>foo".to_string(), "npm:bar@latest".to_string()),
+            (
+                "parent>kept_alias".to_string(),
+                "npm:bar@latest".to_string(),
+            ),
+            ("parent>baz".to_string(), "npm:bar@^1.0.0".to_string()),
+        ]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let e2e_locked = Arc::new(crate::PreferredVersionSet::new(AHashMap::from([(
+        bar_c.clone(),
+        vec![e2e_v1.clone()],
+    )])));
+    let e2e_edge_pins = Arc::new(
+        crate::EdgePinSet::from_targeted(AHashMap::from([
+            (
+                (
+                    parent_c.clone(),
+                    parent_v.clone(),
+                    "bar".to_string(),
+                    bar_c.clone(),
+                ),
+                vec![e2e_v1.clone()],
+            ),
+            (
+                (
+                    parent_c.clone(),
+                    parent_v,
+                    "kept_alias".to_string(),
+                    bar_c.clone(),
+                ),
+                vec![e2e_v1],
+            ),
+        ]))
+        .with_override_diff(&e2e_locked_ov, &e2e_current_ov),
+    );
+    let e2e_policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::clone(&e2e_locked))
+        .with_edge_preferred_versions(e2e_edge_pins)
+        .with_enforced_locked_versions(true)
+        .with_enforced_locked_versions_set(e2e_locked);
+    let mut e2e_state = ResolveState::new_with_options_and_policy(
+        HashMap::from([("parent".to_string(), "1.0.0".to_string())]),
+        e2e_current_ov,
+        false,
+        e2e_policy,
+    );
+    e2e_state.seed_root_edges().unwrap();
+    while let Some(edge) = e2e_state.task_queue.pop_front() {
+        let info = Arc::clone(e2e_manifests.get(&edge.canonical).unwrap());
+        super::edge::process_edge(&edge, &info, &mut e2e_state).unwrap();
+    }
+    let e2e_parent_id = e2e_state.resolved.get(&parent_c).unwrap()[0].1;
+    let e2e_bar_id = e2e_state.nodes[e2e_parent_id as usize]
+        .children
+        .iter()
+        .find(|(name, _)| name == "bar")
+        .map(|(_, id)| *id)
+        .unwrap();
+    assert_eq!(
+        e2e_state.nodes[e2e_bar_id as usize].version.to_string(),
+        "2.0.0",
+        "aliased `bar: npm:foo@^1` must drop stale `bar@1.0.0` pin when `parent>foo` changes to `npm:bar@latest`"
+    );
+    let e2e_kept_id = e2e_state.nodes[e2e_parent_id as usize]
+        .children
+        .iter()
+        .find(|(name, _)| name == "kept_alias")
+        .map(|(_, id)| *id)
+        .unwrap();
+    assert_eq!(
+        e2e_state.nodes[e2e_kept_id as usize].version.to_string(),
+        "1.0.0",
+        "unchanged sibling alias `parent>kept_alias: npm:bar@latest` must keep its pin when unrelated `parent>baz` changes"
+    );
+
+    // 1f. End-to-end conditional branch isolation: with `parent>foo@^1: npm:bar@latest`
+    // and `parent>foo@^2: npm:baz@latest`, editing only `parent>baz` must NOT drop the
+    // unchanged `bar` pin on an edge whose natural version matches `^1`.
+    let mut cond_manifests = AHashMap::new();
+    cond_manifests.insert(
+        parent_c.clone(),
+        Arc::new(peer_test_manifest(&[("1.0.0", &[("foo", "^1.0.0")], &[])])),
+    );
+    cond_manifests.insert(
+        foo_c.clone(),
+        Arc::new(peer_test_manifest(&[("1.0.0", &[], &[])])),
+    );
+    cond_manifests.insert(
+        bar_c.clone(),
+        Arc::new(peer_test_manifest(&[
+            ("1.0.0", &[], &[]),
+            ("2.0.0", &[], &[]),
+        ])),
+    );
+    let cond_v1 = NpmVersion::parse("1.0.0").unwrap();
+    let cond_locked_ov = crate::OverrideSet::parse(
+        &HashMap::from([
+            (
+                "parent>foo@^1.0.0".to_string(),
+                "npm:bar@latest".to_string(),
+            ),
+            (
+                "parent>foo@^2.0.0".to_string(),
+                "npm:baz@latest".to_string(),
+            ),
+            ("parent>baz".to_string(), "1.0.0".to_string()),
+        ]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let cond_current_ov = crate::OverrideSet::parse(
+        &HashMap::from([
+            (
+                "parent>foo@^1.0.0".to_string(),
+                "npm:bar@latest".to_string(),
+            ),
+            (
+                "parent>foo@^2.0.0".to_string(),
+                "npm:qux@latest".to_string(),
+            ),
+            ("parent>baz".to_string(), "2.0.0".to_string()),
+        ]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let cond_locked = Arc::new(crate::PreferredVersionSet::new(AHashMap::from([(
+        bar_c.clone(),
+        vec![cond_v1.clone()],
+    )])));
+    let cond_edge_pins = Arc::new(
+        crate::EdgePinSet::from_targeted(AHashMap::from([(
+            (
+                parent_c.clone(),
+                NpmVersion::parse("1.0.0").unwrap(),
+                "foo".to_string(),
+                bar_c.clone(),
+            ),
+            vec![cond_v1],
+        )]))
+        .with_override_diff(&cond_locked_ov, &cond_current_ov),
+    );
+    let cond_policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::clone(&cond_locked))
+        .with_edge_preferred_versions(cond_edge_pins)
+        .with_enforced_locked_versions(true)
+        .with_enforced_locked_versions_set(cond_locked);
+    let mut cond_state = ResolveState::new_with_options_and_policy(
+        HashMap::from([("parent".to_string(), "1.0.0".to_string())]),
+        cond_current_ov,
+        false,
+        cond_policy,
+    );
+    cond_state.seed_root_edges().unwrap();
+    while let Some(edge) = cond_state.task_queue.pop_front() {
+        let info = Arc::clone(cond_manifests.get(&edge.canonical).unwrap());
+        super::edge::process_edge(&edge, &info, &mut cond_state).unwrap();
+    }
+    let cond_parent_id = cond_state.resolved.get(&parent_c).unwrap()[0].1;
+    let cond_foo_id = cond_state.nodes[cond_parent_id as usize]
+        .children
+        .iter()
+        .find(|(name, _)| name == "foo")
+        .map(|(_, id)| *id)
+        .unwrap();
+    assert_eq!(
+        cond_state.nodes[cond_foo_id as usize].version.to_string(),
+        "1.0.0",
+        "editing an unreached conditional alias branch (`parent>baz`) must not drop the unchanged `bar` pin"
+    );
+
+    // 1g. Re-entering a canonical name at a second natural version (`foo@1 -> baz@1 -> foo@2 -> bar`):
+    // editing `parent>foo@^2` from `npm:bar@1.0.0` to `npm:bar@latest` must drop the stale `bar@1.0.0` pin.
+    let mut reentry_manifests = AHashMap::new();
+    reentry_manifests.insert(
+        parent_c.clone(),
+        Arc::new(peer_test_manifest(&[("1.0.0", &[("foo", "^1.0.0")], &[])])),
+    );
+    reentry_manifests.insert(
+        foo_c.clone(),
+        Arc::new(peer_test_manifest(&[
+            ("1.0.0", &[], &[]),
+            ("2.0.0", &[], &[]),
+        ])),
+    );
+    reentry_manifests.insert(baz_c, Arc::new(peer_test_manifest(&[("1.0.0", &[], &[])])));
+    reentry_manifests.insert(
+        bar_c.clone(),
+        Arc::new(peer_test_manifest(&[
+            ("1.0.0", &[], &[]),
+            ("2.0.0", &[], &[]),
+        ])),
+    );
+    let reentry_v1 = NpmVersion::parse("1.0.0").unwrap();
+    let reentry_locked_ov = crate::OverrideSet::parse(
+        &HashMap::from([
+            ("parent>foo@^1.0.0".to_string(), "npm:baz@1.0.0".to_string()),
+            ("parent>baz@^1.0.0".to_string(), "npm:foo@2.0.0".to_string()),
+            ("parent>foo@^2.0.0".to_string(), "npm:bar@1.0.0".to_string()),
+        ]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let reentry_current_ov = crate::OverrideSet::parse(
+        &HashMap::from([
+            ("parent>foo@^1.0.0".to_string(), "npm:baz@1.0.0".to_string()),
+            ("parent>baz@^1.0.0".to_string(), "npm:foo@2.0.0".to_string()),
+            (
+                "parent>foo@^2.0.0".to_string(),
+                "npm:bar@latest".to_string(),
+            ),
+        ]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let reentry_locked = Arc::new(crate::PreferredVersionSet::new(AHashMap::from([(
+        bar_c.clone(),
+        vec![reentry_v1.clone()],
+    )])));
+    let reentry_edge_pins = Arc::new(
+        crate::EdgePinSet::from_targeted(AHashMap::from([(
+            (
+                parent_c.clone(),
+                NpmVersion::parse("1.0.0").unwrap(),
+                "foo".to_string(),
+                bar_c.clone(),
+            ),
+            vec![reentry_v1],
+        )]))
+        .with_override_diff(&reentry_locked_ov, &reentry_current_ov),
+    );
+    let reentry_policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::clone(&reentry_locked))
+        .with_edge_preferred_versions(reentry_edge_pins)
+        .with_enforced_locked_versions(true)
+        .with_enforced_locked_versions_set(reentry_locked);
+    let mut reentry_state = ResolveState::new_with_options_and_policy(
+        HashMap::from([("parent".to_string(), "1.0.0".to_string())]),
+        reentry_current_ov,
+        false,
+        reentry_policy,
+    );
+    reentry_state.seed_root_edges().unwrap();
+    while let Some(edge) = reentry_state.task_queue.pop_front() {
+        let info = Arc::clone(reentry_manifests.get(&edge.canonical).unwrap());
+        super::edge::process_edge(&edge, &info, &mut reentry_state).unwrap();
+    }
+    let reentry_parent_id = reentry_state.resolved.get(&parent_c).unwrap()[0].1;
+    let reentry_foo_id = reentry_state.nodes[reentry_parent_id as usize]
+        .children
+        .iter()
+        .find(|(name, _)| name == "foo")
+        .map(|(_, id)| *id)
+        .unwrap();
+    assert_eq!(
+        reentry_state.nodes[reentry_foo_id as usize]
+            .version
+            .to_string(),
+        "2.0.0",
+        "re-entering `foo` at `2.0.0` after `foo@1 -> baz@1 -> foo@2 -> bar` must record both natural versions and drop stale `bar@1.0.0` pin"
+    );
+
+    // 2. Semver alias override (`npm:bar@^1.0.0`) still reuses a compatible root `bar@1.2.5`.
+    let mut manifests = AHashMap::new();
+    manifests.insert(
+        parent_c.clone(),
+        Arc::new(peer_test_manifest(&[("1.0.0", &[("foo", "^1.0.0")], &[])])),
+    );
+    manifests.insert(foo_c, Arc::new(peer_test_manifest(&[("1.0.0", &[], &[])])));
+    manifests.insert(
+        bar_c.clone(),
+        Arc::new(peer_test_manifest(&[
+            ("1.2.5", &[], &[]),
+            ("1.6.0", &[], &[]),
+        ])),
+    );
+    let overrides = crate::OverrideSet::parse(
+        &HashMap::from([("parent>foo".to_string(), "npm:bar@^1.0.0".to_string())]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let mut root_deps = HashMap::new();
+    root_deps.insert("bar".to_string(), "~1.2.0".to_string());
+    root_deps.insert("parent".to_string(), "1.0.0".to_string());
+    let mut state = ResolveState::new_with_options_and_policy(
+        root_deps,
+        overrides,
+        false,
+        ResolverPolicy::default(),
+    );
+    state.seed_root_edges().unwrap();
+    while let Some(edge) = state.task_queue.pop_front() {
+        let info = Arc::clone(manifests.get(&edge.canonical).unwrap());
+        super::edge::process_edge(&edge, &info, &mut state).unwrap();
+    }
+    let parent_id = state.resolved.get(&parent_c).unwrap()[0].1;
+    let foo_child_id = state.nodes[parent_id as usize]
+        .children
+        .iter()
+        .find(|(name, _)| name == "foo")
+        .map(|(_, id)| *id)
+        .unwrap();
+    assert_eq!(
+        state.nodes[foo_child_id as usize].version, v125,
+        "semver alias override must reuse compatible root `bar@1.2.5` instead of duplicating `bar@1.6.0`"
+    );
+    assert_eq!(
+        state.resolved.get(&bar_c).map(Vec::len),
+        Some(1),
+        "compatible root reuse must avoid installing a second `bar` (v16={v16})"
+    );
+}
+
+#[test]
+fn unchanged_alias_override_keeps_locked_transitive_edge_pin() {
+    let parent_c = CanonicalKey::from_dep_name("parent");
+    let parent_v = NpmVersion::parse("1.0.0").unwrap();
+    let bar_c = CanonicalKey::from_dep_name("bar");
+    let bar_v1 = NpmVersion::parse("1.0.0").unwrap();
+    let bar_v15 = NpmVersion::parse("1.5.0").unwrap();
+    let bar_v16 = NpmVersion::parse("1.6.0").unwrap();
+
+    let mut manifests = AHashMap::new();
+    manifests.insert(
+        parent_c.clone(),
+        Arc::new(peer_test_manifest(&[(
+            "1.0.0",
+            &[("foo", "^1.0.0"), ("baz", "^1.0.0")],
+            &[],
+        )])),
+    );
+    manifests.insert(
+        CanonicalKey::from_dep_name("foo"),
+        Arc::new(peer_test_manifest(&[("1.0.0", &[], &[])])),
+    );
+    manifests.insert(
+        CanonicalKey::from_dep_name("baz"),
+        Arc::new(peer_test_manifest(&[("1.0.0", &[], &[])])),
+    );
+    manifests.insert(
+        bar_c.clone(),
+        Arc::new(peer_test_manifest(&[
+            ("1.0.0", &[], &[]),
+            ("1.5.0", &[], &[]),
+            ("1.6.0", &[], &[]),
+            ("2.0.0", &[], &[]),
+        ])),
+    );
+
+    let locked = Arc::new(crate::PreferredVersionSet::new(AHashMap::from([(
+        bar_c.clone(),
+        vec![bar_v16, bar_v15.clone(), bar_v1.clone()],
+    )])));
+    let edge_pins = Arc::new(crate::EdgePinSet::from_targeted(AHashMap::from([
+        (
+            (
+                parent_c.clone(),
+                parent_v.clone(),
+                "foo".to_string(),
+                bar_c.clone(),
+            ),
+            vec![bar_v1],
+        ),
+        (
+            (parent_c.clone(), parent_v, "baz".to_string(), bar_c),
+            vec![bar_v15],
+        ),
+    ])));
+    let policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::clone(&locked))
+        .with_edge_preferred_versions(edge_pins)
+        .with_enforced_locked_versions(true)
+        .with_enforced_locked_versions_set(locked);
+
+    let mut overrides_map = HashMap::new();
+    overrides_map.insert("parent>foo".to_string(), "npm:bar@latest".to_string());
+    overrides_map.insert("parent>baz".to_string(), "npm:bar@^1.0.0".to_string());
+    let overrides =
+        crate::OverrideSet::parse(&overrides_map, &HashMap::new(), &HashMap::new()).unwrap();
+
+    let mut root_deps = HashMap::new();
+    root_deps.insert("parent".to_string(), "1.0.0".to_string());
+    let mut state = ResolveState::new_with_options_and_policy(root_deps, overrides, false, policy);
+    state.seed_root_edges().unwrap();
+    while let Some(edge) = state.task_queue.pop_front() {
+        let info = Arc::clone(manifests.get(&edge.canonical).unwrap());
+        super::edge::process_edge(&edge, &info, &mut state).unwrap();
+    }
+
+    let parent_id = state.resolved.get(&parent_c).unwrap()[0].1;
+    let child_ver = |local: &str| {
+        let id = state.nodes[parent_id as usize]
+            .children
+            .iter()
+            .find(|(name, _)| name == local)
+            .map(|(_, id)| *id)
+            .unwrap();
+        state.nodes[id as usize].version.to_string()
+    };
+    assert_eq!(
+        child_ver("foo"),
+        "1.0.0",
+        "unchanged alias dist-tag override must preserve its locked edge pin"
+    );
+    assert_eq!(
+        child_ver("baz"),
+        "1.5.0",
+        "unchanged alias semver override must preserve its locked edge pin over another parent's 1.6.0"
+    );
+}

@@ -230,6 +230,46 @@ impl RegistryClient {
         P: MetadataProjection,
         F: Fn(&str) -> bool + Send + Sync + 'static,
     {
+        let query = Arc::new(query);
+        let accepts = Arc::new(accepts);
+        self.with_npm_install_auth_fallback(
+            name,
+            access,
+            |effective_access| {
+                let query = Arc::clone(&query);
+                let accepts = Arc::clone(&accepts);
+                Box::pin(async move {
+                    self.get_npm_preferred_resolution_for_range_with_query_and_timings_once::<P, _>(
+                        name,
+                        effective_access,
+                        range_raw,
+                        query,
+                        accepts,
+                    )
+                    .await
+                })
+            },
+            |error| self.is_npm_private_auth_error(error),
+            |orig, retry, source| match orig {
+                Some(orig) => Self::annotate_npm_fallback_rejection(orig, retry, source),
+                None => Self::annotate_npm_fallback_error(retry, source),
+            },
+        )
+        .await
+    }
+
+    async fn get_npm_preferred_resolution_for_range_with_query_and_timings_once<P, F>(
+        &self,
+        name: &str,
+        access: PublicNpmAccess<'_>,
+        range_raw: Option<&str>,
+        query: Arc<P::Query>,
+        accepts: Arc<F>,
+    ) -> Result<TimedPreferredResolution<P>, LpmError>
+    where
+        P: MetadataProjection,
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
         crate::timing::record_metadata_request(name);
         let range_owned = range_raw.map(str::to_owned);
         let mut timings = PackageMetadataFetchTimings::default();
@@ -244,7 +284,7 @@ impl RegistryClient {
         timings.cache_read_ms += started.elapsed().as_millis();
         match probe {
             PreferenceProbe::Hit(preference) => {
-                match select_preference(name, preference, range_owned.as_deref(), &accepts) {
+                match select_preference(name, preference, range_owned.as_deref(), &*accepts) {
                     Selection::Ready(selected) => {
                         timings.cache_hit = true;
                         crate::timing::record_metadata_cache_hit();
@@ -278,7 +318,7 @@ impl RegistryClient {
                             name,
                             access,
                             range_owned,
-                            accepts,
+                            move |version: &str| accepts(version),
                             timings,
                             history_flight_token,
                         )
@@ -295,18 +335,18 @@ impl RegistryClient {
                 let has_usable_stale_history_validator = has_stale_complete_validator
                     || stale_preferred_coverage
                         .as_ref()
-                        .is_some_and(|coverage| coverage.covers(range_owned.as_deref(), &accepts));
+                        .is_some_and(|coverage| coverage.covers(range_owned.as_deref(), &*accepts));
                 if has_usable_stale_history_validator {
                     self.fetch_npm_preferred_history_with_token::<_, true, P>(
                         name,
                         access,
                         range_owned,
-                        accepts,
+                        move |version: &str| accepts(version),
                         timings,
                         history_flight_token,
                     )
                     .await
-                } else if stale_latest_version.as_deref().is_some_and(&accepts) {
+                } else if stale_latest_version.as_deref().is_some_and(&*accepts) {
                     let (latest_result, mut latest_timings) = self
                         .fetch_latest_leg_with_token::<P>(
                             name,
@@ -318,7 +358,7 @@ impl RegistryClient {
                     latest_timings.add_attempt(&timings);
                     if let Ok(preference) = latest_result
                         && let Selection::Ready(selected) =
-                            select_preference(name, preference, range_owned.as_deref(), &accepts)
+                            select_preference(name, preference, range_owned.as_deref(), &*accepts)
                     {
                         return Ok(selected.with_timings(latest_timings));
                     }
@@ -326,7 +366,7 @@ impl RegistryClient {
                         name,
                         access,
                         range_owned,
-                        accepts,
+                        move |version: &str| accepts(version),
                         latest_timings,
                         history_flight_token,
                     )
@@ -337,7 +377,7 @@ impl RegistryClient {
                         access,
                         &latest_key,
                         range_owned,
-                        accepts,
+                        move |version: &str| accepts(version),
                         timings,
                         history_flight_token,
                         latest_flight_token,
@@ -378,12 +418,16 @@ impl RegistryClient {
         P: MetadataProjection,
         F: Fn(&str) -> bool + Send + Sync + 'static,
     {
+        let orig_access = access;
+        let access = self
+            .effective_npm_access_for_cached_read(name, orig_access)
+            .await;
         let mut timings = PackageMetadataFetchTimings::default();
         let latest_key = self.npm_latest_metadata_cache_key(name, access);
         let latest_flight_token = metadata_fetch_flight_token(&latest_key);
         let started = std::time::Instant::now();
         let probe = self
-            .probe_preference_cache::<P>(name, access, &latest_key, P::Query::default())
+            .probe_preference_cache::<P>(name, access, &latest_key, Arc::new(P::Query::default()))
             .await;
         timings.cache_read_ms += started.elapsed().as_millis();
         match probe {
@@ -409,7 +453,31 @@ impl RegistryClient {
             {
                 return Ok(None);
             }
-            PreferenceProbe::Miss { .. } => {}
+            PreferenceProbe::Miss { .. } => {
+                if orig_access.is_anonymous() && !access.is_anonymous() {
+                    let anon_key =
+                        self.npm_latest_metadata_cache_key(name, PublicNpmAccess::ANONYMOUS);
+                    if let PreferenceProbe::Hit(preference) = self
+                        .probe_preference_cache::<P>(
+                            name,
+                            PublicNpmAccess::ANONYMOUS,
+                            &anon_key,
+                            Arc::new(P::Query::default()),
+                        )
+                        .await
+                    {
+                        return Ok(
+                            match select_preference(name, preference, range_raw, &accepts) {
+                                Selection::Ready(selected) => {
+                                    timings.cache_hit = true;
+                                    Some(selected.with_timings(timings))
+                                }
+                                Selection::CompleteHistory | Selection::History => None,
+                            },
+                        );
+                    }
+                }
+            }
         }
         let (latest_result, mut latest_timings) = self
             .fetch_latest_leg_with_token::<P>(name, access, &latest_key, latest_flight_token)
@@ -420,6 +488,43 @@ impl RegistryClient {
                 Selection::Ready(selected) => Ok(Some(selected.with_timings(latest_timings))),
                 Selection::CompleteHistory | Selection::History => Ok(None),
             },
+            Err(err)
+                if orig_access.is_anonymous()
+                    && !access.is_anonymous()
+                    && self.is_npm_unauthorized_error(&err) =>
+            {
+                if let Some(scope) = self.eligible_npm_fallback_scope_for_package(name) {
+                    self.mark_npm_fallback_credential_rejected_401(&scope);
+                }
+                let anon_key = self.npm_latest_metadata_cache_key(name, PublicNpmAccess::ANONYMOUS);
+                let anon_token = metadata_fetch_flight_token(&anon_key);
+                let (anon_result, mut anon_timings) = self
+                    .fetch_latest_leg_with_token::<P>(
+                        name,
+                        PublicNpmAccess::ANONYMOUS,
+                        &anon_key,
+                        anon_token,
+                    )
+                    .await;
+                anon_timings.add_attempt(&latest_timings);
+                match anon_result {
+                    Ok(preference) => {
+                        match select_preference(name, preference, range_raw, &accepts) {
+                            Selection::Ready(selected) => {
+                                Ok(Some(selected.with_timings(anon_timings)))
+                            }
+                            Selection::CompleteHistory | Selection::History => Ok(None),
+                        }
+                    }
+                    Err(
+                        error @ (LpmError::NpmFirewallBlocked(_)
+                        | LpmError::AuthRequired
+                        | LpmError::SessionExpired
+                        | LpmError::EnvTokenRejected),
+                    ) => Err(error),
+                    Err(_) => Ok(None),
+                }
+            }
             Err(
                 error @ (LpmError::NpmFirewallBlocked(_)
                 | LpmError::AuthRequired
@@ -536,6 +641,9 @@ impl RegistryClient {
         if self.force_revalidate_metadata || P::FORMAT.is_empty() {
             return None;
         }
+        let access = self
+            .effective_npm_access_for_cached_read(name, access)
+            .await;
         let complete_key = self.npm_direct_metadata_cache_key(name, access);
         let path = self.existing_cache_path(&complete_key)?;
         let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
@@ -570,6 +678,9 @@ impl RegistryClient {
         if self.force_revalidate_metadata || P::FORMAT.is_empty() {
             return None;
         }
+        let access = self
+            .effective_npm_access_for_cached_read(name, access)
+            .await;
         let exact_key = self.npm_direct_version_metadata_cache_key(name, version, access);
         let complete_key = self.npm_direct_metadata_cache_key(name, access);
         let exact_path = self.existing_cache_path(&exact_key);
@@ -642,23 +753,26 @@ impl RegistryClient {
         }
         let mut items = Vec::with_capacity(total);
         for (index, request) in requests.into_iter().enumerate() {
+            let effective_access = self
+                .effective_npm_access_for_cached_read(&request.name, request.access)
+                .await;
             let exact_path = request.exact_version.as_deref().and_then(|version| {
                 self.cache_path(&self.npm_direct_version_metadata_cache_key(
                     &request.name,
                     version,
-                    request.access,
+                    effective_access,
                 ))
             });
             let preferred_path = request
                 .try_preferred
                 .then(|| {
                     self.cache_path(
-                        &self.npm_preferred_metadata_cache_key(&request.name, request.access),
+                        &self.npm_preferred_metadata_cache_key(&request.name, effective_access),
                     )
                 })
                 .flatten();
-            let complete_path =
-                self.cache_path(&self.npm_direct_metadata_cache_key(&request.name, request.access));
+            let complete_path = self
+                .cache_path(&self.npm_direct_metadata_cache_key(&request.name, effective_access));
             items.push(ProbeItem {
                 index,
                 exact_path,
@@ -754,7 +868,7 @@ impl RegistryClient {
         name: &str,
         access: PublicNpmAccess<'_>,
         latest_key: &str,
-        query: P::Query,
+        query: Arc<P::Query>,
     ) -> PreferenceProbe<P> {
         let mem_latest_body = self
             .history_cache
@@ -949,7 +1063,7 @@ impl RegistryClient {
         if flight.should_recheck_disk() {
             let started = std::time::Instant::now();
             let probe = self
-                .probe_preference_cache(name, access, key, P::Query::default())
+                .probe_preference_cache(name, access, key, Arc::new(P::Query::default()))
                 .await;
             timings.cache_read_ms += started.elapsed().as_millis();
             if let PreferenceProbe::Hit(cached) = probe {
@@ -962,6 +1076,9 @@ impl RegistryClient {
             .fetch_latest_document(name, access, key, generation, &mut timings)
             .await;
         crate::timing::record_rpc(rpc_start.elapsed());
+        if let Err(ref err) = result {
+            self.record_fallback_401_if_applicable(name, access, err);
+        }
         (result.map(Preference::Latest), timings)
     }
 

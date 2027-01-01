@@ -1828,6 +1828,7 @@ pub async fn run(
                     );
                     let owned_client = client
                         .clone_with_config()
+                        .with_npmrc_config(route_table.npmrc_config())
                         .with_tls_overrides_for(route_table.tls_overrides(), &eager_origins)?;
                     if !json_output && let Some(line) = owned_client.render_effective_tls_summary()
                     {
@@ -2582,6 +2583,7 @@ async fn run_locked(
     );
     let owned_client = client
         .clone_with_config()
+        .with_npmrc_config(route_table.npmrc_config())
         .with_tls_overrides_for(route_table.tls_overrides(), &eager_origins)?;
     let client = &owned_client;
     // Install-start summary of effective TLS overrides.

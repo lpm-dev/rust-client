@@ -716,43 +716,15 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         // would be misleading ("Applied N overrides" implies we just
         // applied them).
         if !applied_overrides.is_empty() {
+            let grouped = summarize_applied_overrides(applied_overrides);
             println!();
             output::info_line(crate::install_ui::terminal_line!(
                 "Applied {} override{}:",
-                install_ui::bold(&applied_overrides.len().to_string()),
-                if applied_overrides.len() == 1 {
-                    ""
-                } else {
-                    "s"
-                }
+                install_ui::bold(&grouped.len().to_string()),
+                if grouped.len() == 1 { "" } else { "s" }
             ));
-            for hit in applied_overrides {
-                let source_ref = hit.source_display();
-                let from_label = hit
-                    .from_version
-                    .as_deref()
-                    .unwrap_or(if hit.to_version == "-" {
-                        "any"
-                    } else {
-                        "unresolved"
-                    });
-                let line = match &hit.via_parent {
-                    Some(parent) => crate::install_ui::terminal_line!(
-                        "   {} {} → {} (via {}, reached through {})",
-                        install_ui::bold(&hit.package),
-                        install_ui::dim(from_label),
-                        install_ui::bold(&hit.to_version),
-                        &source_ref,
-                        install_ui::bold(parent),
-                    ),
-                    None => crate::install_ui::terminal_line!(
-                        "   {} {} → {} (via {})",
-                        install_ui::bold(&hit.package),
-                        install_ui::dim(from_label),
-                        install_ui::bold(&hit.to_version),
-                        &source_ref,
-                    ),
-                };
+            for entry in &grouped {
+                let line = format_override_summary_line(entry);
                 println!("{line}");
             }
         }
@@ -941,5 +913,150 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
                 .dimmed()
             );
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SummarizedOverride {
+    package: String,
+    to_version: String,
+    source_display: String,
+    first_from_label: String,
+    first_via_parent: Option<String>,
+    count: usize,
+}
+
+fn summarize_applied_overrides(applied_overrides: &[OverrideHit]) -> Vec<SummarizedOverride> {
+    let mut grouped: Vec<SummarizedOverride> = Vec::new();
+    let mut index_by_key: std::collections::HashMap<(String, String, String), usize> =
+        std::collections::HashMap::new();
+    for hit in applied_overrides {
+        let source_display = hit.source_display();
+        let key = (
+            hit.package.clone(),
+            hit.to_version.clone(),
+            source_display.clone(),
+        );
+        if let Some(&idx) = index_by_key.get(&key) {
+            grouped[idx].count += 1;
+        } else {
+            let from_label = hit
+                .from_version
+                .as_deref()
+                .unwrap_or(if hit.to_version == "-" {
+                    "any"
+                } else {
+                    "unresolved"
+                })
+                .to_string();
+            let idx = grouped.len();
+            index_by_key.insert(key, idx);
+            grouped.push(SummarizedOverride {
+                package: hit.package.clone(),
+                to_version: hit.to_version.clone(),
+                source_display,
+                first_from_label: from_label,
+                first_via_parent: hit.via_parent.clone(),
+                count: 1,
+            });
+        }
+    }
+    grouped
+}
+
+fn format_override_summary_line(entry: &SummarizedOverride) -> crate::install_ui::TerminalLine {
+    if entry.count > 1 {
+        return crate::install_ui::terminal_line!(
+            "   {} → {} (via {}, {} dependencies)",
+            install_ui::bold(&entry.package),
+            install_ui::bold(&entry.to_version),
+            &entry.source_display,
+            entry.count,
+        );
+    }
+    match &entry.first_via_parent {
+        Some(parent) => crate::install_ui::terminal_line!(
+            "   {} {} → {} (via {}, reached through {})",
+            install_ui::bold(&entry.package),
+            install_ui::dim(&entry.first_from_label),
+            install_ui::bold(&entry.to_version),
+            &entry.source_display,
+            install_ui::bold(parent),
+        ),
+        None => crate::install_ui::terminal_line!(
+            "   {} {} → {} (via {})",
+            install_ui::bold(&entry.package),
+            install_ui::dim(&entry.first_from_label),
+            install_ui::bold(&entry.to_version),
+            &entry.source_display,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lpm_resolver::OverrideSource;
+
+    #[test]
+    fn override_summary_collapses_repeated_hits_into_one_line_per_override() {
+        let hits = vec![
+            OverrideHit {
+                package: "react".into(),
+                from_version: Some("^16.8.0".into()),
+                to_version: "18.3.1".into(),
+                source: OverrideSource::Overrides,
+                raw_key: "react".into(),
+                via_parent: Some("react-redux".into()),
+                via_parent_versions: Vec::new(),
+                via_root_slots: Vec::new(),
+            },
+            OverrideHit {
+                package: "react".into(),
+                from_version: Some("^17.0.0".into()),
+                to_version: "18.3.1".into(),
+                source: OverrideSource::Overrides,
+                raw_key: "react".into(),
+                via_parent: Some("react-select".into()),
+                via_parent_versions: Vec::new(),
+                via_root_slots: Vec::new(),
+            },
+            OverrideHit {
+                package: "react".into(),
+                from_version: Some(">=16".into()),
+                to_version: "18.3.1".into(),
+                source: OverrideSource::Overrides,
+                raw_key: "react".into(),
+                via_parent: None,
+                via_parent_versions: Vec::new(),
+                via_root_slots: Vec::new(),
+            },
+            OverrideHit {
+                package: "react-dom".into(),
+                from_version: Some("^17.0.0".into()),
+                to_version: "18.3.1".into(),
+                source: OverrideSource::Overrides,
+                raw_key: "react-dom".into(),
+                via_parent: Some("react-select".into()),
+                via_parent_versions: Vec::new(),
+                via_root_slots: Vec::new(),
+            },
+        ];
+        let grouped = summarize_applied_overrides(&hits);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].package, "react");
+        assert_eq!(grouped[0].count, 3);
+        assert_eq!(grouped[1].package, "react-dom");
+        assert_eq!(grouped[1].count, 1);
+        let first_line = format_override_summary_line(&grouped[0]).to_string();
+        assert!(
+            first_line.contains("3 dependencies"),
+            "grouped override line must show dependency count: {first_line}"
+        );
+        let second_line = format_override_summary_line(&grouped[1]).to_string();
+        assert!(
+            second_line.contains("reached through"),
+            "single-hit override line must preserve parent detail: {second_line}"
+        );
     }
 }

@@ -96,6 +96,9 @@ pub struct ChildIoOptions<'a> {
     pub arg0: Option<&'a OsStr>,
     /// Idle release and drain timers.
     pub timers: InterposerTimers,
+    /// Force child stdin to `/dev/null` (bypassing PTY stdin forwarding) so
+    /// non-interactive multi-member runners never attach to the user's TTY.
+    pub null_stdin: bool,
 }
 
 /// How an outer cancellation signal reaches the running child.
@@ -233,7 +236,16 @@ pub fn run_with_signals(
     signals: &ExecutionSignals,
     arg0: Option<&OsStr>,
 ) -> Result<ExitStatus, LpmError> {
-    run_with_signals_observed(command, signals, arg0, None)
+    run_with_signals_observed_with_stdin(command, signals, arg0, false, None)
+}
+
+pub fn run_with_signals_with_stdin(
+    command: &mut Command,
+    signals: &ExecutionSignals,
+    arg0: Option<&OsStr>,
+    null_stdin: bool,
+) -> Result<ExitStatus, LpmError> {
+    run_with_signals_observed_with_stdin(command, signals, arg0, null_stdin, None)
 }
 
 pub(crate) fn run_with_signals_observed(
@@ -242,16 +254,27 @@ pub(crate) fn run_with_signals_observed(
     arg0: Option<&OsStr>,
     on_spawn: Option<&mut dyn FnMut(u32, bool)>,
 ) -> Result<ExitStatus, LpmError> {
+    run_with_signals_observed_with_stdin(command, signals, arg0, false, on_spawn)
+}
+
+fn run_with_signals_observed_with_stdin(
+    command: &mut Command,
+    signals: &ExecutionSignals,
+    arg0: Option<&OsStr>,
+    null_stdin: bool,
+    on_spawn: Option<&mut dyn FnMut(u32, bool)>,
+) -> Result<ExitStatus, LpmError> {
     if !lpm_common::secret_mask::has_active_patterns() {
-        return run_inherited_fast_path_with_signals(command, signals, on_spawn);
+        return run_inherited_fast_path_with_signals(command, signals, null_stdin, on_spawn);
     }
     let merged = lpm_common::secret_mask::active_merged_pattern_set();
     if merged.is_empty() {
-        return run_inherited_fast_path_with_signals(command, signals, on_spawn);
+        return run_inherited_fast_path_with_signals(command, signals, null_stdin, on_spawn);
     }
     let options = ChildIoOptions {
         arg0,
         timers: InterposerTimers::default(),
+        null_stdin,
     };
     run_interposed(
         command,
@@ -287,6 +310,7 @@ pub fn run_cancellable(
     let options = ChildIoOptions {
         arg0,
         timers: InterposerTimers::default(),
+        null_stdin: false,
     };
     run_interposed(
         command,
@@ -307,7 +331,7 @@ pub fn run_with_patterns(
 ) -> Result<ExitStatus, LpmError> {
     let merged = PatternSet::merge(patterns);
     if merged.is_empty() {
-        return run_inherited_fast_path_with_signals(command, signals, None);
+        return run_inherited_fast_path_with_signals(command, signals, options.null_stdin, None);
     }
     run_interposed(
         command,
@@ -321,11 +345,17 @@ pub fn run_with_patterns(
 fn run_inherited_fast_path_with_signals(
     command: &mut Command,
     signals: &ExecutionSignals,
+    null_stdin: bool,
     on_spawn: Option<&mut dyn FnMut(u32, bool)>,
 ) -> Result<ExitStatus, LpmError> {
     let wait = signals.prepare_wait()?;
+    let stdin = if null_stdin {
+        std::process::Stdio::null()
+    } else {
+        std::process::Stdio::inherit()
+    };
     command
-        .stdin(std::process::Stdio::inherit())
+        .stdin(stdin)
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
     let _directory = crate::shell::reach_directory_through_drive(command)?;

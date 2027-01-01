@@ -24,8 +24,10 @@ pub use edges::{
 };
 pub use phantom::{
     ImportVerification, PhantomDepResult, PhantomImport, UnresolvedImport,
-    analyze_phantom_deps_from_imports, analyze_phantom_summaries, detect_phantom_deps,
-    detect_phantom_deps_from_imports, verify_imports, verify_imports_from_imports,
+    analyze_phantom_deps_from_imports, analyze_phantom_summaries, definitely_typed_package_name,
+    detect_browser_polyfill_builtin_phantoms, detect_missing_transitive_types_phantoms,
+    detect_phantom_deps, detect_phantom_deps_from_imports, is_non_browser_node_path,
+    verify_imports, verify_imports_from_imports,
 };
 pub use scanner::{
     ProjectAliases, SOURCE_SCAN_MAX_FILE_BYTES, SourceImport, SourcePathFilter,

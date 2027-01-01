@@ -284,6 +284,7 @@ fn configure_read_context_for_origins(
 
     let configured_client = client
         .clone_with_config()
+        .with_npmrc_config(route_table.npmrc_config())
         .with_tls_overrides_for(route_table.tls_overrides(), eager_origins)?;
 
     if announce {

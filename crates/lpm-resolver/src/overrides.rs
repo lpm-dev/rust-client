@@ -1329,6 +1329,161 @@ impl OverrideSet {
         best_path.or(best_name).map(|(_, entry)| entry)
     }
 
+    /// Hash every override entry deterministically into `hasher` so policy
+    /// fingerprints distinguish different override-diff contexts.
+    pub(crate) fn update_hash(&self, hasher: &mut sha2::Sha256) {
+        use sha2::Digest;
+
+        let mut entries: Vec<(u8, &str, &str)> = self
+            .inner
+            .entries
+            .iter()
+            .map(|e| (e.source.priority(), e.raw_key.as_str(), e.target.raw()))
+            .collect();
+        entries.sort_unstable();
+        for (priority, raw_key, target_raw) in entries {
+            hasher.update([priority]);
+            hasher.update(raw_key.as_bytes());
+            hasher.update(b"=>");
+            hasher.update(target_raw.as_bytes());
+            hasher.update(b"\0");
+        }
+    }
+
+    /// True when the effective override governing `canonical_name` under
+    /// `(parent_canonical, parent_version)` changed between `locked` and
+    /// `current`.
+    ///
+    /// Uses the exact selector-precedence ranking of
+    /// [`Self::find_match_with_parent_version`] (`Path > Name`, then source
+    /// priority, then `parent_range * 2 + leaf_range`). Callers check each
+    /// canonical name actually traversed for an edge (prior alias hops plus the
+    /// final target) so unrelated conditional branches never invalidate pins.
+    pub fn canonical_override_changed_between(
+        locked: &Self,
+        current: &Self,
+        canonical_name: &str,
+        natural_version: Option<&NpmVersion>,
+        parent_canonical: &str,
+        parent_version: &NpmVersion,
+    ) -> bool {
+        if let Some(natural) = natural_version {
+            let locked_target = locked
+                .find_match_with_parent_version(
+                    canonical_name,
+                    Some(natural),
+                    Some(parent_canonical),
+                    Some(parent_version),
+                )
+                .map(|entry| entry.target.raw());
+            let current_target = current
+                .find_match_with_parent_version(
+                    canonical_name,
+                    Some(natural),
+                    Some(parent_canonical),
+                    Some(parent_version),
+                )
+                .map(|entry| entry.target.raw());
+            return locked_target != current_target;
+        }
+        type PrecedenceTier = (u8, u8, u8);
+        type EffectiveOverrideSignature<'a> = (
+            Option<(PrecedenceTier, &'a str)>,
+            Vec<(PrecedenceTier, &'a str, &'a str)>,
+        );
+
+        fn effective_signature_for_name<'a>(
+            set: &'a OverrideSet,
+            name: &str,
+            parent_canonical: &str,
+            parent_version: &NpmVersion,
+        ) -> EffectiveOverrideSignature<'a> {
+            let Some(candidate_indices) = set.inner.entries_by_target.get(name) else {
+                return (None, Vec::new());
+            };
+            let mut best_uncond: Option<(PrecedenceTier, &OverrideEntry)> = None;
+            for &idx in candidate_indices {
+                let entry = &set.inner.entries[idx];
+                match &entry.selector {
+                    OverrideSelector::Path {
+                        parent: p,
+                        parent_range,
+                        name: sel_name,
+                        range: None,
+                    } if p == parent_canonical
+                        && sel_name == name
+                        && parent_range
+                            .as_ref()
+                            .is_none_or(|pr| pr.satisfies(parent_version)) =>
+                    {
+                        let key = (
+                            2,
+                            entry.source.priority(),
+                            u8::from(parent_range.is_some()) * 2,
+                        );
+                        if best_uncond.is_none_or(|(best_key, _)| key > best_key) {
+                            best_uncond = Some((key, entry));
+                        }
+                    }
+                    OverrideSelector::Name { name: sel_name } if sel_name == name => {
+                        let key = (1, entry.source.priority(), 0);
+                        if best_uncond.is_none_or(|(best_key, _)| key > best_key) {
+                            best_uncond = Some((key, entry));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let uncond_tier = best_uncond.map_or((0, 0, 0), |(k, _)| k);
+            let mut conditionals: Vec<(PrecedenceTier, &str, &str)> = Vec::new();
+            for &idx in candidate_indices {
+                let entry = &set.inner.entries[idx];
+                let cond_tier = match &entry.selector {
+                    OverrideSelector::Path {
+                        parent: p,
+                        parent_range,
+                        name: sel_name,
+                        range: Some(_),
+                    } if p == parent_canonical
+                        && sel_name == name
+                        && parent_range
+                            .as_ref()
+                            .is_none_or(|pr| pr.satisfies(parent_version)) =>
+                    {
+                        Some((
+                            2,
+                            entry.source.priority(),
+                            u8::from(parent_range.is_some()) * 2 + 1,
+                        ))
+                    }
+                    OverrideSelector::NameRange { name: sel_name, .. } if sel_name == name => {
+                        Some((1, entry.source.priority(), 1))
+                    }
+                    _ => None,
+                };
+                if let Some(tier) = cond_tier
+                    && tier >= uncond_tier
+                {
+                    conditionals.push((tier, entry.raw_key.as_str(), entry.target.raw()));
+                }
+            }
+            conditionals.sort_unstable();
+            conditionals.dedup();
+            (
+                best_uncond.map(|(tier, e)| (tier, e.target.raw())),
+                conditionals,
+            )
+        }
+
+        effective_signature_for_name(locked, canonical_name, parent_canonical, parent_version)
+            != effective_signature_for_name(
+                current,
+                canonical_name,
+                parent_canonical,
+                parent_version,
+            )
+    }
+
     /// Return the winning [`OverrideEntry`] when a transitive edge is unconditionally
     /// removed (`"-"`) without needing metadata to inspect a natural leaf version.
     ///

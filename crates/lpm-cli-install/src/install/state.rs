@@ -1443,7 +1443,9 @@ fn up_to_date_request_client(
         return Ok(configured);
     };
     super::source_resolution::warn_about_npmrc_security_settings(route_table);
-    configured.with_tls_overrides_for(route_table.tls_overrides(), &[])
+    configured
+        .with_npmrc_config(route_table.npmrc_config())
+        .with_tls_overrides_for(route_table.tls_overrides(), &[])
 }
 
 fn frozen_install_still_accepts_lockfile(input: &InstallFreshnessInput<'_>) -> bool {

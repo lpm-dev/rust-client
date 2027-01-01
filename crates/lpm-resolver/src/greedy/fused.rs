@@ -4319,22 +4319,35 @@ pub(super) async fn resolve_fused_pass(
                                 edge.range.satisfies(v)
                             }) && !info_arc.is_version_refused(v)
                         });
-                    let edge_pin_pick = (!is_direct_edge
-                        && edge.parent != 0
-                        && edge.range.dist_tag().is_none())
-                    .then(|| {
-                        let parent_node = &state.nodes[edge.parent as usize];
-                        policy.edge_pins_for(
-                            &parent_node.canonical,
-                            &parent_node.version,
-                            &edge.local_name,
-                        )
-                    })
-                    .flatten()
-                    .and_then(|list| {
-                        list.iter()
-                            .find(|v| edge.range.satisfies(v) && !info_arc.is_version_refused(v))
-                    });
+                    let edge_pin_pick = (!is_direct_edge && edge.parent != 0)
+                        .then(|| {
+                            let parent_node = &state.nodes[edge.parent as usize];
+                            let allow_transitive_tag =
+                                super::version::is_pure_dist_tag(&edge.range)
+                                    && policy.allows_transitive_tag_pin(
+                                        &parent_node.canonical,
+                                        &parent_node.version,
+                                        &edge.local_name,
+                                    );
+                            (edge.range.dist_tag().is_none() || allow_transitive_tag).then(
+                                || {
+                                    policy.edge_pins_for_edge(
+                                        &parent_node.canonical,
+                                        &parent_node.version,
+                                        &edge.local_name,
+                                        state.edge_canonical_hops_for(&edge),
+                                        &edge.canonical,
+                                    )
+                                },
+                            )?
+                        })
+                        .flatten()
+                        .and_then(|list| {
+                            list.iter().find(|v| {
+                                super::version::transitive_pin_matches_raw(&edge.range, v, &policy)
+                                    && !info_arc.is_version_refused(v)
+                            })
+                        });
                     direct_pick.or(edge_pin_pick).or_else(|| {
                         if edge.range.dist_tag().is_some() {
                             return None;
@@ -4781,18 +4794,31 @@ pub(super) async fn resolve_fused_pass(
                         edge.range.satisfies(version)
                     }
                 });
-            let edge_pin_candidate =
-                (!is_direct_edge && edge.parent != 0 && edge.range.dist_tag().is_none())
-                    .then(|| {
-                        let parent_node = &state.nodes[edge.parent as usize];
-                        policy.edge_pins_for(
+            let edge_pin_candidate = (!is_direct_edge && edge.parent != 0)
+                .then(|| {
+                    let parent_node = &state.nodes[edge.parent as usize];
+                    let allow_transitive_tag = super::version::is_pure_dist_tag(&edge.range)
+                        && policy.allows_transitive_tag_pin(
                             &parent_node.canonical,
                             &parent_node.version,
                             &edge.local_name,
+                        );
+                    (edge.range.dist_tag().is_none() || allow_transitive_tag).then(|| {
+                        policy.edge_pins_for_edge(
+                            &parent_node.canonical,
+                            &parent_node.version,
+                            &edge.local_name,
+                            state.edge_canonical_hops_for(&edge),
+                            &edge.canonical,
                         )
+                    })?
+                })
+                .flatten()
+                .and_then(|list| {
+                    list.iter().find(|v| {
+                        super::version::transitive_pin_matches_raw(&edge.range, v, &policy)
                     })
-                    .flatten()
-                    .and_then(|list| list.iter().find(|v| edge.range.satisfies(v)));
+                });
             let preferred_locked_edge = policy.has_preferred_versions()
                 && (direct_pin_candidate.is_some()
                     || edge_pin_candidate.is_some()

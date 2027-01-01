@@ -4729,7 +4729,7 @@ fn dev_deps_freshness(
             lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir)
                 .target;
         let state = lpm_common::platform::with_sync_target_platform(target, || {
-            crate::install_state::check_install_state_with_content_and_config(
+            crate::install_state::check_install_state_with_content_and_config_for_verify_deps(
                 project_dir,
                 &content,
                 &global,

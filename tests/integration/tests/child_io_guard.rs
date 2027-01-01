@@ -265,6 +265,12 @@ const AUDITED_CLI_COMMAND_EXCEPTIONS: &[(&str, &str)] = &[
         "crates/lpm-cli-core/src/commands/workspace_check.rs",
         "run_git_cat_file_batch",
     ),
+    // Streaming lint/tool tee delegates to `lpm_runner::child_io` whenever secret masking is
+    // active; the direct `.spawn()` branch runs only with piped stdout/stderr when unmasked.
+    (
+        "crates/lpm-cli-core/src/commands/tool_execution/process.rs",
+        "run_streaming_tee_sync",
+    ),
 ];
 
 fn workspace_root() -> PathBuf {

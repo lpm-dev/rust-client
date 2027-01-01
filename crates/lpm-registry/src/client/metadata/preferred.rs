@@ -1130,7 +1130,7 @@ impl RegistryClient {
         accepts: F,
     ) -> Result<(TimedPackageMetadata, bool), LpmError>
     where
-        F: Fn(&str) -> bool + Send + 'static,
+        F: Fn(&str) -> bool + Send + Sync + 'static,
     {
         self.get_npm_preferred_metadata_with_cache_fields(name, accepts)
             .await
@@ -1170,9 +1170,37 @@ impl RegistryClient {
         accepts: F,
     ) -> Result<(TimedPackageMetadata, bool), LpmError>
     where
-        F: Fn(&str) -> bool + Send + 'static,
+        F: Fn(&str) -> bool + Send + Sync + 'static,
     {
-        let access = PublicNpmAccess::ANONYMOUS;
+        let accepts = Arc::new(accepts);
+        self.with_npm_install_auth_fallback(
+            name,
+            PublicNpmAccess::ANONYMOUS,
+            |access| {
+                let accepts = Arc::clone(&accepts);
+                Box::pin(async move {
+                    self.get_npm_preferred_metadata_with_cache_fields_once(name, access, accepts)
+                        .await
+                })
+            },
+            |error| self.is_npm_private_auth_error(error),
+            |orig, retry, source| match orig {
+                Some(orig) => Self::annotate_npm_fallback_rejection(orig, retry, source),
+                None => Self::annotate_npm_fallback_error(retry, source),
+            },
+        )
+        .await
+    }
+
+    async fn get_npm_preferred_metadata_with_cache_fields_once<F>(
+        &self,
+        name: &str,
+        access: PublicNpmAccess<'_>,
+        accepts: Arc<F>,
+    ) -> Result<(TimedPackageMetadata, bool), LpmError>
+    where
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
         let cache_key = self.npm_preferred_metadata_cache_key(name, access);
         let mut timings = PackageMetadataFetchTimings::default();
         crate::timing::record_metadata_request(name);
@@ -1183,7 +1211,7 @@ impl RegistryClient {
             .read_preferred_cache_for_use::<false, NoProjection>(name, &cache_key)
             .await
         {
-            if cached.covers(None, &accepts) {
+            if cached.covers(None, &*accepts) {
                 timings.cache_read_ms = read_start.elapsed().as_millis();
                 timings.cache_hit = true;
                 crate::timing::record_metadata_cache_hit();
@@ -1212,7 +1240,7 @@ impl RegistryClient {
             name,
             access,
             None,
-            accepts,
+            move |version: &str| accepts(version),
             timings,
             flight_token,
         )
@@ -1656,6 +1684,34 @@ impl RegistryClient {
     }
 
     pub async fn get_npm_metadata_direct_resolution_with_timings<P: MetadataProjection>(
+        &self,
+        name: &str,
+        access: PublicNpmAccess<'_>,
+        freshness: MetadataFreshness,
+    ) -> Result<TimedDirectResolution<P>, LpmError> {
+        self.with_npm_install_auth_fallback(
+            name,
+            access,
+            |effective_access| {
+                Box::pin(async move {
+                    self.get_npm_metadata_direct_resolution_with_timings_once::<P>(
+                        name,
+                        effective_access,
+                        freshness,
+                    )
+                    .await
+                })
+            },
+            |error| self.is_npm_private_auth_error(error),
+            |orig, retry, source| match orig {
+                Some(orig) => Self::annotate_npm_fallback_rejection(orig, retry, source),
+                None => Self::annotate_npm_fallback_error(retry, source),
+            },
+        )
+        .await
+    }
+
+    async fn get_npm_metadata_direct_resolution_with_timings_once<P: MetadataProjection>(
         &self,
         name: &str,
         access: PublicNpmAccess<'_>,

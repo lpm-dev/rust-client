@@ -273,7 +273,7 @@ impl LpmDependencyProvider {
         );
         let direct_full = self
             .rt
-            .block_on(self.client.refetch_npm_metadata_direct_full(name))
+            .block_on(self.client.refetch_npm_metadata_direct_full_anonymous(name))
             .map_err(|e| {
                 fetch_error(name, e, |e| {
                     ProviderError::Registry(format!("npm:{name}: {e}"))

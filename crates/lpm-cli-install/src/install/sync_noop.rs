@@ -1298,6 +1298,49 @@ fn workspace_targets_linker_matches(
     true
 }
 
+fn workspace_targets_strict_hoist_matches_recorded_linkers(
+    workspace_root: &Path,
+    root_package: &lpm_workspace::PackageJson,
+    global: &lpm_cli_config::GlobalConfig,
+    state: &WorkspaceSyncNoopState,
+) -> bool {
+    let cli_strict = crate::linker_config::current_strict_hoist_override();
+    let root_declared_strict = root_package.lpm.as_ref().and_then(|l| l.strict_hoist);
+    for target in &state.targets {
+        let Ok(target_linker) = lpm_linker::LinkerMode::parse_str(&target.linker) else {
+            return false;
+        };
+        if crate::linker_config::validate_linker_strict_hoist_combination_from_declared(
+            target_linker,
+            cli_strict,
+            target.declared_linker.as_deref(),
+            target.declared_strict_hoist,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let is_root = target.rel_path == ".";
+        let target_dir = if is_root {
+            workspace_root.to_path_buf()
+        } else {
+            workspace_root.join(&target.rel_path)
+        };
+        let target_strict = crate::linker_config::resolve_effective_strict_hoist_from_declared(
+            target_linker,
+            cli_strict,
+            target.declared_strict_hoist,
+            (!is_root).then_some(root_declared_strict).flatten(),
+            global,
+            &target_dir,
+        );
+        if target_strict != target.strict_hoist {
+            return false;
+        }
+    }
+    true
+}
+
 fn workspace_targets_import_method_matches(
     workspace_root: &Path,
     global: &lpm_cli_config::GlobalConfig,
@@ -1383,6 +1426,8 @@ struct WorkspaceSyncNoopState {
     resolution_mode_override_active: bool,
     #[serde(default)]
     linker_override_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linker_override_base: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     global_resolution_mode: Option<String>,
     no_engine_strict: bool,
@@ -1722,21 +1767,50 @@ fn check_workspace_fresh_fast_inner(
         global,
         workspace_root,
     );
+    let one_run_linker_override_matches = cli_linker.is_none()
+        && crate::linker_config::read_linker_env()
+            .ok()
+            .flatten()
+            .is_none()
+        && state.linker_override_base.as_deref() == Some(linker.as_str());
+    let linker_and_strict_hoist_match = if one_run_linker_override_matches {
+        lpm_linker::LinkerMode::parse_str(&state.linker)
+            .ok()
+            .is_some_and(|recorded_linker| {
+                let recorded_root_strict =
+                    crate::linker_config::resolve_effective_strict_hoist_for_linker(
+                        recorded_linker,
+                        crate::linker_config::current_strict_hoist_override(),
+                        Some(root_package),
+                        global,
+                        workspace_root,
+                    );
+                recorded_root_strict == state.strict_hoist
+                    && workspace_targets_strict_hoist_matches_recorded_linkers(
+                        workspace_root,
+                        root_package,
+                        global,
+                        &state,
+                    )
+            })
+    } else {
+        linker.as_str() == state.linker
+            && strict_hoist == state.strict_hoist
+            && workspace_targets_linker_matches(
+                workspace_root,
+                root_package,
+                global,
+                cli_linker,
+                &state,
+            )
+    };
     let current_virtual_store_id = read_project_layout_store_id(workspace_root);
-    if linker.as_str() != state.linker
-        || strict_hoist != state.strict_hoist
+    if !linker_and_strict_hoist_match
         || current_virtual_store_id != state.virtual_store_id
         || integrity.as_str() != state.integrity
         || package_import_method.as_str() != recorded_import_method
         || auto_install_peers != state.auto_install_peers
         || dedupe_peer_dependents != state.dedupe_peer_dependents
-        || !workspace_targets_linker_matches(
-            workspace_root,
-            root_package,
-            global,
-            cli_linker,
-            &state,
-        )
         || !workspace_targets_import_method_matches(
             workspace_root,
             global,
@@ -3181,15 +3255,44 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             root,
         );
         let virtual_store_id = read_project_layout_store_id(root);
-        let linker_override_active = options
+        let explicit_cli_linker = options
             .linker_override
-            .or_else(crate::linker_config::current_linker_override)
-            .is_some()
+            .or_else(crate::linker_config::current_linker_override);
+        let linker_override_active = explicit_cli_linker.is_some()
             || crate::linker_config::read_linker_env()
                 .ok()
                 .flatten()
                 .is_some()
             || crate::linker_config::current_strict_hoist_override().is_some();
+        let linker_override_base = explicit_cli_linker.and_then(|_| {
+            let (root_persistent, _) =
+                crate::linker_config::resolve_persistent_linker_with_source_and_workspace_root(
+                    &watch_snapshot.root_package,
+                    None,
+                    &global,
+                    true,
+                )
+                .ok()?;
+            let root_declared = watch_snapshot
+                .root_package
+                .lpm
+                .as_ref()
+                .and_then(|l| l.linker.as_deref());
+            let any_target_differs = root_persistent != linker
+                || targets.iter().any(|target| {
+                    let is_root = target.rel_path == ".";
+                    resolve_target_linker_from_declared(
+                        None,
+                        None,
+                        target.declared_linker.as_deref(),
+                        (!is_root).then_some(root_declared).flatten(),
+                        &global,
+                        target.react_native_auto_hoisted,
+                    )
+                    .is_none_or(|configured| configured.as_str() != target.linker)
+                });
+            any_target_differs.then(|| root_persistent.as_str().to_string())
+        });
         Ok(WorkspaceSyncNoopState {
             schema: WORKSPACE_SYNC_NOOP_SCHEMA,
             unshared_packages: WorkspaceRecord::of(&canonical, workspace),
@@ -3220,6 +3323,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             managed_policy_stamp,
             resolution_mode_override_active,
             linker_override_active,
+            linker_override_base,
             global_resolution_mode,
             no_engine_strict: options.no_engine_strict,
             has_node_engines,
@@ -6779,6 +6883,7 @@ mod tests {
                 managed_policy_stamp: None,
                 resolution_mode_override_active: false,
                 linker_override_active,
+                linker_override_base: None,
                 global_resolution_mode: None,
                 no_engine_strict: false,
                 has_node_engines: false,
@@ -6937,6 +7042,7 @@ mod tests {
             managed_policy_stamp: None,
             resolution_mode_override_active: false,
             linker_override_active: false,
+            linker_override_base: None,
             global_resolution_mode: None,
             no_engine_strict: false,
             has_node_engines: false,

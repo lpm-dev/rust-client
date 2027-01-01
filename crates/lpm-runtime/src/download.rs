@@ -1382,7 +1382,7 @@ async fn verify_checksum_with_shasums(
         format!("sha256-{}", expected_hash.to_ascii_lowercase()),
     );
 
-    tracing::warn!(
+    tracing::debug!(
         target: "lpm_runtime::download",
         url = %shasums_url,
         "Node runtime SHASUMS256 verified via upstream HTTPS only — no GPG signature check. Trust is anchored on nodejs.org TLS; a CA-trusted MITM or mirror operator can substitute the asset + checksum together.",

@@ -1033,10 +1033,13 @@ impl RegistryClient {
             LpmError::NotFound(detail) if detail.trim().is_empty() => LpmError::NotFound(format!(
                 "package '{name}' was not found in the npm registry. Check the package name."
             )),
-            LpmError::RegistryHttp(mut answer)
-                if answer.status == 404 && !answer.message_from_registry =>
-            {
-                answer.message = format!("package '{name}' was not found in the npm registry");
+            LpmError::RegistryHttp(mut answer) => {
+                if answer.subject.is_none() {
+                    answer.subject = Some(name.to_owned());
+                }
+                if answer.status == 404 && !answer.message_from_registry {
+                    answer.message = format!("package '{name}' was not found in the npm registry");
+                }
                 LpmError::RegistryHttp(answer)
             }
             error => error,
@@ -1098,17 +1101,18 @@ impl RegistryClient {
             .await
     }
 
-    async fn send_policy_metadata_request_on_lane(
-        &self,
+    async fn send_policy_metadata_request_on_lane<'c>(
+        &'c self,
         request_builder: reqwest::RequestBuilder,
         lane: usize,
-    ) -> Result<MetadataResponse<'_>, LpmError> {
+        auth: Option<&'c crate::npmrc::RegistryAuth>,
+    ) -> Result<MetadataResponse<'c>, LpmError> {
         let request = request_builder
             .build()
             .map_err(|error| LpmError::Network(format!("failed to build request: {error}")))?;
-        let replay = MetadataReplay::of(self, &request, MetadataRoute::PolicyLane(lane));
+        let replay = MetadataReplay::of(self, &request, MetadataRoute::PolicyLane { lane, auth });
         let response = self
-            .send_built_policy_metadata_request_on_lane(request, lane)
+            .send_built_policy_metadata_request_on_lane(request, lane, auth)
             .await?;
         Ok(MetadataResponse::new(response, replay))
     }
@@ -1123,6 +1127,7 @@ impl RegistryClient {
         &self,
         request: reqwest::Request,
         lane: usize,
+        auth: Option<&crate::npmrc::RegistryAuth>,
     ) -> Result<reqwest::Response, LpmError> {
         let provider = super::http::PolicyMetadataClientProvider {
             http: self.http.as_ref(),
@@ -1132,7 +1137,7 @@ impl RegistryClient {
             .send_request_with_retry_and_client_provider(
                 request,
                 None,
-                None,
+                auth,
                 &provider,
                 super::transport::FailedAnswer::Error,
             )
@@ -2515,6 +2520,27 @@ impl RegistryClient {
         name: &str,
         access: PublicNpmAccess<'_>,
     ) -> Result<FullPackageMetadataOutcome, LpmError> {
+        self.with_npm_install_auth_fallback(
+            name,
+            access,
+            |effective_access| async move {
+                self.revalidate_npm_metadata_direct_full_once(name, effective_access)
+                    .await
+            },
+            |error| self.is_npm_private_auth_error(error),
+            |orig, retry, source| match orig {
+                Some(orig) => Self::annotate_npm_fallback_rejection(orig, retry, source),
+                None => Self::annotate_npm_fallback_error(retry, source),
+            },
+        )
+        .await
+    }
+
+    async fn revalidate_npm_metadata_direct_full_once(
+        &self,
+        name: &str,
+        access: PublicNpmAccess<'_>,
+    ) -> Result<FullPackageMetadataOutcome, LpmError> {
         crate::timing::record_metadata_request(name);
         // Separate namespace from earlier full-metadata cache entries so stale
         // cached documents lacking display fields are never served on 304.
@@ -2646,6 +2672,30 @@ impl RegistryClient {
     }
 
     async fn get_npm_metadata_direct_inner(
+        &self,
+        name: &str,
+        cache_policy: MetadataCachePolicy,
+        access: PublicNpmAccess<'_>,
+    ) -> Result<TimedPackageMetadata, LpmError> {
+        self.with_npm_install_auth_fallback(
+            name,
+            access,
+            |effective_access| {
+                Box::pin(async move {
+                    self.get_npm_metadata_direct_once(name, cache_policy, effective_access)
+                        .await
+                })
+            },
+            |error| self.is_npm_private_auth_error(error),
+            |orig, retry, source| match orig {
+                Some(orig) => Self::annotate_npm_fallback_rejection(orig, retry, source),
+                None => Self::annotate_npm_fallback_error(retry, source),
+            },
+        )
+        .await
+    }
+
+    async fn get_npm_metadata_direct_once(
         &self,
         name: &str,
         cache_policy: MetadataCachePolicy,
@@ -3070,6 +3120,158 @@ impl RegistryClient {
     }
 
     async fn get_npm_selected_version_with_timings_and_source(
+        &self,
+        name: &str,
+        version: &str,
+        from_history: bool,
+        access: PublicNpmAccess<'_>,
+    ) -> (
+        Result<(TimedPackageMetadata, Option<ProjectionSource>), LpmError>,
+        PackageMetadataFetchTimings,
+    ) {
+        if !access.is_anonymous() {
+            return self
+                .get_npm_selected_version_with_timings_and_source_once(
+                    name,
+                    version,
+                    from_history,
+                    access,
+                )
+                .await;
+        }
+        let Some(scope) = self.eligible_npm_fallback_scope_for_package(name) else {
+            return self
+                .get_npm_selected_version_with_timings_and_source_once(
+                    name,
+                    version,
+                    from_history,
+                    access,
+                )
+                .await;
+        };
+        let preauth = if let Some(resolved) = self.memoized_npm_fallback_for_scope(&scope) {
+            Some(resolved)
+        } else if !self.is_npm_fallback_scope_rejected(&scope)
+            && self.has_persisted_private_npm_scope_marker(&scope)
+        {
+            self.resolve_npm_install_fallback().await
+        } else {
+            None
+        };
+        if let Some(resolved) = preauth {
+            let (auth_result, auth_timings) = self
+                .get_npm_selected_version_with_timings_and_source_once(
+                    name,
+                    version,
+                    from_history,
+                    PublicNpmAccess::with_auth(Some(&resolved.auth)),
+                )
+                .await;
+            match auth_result {
+                Ok(value) => {
+                    self.memoize_npm_fallback_scope(&scope);
+                    return (Ok(value), auth_timings);
+                }
+                Err(retry_error) if self.is_npm_private_auth_error(&retry_error) => {
+                    if self.is_npm_unauthorized_error(&retry_error) {
+                        self.mark_npm_fallback_credential_rejected_401(&scope);
+                    }
+                    let (anon_result, mut anon_timings) = self
+                        .get_npm_selected_version_with_timings_and_source_once(
+                            name,
+                            version,
+                            from_history,
+                            PublicNpmAccess::ANONYMOUS,
+                        )
+                        .await;
+                    anon_timings.add_attempt(&auth_timings);
+                    return match anon_result {
+                        Ok((mut fetched, source)) => {
+                            self.mark_npm_fallback_scope_rejected(&scope);
+                            fetched.timings.add_attempt(&auth_timings);
+                            (Ok((fetched, source)), anon_timings)
+                        }
+                        Err(anon_error) if self.is_npm_private_auth_error(&anon_error) => (
+                            Err(Self::annotate_npm_fallback_rejection(
+                                anon_error,
+                                retry_error,
+                                resolved.source,
+                            )),
+                            anon_timings,
+                        ),
+                        Err(anon_error) => (Err(anon_error), anon_timings),
+                    };
+                }
+                Err(error) => {
+                    if self.prefer_offline() {
+                        let (anon_result, mut anon_timings) = self
+                            .get_npm_selected_version_with_timings_and_source_once(
+                                name,
+                                version,
+                                from_history,
+                                PublicNpmAccess::ANONYMOUS,
+                            )
+                            .await;
+                        if let Ok((mut fetched, source)) = anon_result {
+                            anon_timings.add_attempt(&auth_timings);
+                            fetched.timings.add_attempt(&auth_timings);
+                            return (Ok((fetched, source)), anon_timings);
+                        }
+                    }
+                    return (Err(error), auth_timings);
+                }
+            }
+        }
+        let (first_result, first_timings) = self
+            .get_npm_selected_version_with_timings_and_source_once(
+                name,
+                version,
+                from_history,
+                PublicNpmAccess::ANONYMOUS,
+            )
+            .await;
+        match first_result {
+            Ok(value) => (Ok(value), first_timings),
+            Err(error) if self.is_npm_private_auth_error(&error) => {
+                let Some(resolved) = self.resolve_npm_install_fallback().await else {
+                    return (Err(error), first_timings);
+                };
+                let (retry_result, mut retry_timings) = self
+                    .get_npm_selected_version_with_timings_and_source_once(
+                        name,
+                        version,
+                        from_history,
+                        PublicNpmAccess::with_auth(Some(&resolved.auth)),
+                    )
+                    .await;
+                retry_timings.add_attempt(&first_timings);
+                match retry_result {
+                    Ok((mut fetched, source)) => {
+                        self.memoize_npm_fallback_scope(&scope);
+                        fetched.timings.add_attempt(&first_timings);
+                        (Ok((fetched, source)), retry_timings)
+                    }
+                    Err(retry_error) if self.is_npm_private_auth_error(&retry_error) => {
+                        if self.is_npm_unauthorized_error(&retry_error) {
+                            self.mark_npm_fallback_credential_rejected_401(&scope);
+                        }
+                        (
+                            Err(Self::annotate_npm_fallback_rejection(
+                                error,
+                                retry_error,
+                                resolved.source,
+                            )),
+                            retry_timings,
+                        )
+                    }
+                    Err(retry_error) => (Err(retry_error), retry_timings),
+                }
+            }
+            Err(error) => (Err(error), first_timings),
+        }
+    }
+
+    async fn get_npm_selected_version_with_timings_and_source_once(
         &self,
         name: &str,
         version: &str,
@@ -3960,6 +4162,19 @@ impl RegistryClient {
         })
     }
 
+    /// Anonymous-only direct full packument refetch for Worker proxy fallback
+    /// paths, ensuring `LPM_NPM_ROUTE=proxy` never consults fallback credentials.
+    pub fn refetch_npm_metadata_direct_full_anonymous<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_metadata_direct_full_once(name, false, false, PublicNpmAccess::ANONYMOUS)
+                .await
+                .map(|(metadata, _)| metadata)
+        })
+    }
+
     pub fn refetch_npm_metadata_direct_full_for_resolver<'fut>(
         &'fut self,
         name: &'fut str,
@@ -3970,14 +4185,59 @@ impl RegistryClient {
         })
     }
 
+    /// Anonymous-only direct full packument refetch for Worker proxy fallback
+    /// paths, ensuring `LPM_NPM_ROUTE=proxy` never consults fallback credentials.
+    pub fn refetch_npm_metadata_direct_full_for_resolver_anonymous<'fut>(
+        &'fut self,
+        name: &'fut str,
+    ) -> lpm_common::BoxFuture<'fut, Result<std::sync::Arc<PackageMetadata>, LpmError>> {
+        Box::pin(async move {
+            self.get_npm_metadata_direct_full_for_resolver_once(
+                name,
+                false,
+                false,
+                PublicNpmAccess::ANONYMOUS,
+            )
+            .await
+        })
+    }
+
     async fn get_npm_metadata_direct_full_for_resolver_inner(
         &self,
         name: &str,
         use_cache: bool,
         use_validator: bool,
     ) -> Result<std::sync::Arc<PackageMetadata>, LpmError> {
+        self.with_npm_install_auth_fallback(
+            name,
+            PublicNpmAccess::ANONYMOUS,
+            |access| async move {
+                self.get_npm_metadata_direct_full_for_resolver_once(
+                    name,
+                    use_cache,
+                    use_validator,
+                    access,
+                )
+                .await
+            },
+            |error| self.is_npm_private_auth_error(error),
+            |orig, retry, source| match orig {
+                Some(orig) => Self::annotate_npm_fallback_rejection(orig, retry, source),
+                None => Self::annotate_npm_fallback_error(retry, source),
+            },
+        )
+        .await
+    }
+
+    async fn get_npm_metadata_direct_full_for_resolver_once(
+        &self,
+        name: &str,
+        use_cache: bool,
+        use_validator: bool,
+        access: PublicNpmAccess<'_>,
+    ) -> Result<std::sync::Arc<PackageMetadata>, LpmError> {
         crate::timing::record_metadata_request(name);
-        let cache_key = self.npm_direct_full_resolver_metadata_cache_key(name);
+        let cache_key = self.npm_access_cache_key("npm-direct-full-resolver", name, access);
         let resolver_memory_key = self.direct_metadata_memory_cache_key(&cache_key);
         let flight_token = metadata_fetch_flight_token(&cache_key);
 
@@ -4052,10 +4312,13 @@ impl RegistryClient {
         };
         let npm_url = npm_packument_url(&self.npm_registry_url, name);
         let req = self
-            .npm_registry_get(&npm_url, "application/json", PublicNpmAccess::ANONYMOUS)
+            .npm_registry_get(&npm_url, "application/json", access)
             .await?;
         let req = Self::apply_cached_etag(req, cache_validator.as_ref());
-        let mut response = match self.send_package_metadata_request(req).await {
+        let mut response = match self
+            .send_package_metadata_request_with_npmrc_auth(req, access.auth())
+            .await
+        {
             Ok(r) => r,
             Err(e) => return finish!(Err(Self::identify_empty_metadata_not_found(name, e))),
         };
@@ -4081,9 +4344,12 @@ impl RegistryClient {
                 return finish!(Ok(value));
             }
             let retry_req = self
-                .npm_registry_get(&npm_url, "application/json", PublicNpmAccess::ANONYMOUS)
+                .npm_registry_get(&npm_url, "application/json", access)
                 .await?;
-            response = match self.send_package_metadata_request(retry_req).await {
+            response = match self
+                .send_package_metadata_request_with_npmrc_auth(retry_req, access.auth())
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => return finish!(Err(Self::identify_empty_metadata_not_found(name, e))),
             };
@@ -4141,15 +4407,55 @@ impl RegistryClient {
         use_cache: bool,
         use_validator: bool,
     ) -> Result<PackageMetadata, LpmError> {
+        self.get_npm_metadata_direct_full_inner_with_hit(name, use_cache, use_validator)
+            .await
+            .map(|(metadata, _)| metadata)
+    }
+
+    async fn get_npm_metadata_direct_full_inner_with_hit(
+        &self,
+        name: &str,
+        use_cache: bool,
+        use_validator: bool,
+    ) -> Result<(PackageMetadata, bool), LpmError> {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        self.with_npm_install_auth_fallback(
+            name,
+            PublicNpmAccess::ANONYMOUS,
+            |access| {
+                let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async move {
+                    let (metadata, hit) = self
+                        .get_npm_metadata_direct_full_once(name, use_cache, use_validator, access)
+                        .await?;
+                    Ok((metadata, hit && attempt == 0))
+                }
+            },
+            |error| self.is_npm_private_auth_error(error),
+            |orig, retry, source| match orig {
+                Some(orig) => Self::annotate_npm_fallback_rejection(orig, retry, source),
+                None => Self::annotate_npm_fallback_error(retry, source),
+            },
+        )
+        .await
+    }
+
+    async fn get_npm_metadata_direct_full_once(
+        &self,
+        name: &str,
+        use_cache: bool,
+        use_validator: bool,
+        access: PublicNpmAccess<'_>,
+    ) -> Result<(PackageMetadata, bool), LpmError> {
         crate::timing::record_metadata_request(name);
-        let cache_key = self.npm_direct_full_metadata_cache_key(name);
+        let cache_key = self.npm_access_cache_key("npm-direct-full", name, access);
         if use_cache
             && let Some((cached, _etag)) = self.read_metadata_cache_async(&cache_key).await
             && batch_metadata_entry_matches_name(name, &cached)
         {
             crate::timing::record_metadata_cache_hit();
             tracing::debug!("metadata cache hit (direct): npm-full:{name}");
-            return Ok(cached);
+            return Ok((cached, true));
         }
         crate::timing::record_metadata_cache_miss();
 
@@ -4169,15 +4475,15 @@ impl RegistryClient {
         };
         let npm_url = npm_packument_url(&self.npm_registry_url, name);
         let req = self
-            .http
-            .for_url_inner(&npm_url)
-            .await?
-            .get(&npm_url)
-            .header("Accept", "application/json");
+            .npm_registry_get(&npm_url, "application/json", access)
+            .await?;
         let req = Self::apply_cached_etag(req, cache_validator.as_ref());
-        let mut response = match self.send_package_metadata_request(req).await {
+        let mut response = match self
+            .send_package_metadata_request_with_npmrc_auth(req, access.auth())
+            .await
+        {
             Ok(r) => r,
-            Err(e) => return finish!(Err(e)),
+            Err(e) => return finish!(Err(Self::identify_empty_metadata_not_found(name, e))),
         };
         if use_validator && response.status() == reqwest::StatusCode::NOT_MODIFIED {
             if let Some(cached) = self
@@ -4190,20 +4496,17 @@ impl RegistryClient {
                 .await
             {
                 tracing::debug!("metadata cache revalidated (direct full 304): npm:{name}");
-                return finish!(Ok(cached.value));
+                return finish!(Ok((cached.value, false)));
             }
+            let retry_req = self
+                .npm_registry_get(&npm_url, "application/json", access)
+                .await?;
             response = match self
-                .send_package_metadata_request(
-                    self.http
-                        .for_url_inner(&npm_url)
-                        .await?
-                        .get(&npm_url)
-                        .header("Accept", "application/json"),
-                )
+                .send_package_metadata_request_with_npmrc_auth(retry_req, access.auth())
                 .await
             {
                 Ok(r) => r,
-                Err(e) => return finish!(Err(e)),
+                Err(e) => return finish!(Err(Self::identify_empty_metadata_not_found(name, e))),
             };
         }
         let etag = Self::response_etag(&response);
@@ -4228,7 +4531,7 @@ impl RegistryClient {
             etag.as_deref(),
             cache_directive,
         );
-        finish!(Ok(metadata))
+        finish!(Ok((metadata, false)))
     }
 
     /// Fetch npm package metadata from the configured LPM Worker proxy
@@ -4399,9 +4702,52 @@ impl RegistryClient {
         })
     }
 
-    /// Fetch a single exact-version full display document (`/{name}/{version}`)
-    /// on any supported route without projecting from abbreviated packument
-    /// caches that omit `description`, `license`, `homepage`, `bin`, and
+    async fn fetch_npm_version_metadata_full_direct(
+        &self,
+        name: &str,
+        version: &str,
+        encoded_version: &str,
+        access: PublicNpmAccess<'_>,
+    ) -> Result<PackageMetadata, LpmError> {
+        let npm_url = format!(
+            "{}/{}",
+            npm_packument_url(&self.npm_registry_url, name),
+            encoded_version
+        );
+        let safe_base_url = lpm_common::safe_url_origin(&self.npm_registry_url);
+        let request = self
+            .npm_registry_get(&npm_url, "application/json", access)
+            .await?;
+        let response = self
+            .send_package_metadata_request_with_npmrc_auth(request, access.auth())
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(match status.as_u16() {
+                404 | 410 => {
+                    LpmError::NotFound(format!("{name}@{version} not found at {safe_base_url}"))
+                }
+                401 => LpmError::AuthRequired,
+                403 => LpmError::Forbidden(format!(
+                    "forbidden ({status}) fetching {name}@{version} from {safe_base_url}"
+                )),
+                _ => LpmError::Registry(format!(
+                    "registry {safe_base_url} returned HTTP {status} for {name}@{version}"
+                )),
+            });
+        }
+        let (manifest, _) =
+            super::body::parse_capped_metadata_with_timing_limit::<VersionMetadata>(
+                response,
+                MAX_VERSION_METADATA_BYTES,
+                &format!("get_npm_version_metadata_full_routed {name}@{version} @ {safe_base_url}"),
+            )
+            .await?;
+        package_metadata_from_version_doc(name, version, manifest)
+    }
+
+    /// Fetch full version metadata (`GET /<name>/<version>` with `Accept: application/json`)
+    /// along the package's configured route, including fields like `engines` and
     /// `devDependencies`.
     pub fn get_npm_version_metadata_full_routed<'fut>(
         &'fut self,
@@ -4411,45 +4757,62 @@ impl RegistryClient {
     ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
         Box::pin(async move {
             let encoded_version = urlencoding::encode(version);
-            let (response, safe_base_url) = match &route {
-                crate::UpstreamRoute::NpmDirect | crate::UpstreamRoute::LpmWorker => {
-                    let npm_url = format!(
-                        "{}/{}",
-                        npm_packument_url(&self.npm_registry_url, name),
-                        encoded_version
-                    );
-                    let request = self
-                        .npm_registry_get(&npm_url, "application/json", PublicNpmAccess::ANONYMOUS)
-                        .await?;
-                    let response = self
-                        .send_package_metadata_request_with_npmrc_auth(request, None)
-                        .await?;
-                    (
-                        response,
-                        lpm_common::safe_url_origin(&self.npm_registry_url),
+            match &route {
+                crate::UpstreamRoute::NpmDirect => {
+                    self.with_npm_install_auth_fallback(
+                        name,
+                        PublicNpmAccess::ANONYMOUS,
+                        |access| {
+                            let encoded = encoded_version.as_ref();
+                            async move {
+                                self.fetch_npm_version_metadata_full_direct(
+                                    name, version, encoded, access,
+                                )
+                                .await
+                            }
+                        },
+                        |error| self.is_npm_private_auth_error(error),
+                        |orig, retry, source| match orig {
+                            Some(orig) => {
+                                Self::annotate_npm_fallback_rejection(orig, retry, source)
+                            }
+                            None => Self::annotate_npm_fallback_error(retry, source),
+                        },
                     )
+                    .await
+                }
+                crate::UpstreamRoute::LpmWorker => {
+                    self.fetch_npm_version_metadata_full_direct(
+                        name,
+                        version,
+                        encoded_version.as_ref(),
+                        PublicNpmAccess::ANONYMOUS,
+                    )
+                    .await
                 }
                 crate::UpstreamRoute::Custom { target, auth } => {
                     if self.is_npm_registry(&target.base_url) {
-                        let npm_url = format!(
-                            "{}/{}",
-                            npm_packument_url(&self.npm_registry_url, name),
-                            encoded_version
-                        );
-                        let request = self
-                            .npm_registry_get(
-                                &npm_url,
-                                "application/json",
-                                PublicNpmAccess::with_auth(auth.as_deref()),
-                            )
-                            .await?;
-                        let response = self
-                            .send_package_metadata_request_with_npmrc_auth(request, auth.as_deref())
-                            .await?;
-                        (
-                            response,
-                            lpm_common::safe_url_origin(&self.npm_registry_url),
+                        self.with_npm_install_auth_fallback(
+                            name,
+                            PublicNpmAccess::with_auth(auth.as_deref()),
+                            |access| {
+                                let encoded = encoded_version.as_ref();
+                                async move {
+                                    self.fetch_npm_version_metadata_full_direct(
+                                        name, version, encoded, access,
+                                    )
+                                    .await
+                                }
+                            },
+                            |error| self.is_npm_private_auth_error(error),
+                            |orig, retry, source| match orig {
+                                Some(orig) => {
+                                    Self::annotate_npm_fallback_rejection(orig, retry, source)
+                                }
+                                None => Self::annotate_npm_fallback_error(retry, source),
+                            },
                         )
+                        .await
                     } else {
                         let destination = RequestDestination::parse(&format!(
                             "{}/{encoded_version}",
@@ -4464,34 +4827,36 @@ impl RegistryClient {
                         let response = self
                             .send_metadata_request_with_npmrc_auth(request, auth.as_deref())
                             .await?;
-                        (response, lpm_common::safe_url_origin(&target.base_url))
+                        let safe_base_url = lpm_common::safe_url_origin(&target.base_url);
+                        let status = response.status();
+                        if !status.is_success() {
+                            return Err(match status.as_u16() {
+                                404 | 410 => LpmError::NotFound(format!(
+                                    "{name}@{version} not found at {safe_base_url}"
+                                )),
+                                401 => LpmError::AuthRequired,
+                                403 => LpmError::Forbidden(format!(
+                                    "forbidden ({status}) fetching {name}@{version} from {safe_base_url}"
+                                )),
+                                _ => LpmError::Registry(format!(
+                                    "registry {safe_base_url} returned HTTP {status} for {name}@{version}"
+                                )),
+                            });
+                        }
+                        let (manifest, _) = super::body::parse_capped_metadata_with_timing_limit::<
+                            VersionMetadata,
+                        >(
+                            response,
+                            MAX_VERSION_METADATA_BYTES,
+                            &format!(
+                                "get_npm_version_metadata_full_routed {name}@{version} @ {safe_base_url}"
+                            ),
+                        )
+                        .await?;
+                        package_metadata_from_version_doc(name, version, manifest)
                     }
                 }
-            };
-            let status = response.status();
-            if !status.is_success() {
-                return Err(match status.as_u16() {
-                    404 | 410 => {
-                        LpmError::NotFound(format!("{name}@{version} not found at {safe_base_url}"))
-                    }
-                    401 => LpmError::AuthRequired,
-                    403 => LpmError::Forbidden(format!(
-                        "forbidden ({status}) fetching {name}@{version} from {safe_base_url}"
-                    )),
-                    _ => LpmError::Registry(format!(
-                        "registry {safe_base_url} returned HTTP {status} for {name}@{version}"
-                    )),
-                });
             }
-            let (manifest, _) = super::body::parse_capped_metadata_with_timing_limit::<
-                VersionMetadata,
-            >(
-                response,
-                MAX_VERSION_METADATA_BYTES,
-                &format!("get_npm_version_metadata_full_routed {name}@{version} @ {safe_base_url}"),
-            )
-            .await?;
-            package_metadata_from_version_doc(name, version, manifest)
         })
     }
 
@@ -4506,10 +4871,20 @@ impl RegistryClient {
     ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
         Box::pin(async move {
             match route {
-                crate::UpstreamRoute::NpmDirect | crate::UpstreamRoute::LpmWorker => self
+                crate::UpstreamRoute::NpmDirect => self
                     .get_npm_version_metadata_direct_with_timings(name, version)
                     .await
                     .map(|result| result.metadata),
+                crate::UpstreamRoute::LpmWorker => self
+                    .get_npm_selected_version_with_timings_and_source_once(
+                        name,
+                        version,
+                        false,
+                        PublicNpmAccess::ANONYMOUS,
+                    )
+                    .await
+                    .0
+                    .map(|(fetched, _)| fetched.metadata),
                 crate::UpstreamRoute::Custom { target, auth } => {
                     if self.is_npm_registry(&target.base_url) {
                         return self
@@ -4711,6 +5086,31 @@ impl RegistryClient {
                     )
                     .await
                     .map(|timed| timed.metadata),
+                crate::UpstreamRoute::Custom { target, auth }
+                    if self.is_npm_registry(&target.base_url) =>
+                {
+                    if auth.is_some() || !self.is_strict_default_npm_registry_url(&target.base_url)
+                    {
+                        self.get_npm_release_times_direct_full_once_with_strategy(
+                            name,
+                            true,
+                            expected_modified,
+                            suffix_hint.map(SuffixRangeStrategy::FromAbbreviated),
+                            PublicNpmAccess::with_auth(auth.as_deref()),
+                        )
+                        .await
+                        .map(|timed| timed.metadata)
+                    } else {
+                        self.get_npm_release_times_direct_full_inner_with_timings(
+                            name,
+                            true,
+                            expected_modified,
+                            suffix_hint,
+                        )
+                        .await
+                        .map(|timed| timed.metadata)
+                    }
+                }
                 crate::UpstreamRoute::Custom { target, auth } => self
                     .get_npm_release_times_from_full_for_modified(
                         &target.base_url,
@@ -5008,19 +5408,16 @@ impl RegistryClient {
         }
 
         crate::timing::record_rpc(rpc_start.elapsed());
-        self.get_npm_release_times_direct_full_inner(name, true)
-            .await
-    }
-
-    async fn get_npm_release_times_direct_full_inner(
-        &self,
-        name: &str,
-        use_cache: bool,
-    ) -> Result<ReleaseTimeMetadata, LpmError> {
         Ok(Arc::unwrap_or_clone(
-            self.get_npm_release_times_direct_full_inner_with_timings(name, use_cache, None, None)
-                .await?
-                .metadata,
+            self.get_npm_release_times_direct_full_once_with_strategy(
+                name,
+                true,
+                None,
+                None,
+                PublicNpmAccess::ANONYMOUS,
+            )
+            .await?
+            .metadata,
         ))
     }
 
@@ -5047,8 +5444,38 @@ impl RegistryClient {
         expected_modified: Option<&str>,
         suffix_strategy: Option<SuffixRangeStrategy<'_>>,
     ) -> Result<TimedReleaseTimeMetadata, LpmError> {
+        self.with_npm_install_auth_fallback(
+            name,
+            PublicNpmAccess::ANONYMOUS,
+            |access| async move {
+                self.get_npm_release_times_direct_full_once_with_strategy(
+                    name,
+                    use_cache,
+                    expected_modified,
+                    suffix_strategy,
+                    access,
+                )
+                .await
+            },
+            |error| self.is_npm_private_auth_error(error),
+            |orig, retry, source| match orig {
+                Some(orig) => Self::annotate_npm_fallback_rejection(orig, retry, source),
+                None => Self::annotate_npm_fallback_error(retry, source),
+            },
+        )
+        .await
+    }
+
+    async fn get_npm_release_times_direct_full_once_with_strategy(
+        &self,
+        name: &str,
+        use_cache: bool,
+        expected_modified: Option<&str>,
+        suffix_strategy: Option<SuffixRangeStrategy<'_>>,
+        access: PublicNpmAccess<'_>,
+    ) -> Result<TimedReleaseTimeMetadata, LpmError> {
         crate::timing::record_metadata_request(name);
-        let cache_key = self.npm_direct_release_times_cache_key(name);
+        let cache_key = self.npm_access_cache_key("npm-direct-release-times", name, access);
         let memory_cache_key = self.direct_metadata_memory_cache_key(&cache_key);
         let mut timings = PackageMetadataFetchTimings::default();
         let memory_read_start = std::time::Instant::now();
@@ -5086,7 +5513,7 @@ impl RegistryClient {
                 }
                 modified_skew_detected = true;
             }
-            let full_cache_key = self.npm_direct_full_metadata_cache_key(name);
+            let full_cache_key = self.npm_access_cache_key("npm-direct-full", name, access);
             if let Some(cached) = self
                 .read_metadata_cache_entry_as_async::<ReleaseTimeMetadata>(&full_cache_key)
                 .await
@@ -5218,10 +5645,11 @@ impl RegistryClient {
                     .header("Accept", "application/json")
                     .header(reqwest::header::ACCEPT_ENCODING, "identity")
                     .header(reqwest::header::RANGE, format!("bytes=-{range_bytes}"));
+                let suffix_req = apply_npmrc_auth(suffix_req, &npm_url, access.auth())?;
                 let suffix_req = Self::apply_cached_etag(suffix_req, cache_validator.as_ref());
                 let suffix_http_start = std::time::Instant::now();
                 match self
-                    .send_policy_metadata_request_on_lane(suffix_req, lane)
+                    .send_policy_metadata_request_on_lane(suffix_req, lane, access.auth())
                     .await
                 {
                     Ok(resp) if use_cache && resp.status() == reqwest::StatusCode::NOT_MODIFIED => {
@@ -5409,9 +5837,13 @@ impl RegistryClient {
                 .await?
                 .get(&npm_url)
                 .header("Accept", "application/json");
+            let req = apply_npmrc_auth(req, &npm_url, access.auth())?;
             let req = Self::apply_cached_etag(req, cache_validator.as_ref());
             let http_start = std::time::Instant::now();
-            match self.send_policy_metadata_request_on_lane(req, lane).await {
+            match self
+                .send_policy_metadata_request_on_lane(req, lane, access.auth())
+                .await
+            {
                 Ok(response) => {
                     timings.http_ms = timings
                         .http_ms
@@ -5450,15 +5882,15 @@ impl RegistryClient {
             }
             timings.cache_after_304_ms = cache_304_start.elapsed().as_millis();
             let retry_http_start = std::time::Instant::now();
+            let retry_req = self
+                .http
+                .for_policy_metadata_url_lane(&npm_url, lane)
+                .await?
+                .get(&npm_url)
+                .header("Accept", "application/json");
+            let retry_req = apply_npmrc_auth(retry_req, &npm_url, access.auth())?;
             response = match self
-                .send_policy_metadata_request_on_lane(
-                    self.http
-                        .for_policy_metadata_url_lane(&npm_url, lane)
-                        .await?
-                        .get(&npm_url)
-                        .header("Accept", "application/json"),
-                    lane,
-                )
+                .send_policy_metadata_request_on_lane(retry_req, lane, access.auth())
                 .await
             {
                 Ok(response) => {
@@ -5534,6 +5966,20 @@ impl RegistryClient {
         expected_modified: Option<&'fut str>,
     ) -> lpm_common::BoxFuture<'fut, Result<ReleaseTimeMetadata, LpmError>> {
         Box::pin(async move {
+            if auth.is_none()
+                && self.is_npm_registry(base_url)
+                && self.is_strict_default_npm_registry_url(base_url)
+            {
+                return self
+                    .get_npm_release_times_direct_full_inner_with_timings(
+                        name,
+                        true,
+                        expected_modified,
+                        None,
+                    )
+                    .await
+                    .map(|timed| Arc::unwrap_or_clone(timed.metadata));
+            }
             crate::timing::record_metadata_request(name);
             let destination = RequestDestination::parse(&npm_packument_url(base_url, name))?;
             let url = destination.as_str();
@@ -5767,7 +6213,13 @@ impl RegistryClient {
                 return None;
             }
 
-            let access = self.public_npm_access(&route);
+            let access = match self.public_npm_access(&route) {
+                Some(access) => Some(
+                    self.effective_npm_access_for_cached_read(name, access)
+                        .await,
+                ),
+                None => None,
+            };
             let source_cache_key = match (&route, access) {
                 (_, Some(access)) => Some(self.npm_direct_metadata_cache_key(name, access)),
                 (crate::UpstreamRoute::LpmWorker, None) => {
@@ -5775,8 +6227,8 @@ impl RegistryClient {
                 }
                 (_, None) => None,
             };
-            let release_times_cache_key = (route == crate::UpstreamRoute::NpmDirect)
-                .then(|| self.npm_direct_release_times_cache_key(name));
+            let release_times_cache_key =
+                access.map(|acc| self.npm_access_cache_key("npm-direct-release-times", name, acc));
             let release_times_memory_key = release_times_cache_key
                 .as_deref()
                 .map(|key| self.direct_metadata_memory_cache_key(key));
@@ -5794,12 +6246,13 @@ impl RegistryClient {
             } else {
                 None
             };
-            let full_cache_path =
-                if memory_release_times.is_none() && route == crate::UpstreamRoute::NpmDirect {
-                    self.cache_path(&self.npm_direct_full_metadata_cache_key(name))
-                } else {
-                    None
-                };
+            let full_cache_path = if memory_release_times.is_none() {
+                access.and_then(|acc| {
+                    self.cache_path(&self.npm_access_cache_key("npm-direct-full", name, acc))
+                })
+            } else {
+                None
+            };
             let version_paths: Vec<VersionLookupPaths> = unique_versions
                 .iter()
                 .map(|&version| VersionLookupPaths {
@@ -6154,7 +6607,12 @@ impl RegistryClient {
         Box::pin(async move {
             crate::timing::record_metadata_request(name);
             let cache_key = match (&route, self.public_npm_access(&route)) {
-                (_, Some(access)) => Some(self.npm_direct_metadata_cache_key(name, access)),
+                (_, Some(access)) => {
+                    let effective = self
+                        .effective_npm_access_for_cached_read(name, access)
+                        .await;
+                    Some(self.npm_direct_metadata_cache_key(name, effective))
+                }
                 (crate::UpstreamRoute::LpmWorker, None) => {
                     self.npm_worker_metadata_cache_key(name).ok()
                 }
@@ -6703,6 +7161,14 @@ impl RegistryClient {
         auth: Option<&crate::npmrc::RegistryAuth>,
         use_cache: bool,
     ) -> Result<std::sync::Arc<PackageMetadata>, LpmError> {
+        if auth.is_none()
+            && self.is_npm_registry(base_url)
+            && self.is_strict_default_npm_registry_url(base_url)
+        {
+            return self
+                .get_npm_metadata_direct_full_for_resolver_inner(name, use_cache, true)
+                .await;
+        }
         crate::timing::record_metadata_request(name);
         let base_url = base_url.trim_end_matches('/');
         let destination = RequestDestination::parse(&npm_packument_url(base_url, name))?;
@@ -6889,6 +7355,23 @@ impl RegistryClient {
         auth: Option<&crate::npmrc::RegistryAuth>,
         use_cache: bool,
     ) -> Result<TimedPackageMetadata, LpmError> {
+        if auth.is_none()
+            && self.is_npm_registry(base_url)
+            && self.is_strict_default_npm_registry_url(base_url)
+        {
+            let started = std::time::Instant::now();
+            let (metadata, cache_hit) = self
+                .get_npm_metadata_direct_full_inner_with_hit(name, use_cache, true)
+                .await?;
+            let elapsed_ms = started.elapsed().as_millis();
+            let timings = PackageMetadataFetchTimings {
+                cache_hit,
+                cache_read_ms: if cache_hit { elapsed_ms } else { 0 },
+                http_ms: if cache_hit { 0 } else { elapsed_ms },
+                ..Default::default()
+            };
+            return Ok(TimedPackageMetadata { metadata, timings });
+        }
         crate::timing::record_metadata_request(name);
         let destination = RequestDestination::parse(&npm_packument_url(base_url, name))?;
         let url = destination.as_str();

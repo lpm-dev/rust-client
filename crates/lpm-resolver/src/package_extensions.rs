@@ -299,6 +299,21 @@ impl PackageExtensionSet {
         self.rules_by_package.get(canonical).map(Vec::as_slice)
     }
 
+    #[inline]
+    pub(crate) fn extends_dependency(
+        &self,
+        parent: &CanonicalKey,
+        parent_version: &NpmVersion,
+        dep_name: &str,
+    ) -> bool {
+        self.rules_for(parent).is_some_and(|rules| {
+            rules.iter().any(|rule| {
+                rule.matches_version(parent_version)
+                    && rule.dependencies.iter().any(|dep| dep.name == dep_name)
+            })
+        })
+    }
+
     /// Overlay matching `peerDependencies` and `peerDependenciesMeta.optional` onto a
     /// raw registry package manifest so lockfile peer replay matches fresh resolution.
     pub fn apply_to_peer_manifest(

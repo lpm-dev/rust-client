@@ -123,7 +123,7 @@ impl RegistryHttpError {
                 Some("Run `lpm login`, or set LPM_TOKEN to a valid token.".into())
             }
             (401, RegistryKind::Npm) => Some(format!(
-                "Check the npm token in .npmrc ({npmrc_token}), or run `npm login`."
+                "Run `lpm login --npm`, set `NPM_TOKEN`, or check the npm token in .npmrc ({npmrc_token})."
             )),
             (401, RegistryKind::Custom) => Some(format!(
                 "Check the token for {host} in .npmrc ({npmrc_token})."
@@ -132,20 +132,40 @@ impl RegistryHttpError {
             (403, RegistryKind::Lpm) => {
                 Some("Check that your lpm.dev account or token can read this package.".into())
             }
+            (403, RegistryKind::Npm) => Some(format!(
+                "Check that your npm token (`lpm login --npm`, `NPM_TOKEN`, or .npmrc {npmrc_token}) can read this package."
+            )),
             (403, _) => Some(format!(
                 "Check that the token for {host} in .npmrc ({npmrc_token}) can read this package."
             )),
             (404, RegistryKind::Lpm) => Some(
-                "Check the package name and version. `lpm search @lpm.dev/<query>` lists lpm.dev packages."
+                "Check the package name and version. If this is a private package, run `lpm login` or check `LPM_TOKEN`. `lpm search @lpm.dev/<query>` lists lpm.dev packages."
                     .into(),
             ),
-            (404, RegistryKind::Npm) => Some(
-                "Check the package name and version. Packages outside @lpm.dev come from registry.npmjs.org unless .npmrc names another registry for their scope."
-                    .into(),
-            ),
-            (404, RegistryKind::Custom) => Some(format!(
-                "Check the package name and version, and that .npmrc should send its scope to {host}."
-            )),
+            (404, RegistryKind::Npm) => {
+                if self.subject.as_deref().is_some_and(|s| s.starts_with('@')) {
+                    Some(
+                        "Check the package name and version. If this is a private package, you may need permission or a valid token (run `lpm login --npm`, set `NPM_TOKEN`, or configure `.npmrc`)."
+                            .into(),
+                    )
+                } else {
+                    Some(
+                        "Check the package name and version. Packages outside @lpm.dev come from registry.npmjs.org unless .npmrc names another registry for their scope."
+                            .into(),
+                    )
+                }
+            }
+            (404, RegistryKind::Custom) => {
+                if self.subject.as_deref().is_some_and(|s| s.starts_with('@')) {
+                    Some(format!(
+                        "Check the package name and version. If this is a private package, check that .npmrc configures permission/token ({npmrc_token}) for {host}."
+                    ))
+                } else {
+                    Some(format!(
+                        "Check the package name and version, and that .npmrc should send its scope to {host}."
+                    ))
+                }
+            }
             (408 | 500..=599, _) => Some(match &self.request_id {
                 Some(id) => format!(
                     "{host} failed to answer. Retry in a moment; if it keeps failing, give its support request id {id}."
@@ -277,12 +297,9 @@ mod tests {
         let custom = answer(401, RegistryKind::Custom, true).hint().unwrap();
         assert!(!custom.contains("lpm login"));
         assert!(custom.contains("//npm.example.com/:_authToken"));
-        assert!(
-            answer(401, RegistryKind::Npm, true)
-                .hint()
-                .unwrap()
-                .contains("npm login")
-        );
+        let npm = answer(401, RegistryKind::Npm, true).hint().unwrap();
+        assert!(npm.contains("lpm login --npm"), "{npm}");
+        assert!(npm.contains("NPM_TOKEN"), "{npm}");
     }
 
     #[test]
@@ -351,5 +368,26 @@ mod tests {
         failed.request_id = Some("req_abc".into());
         assert!(failed.hint().unwrap().contains("req_abc"));
         assert_eq!(failed.status_line(), "503 Service Unavailable");
+    }
+
+    #[test]
+    fn scoped_404_hints_mention_private_package_access_while_unscoped_stays_generic() {
+        let npm_scoped = answer(404, RegistryKind::Npm, true).with_subject("@acme/private");
+        let npm_hint = npm_scoped.hint().unwrap();
+        assert!(npm_hint.contains("private package"), "{npm_hint}");
+        assert!(npm_hint.contains("lpm login --npm"), "{npm_hint}");
+        assert!(npm_hint.contains("NPM_TOKEN"), "{npm_hint}");
+
+        let custom_scoped = answer(404, RegistryKind::Custom, true).with_subject("@acme/private");
+        let custom_hint = custom_scoped.hint().unwrap();
+        assert!(custom_hint.contains("private package"), "{custom_hint}");
+        assert!(custom_hint.contains("_authToken"), "{custom_hint}");
+
+        let npm_unscoped = answer(404, RegistryKind::Npm, true).with_subject("lodash");
+        let unscoped_hint = npm_unscoped.hint().unwrap();
+        assert!(
+            !unscoped_hint.contains("private package"),
+            "{unscoped_hint}"
+        );
     }
 }

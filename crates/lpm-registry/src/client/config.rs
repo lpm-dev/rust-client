@@ -623,6 +623,9 @@ impl RegistryClient {
             worker_metadata_http3_client: Arc::new(tokio::sync::Mutex::new(None)),
             prefer_offline_max_staleness: None,
             force_revalidate_metadata: false,
+            npm_install_auth_fallback: Arc::new(super::state::NpmInstallAuthFallback::default()),
+            npm_fallback_by_posture: Arc::new(std::sync::Mutex::new(Vec::new())),
+            allow_npm_install_fallback: true,
         }
     }
 
@@ -755,6 +758,22 @@ impl RegistryClient {
             .as_ref()
             .map(|u| u.origin().ascii_serialization())
             .unwrap_or_default();
+        let preserved_npmrc = self
+            .npm_install_auth_fallback
+            .npmrc_config
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone());
+        self.npm_install_auth_fallback = Arc::new(super::state::NpmInstallAuthFallback::default());
+        self.npm_fallback_by_posture = Arc::new(std::sync::Mutex::new(Vec::new()));
+        if let Some(npmrc) = preserved_npmrc {
+            if let Ok(mut guard) = self.npm_install_auth_fallback.npmrc_config.write() {
+                *guard = Some(Arc::clone(&npmrc));
+            }
+            if let Ok(mut cache) = self.npm_fallback_by_posture.lock() {
+                cache.push((npmrc, Arc::clone(&self.npm_install_auth_fallback)));
+            }
+        }
         self
     }
 
@@ -790,6 +809,22 @@ impl RegistryClient {
         self.selective_raw_bodies = Arc::new(std::sync::Mutex::new(
             super::state::SelectiveRawBodyCache::default(),
         ));
+        let preserved_npmrc = self
+            .npm_install_auth_fallback
+            .npmrc_config
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone());
+        self.npm_install_auth_fallback = Arc::new(super::state::NpmInstallAuthFallback::default());
+        self.npm_fallback_by_posture = Arc::new(std::sync::Mutex::new(Vec::new()));
+        if let Some(npmrc) = preserved_npmrc {
+            if let Ok(mut guard) = self.npm_install_auth_fallback.npmrc_config.write() {
+                *guard = Some(Arc::clone(&npmrc));
+            }
+            if let Ok(mut cache) = self.npm_fallback_by_posture.lock() {
+                cache.push((npmrc, Arc::clone(&self.npm_install_auth_fallback)));
+            }
+        }
         self.cache_dir = dir;
         self
     }
@@ -831,6 +866,65 @@ impl RegistryClient {
     pub fn with_tls_overrides(self, tls: &TlsOverrides) -> Result<Self, LpmError> {
         // Empty effective set → no eager per-origin clients. Δ1 default.
         self.with_tls_overrides_for(tls, &[])
+    }
+
+    /// Attach the command's effective `.npmrc` config so scoped npm fallback
+    /// auth checks `NPM_TOKEN` host bindings against the command's actual
+    /// project directory rather than falling back to process CWD.
+    ///
+    /// Detaches into a fresh fallback state whenever the config changes so
+    /// sibling workspace clones never overwrite one another's `.npmrc` rules
+    /// or reuse a `OnceCell` credential resolved under a different config.
+    pub fn with_npmrc_config(mut self, npmrc: Arc<crate::npmrc::NpmrcConfig>) -> Self {
+        let already_same = self
+            .npm_install_auth_fallback
+            .npmrc_config
+            .read()
+            .ok()
+            .is_some_and(|guard| {
+                guard.as_ref().is_some_and(|existing| {
+                    Arc::ptr_eq(existing, &npmrc)
+                        || existing.has_same_npm_token_host_binding_posture(&npmrc)
+                })
+            });
+        if already_same {
+            return self;
+        }
+        let mut posture_cache = self
+            .npm_fallback_by_posture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, shared)) = posture_cache.iter().find(|(cfg, _)| {
+            Arc::ptr_eq(cfg, &npmrc) || cfg.has_same_npm_token_host_binding_posture(&npmrc)
+        }) {
+            let shared = Arc::clone(shared);
+            drop(posture_cache);
+            self.npm_install_auth_fallback = shared;
+            return self;
+        }
+        let fresh = crate::client::state::NpmInstallAuthFallback::default();
+        if let Ok(mut guard) = fresh.npmrc_config.write() {
+            *guard = Some(Arc::clone(&npmrc));
+        }
+        #[cfg(test)]
+        {
+            if let Ok(existing_override) = self.npm_install_auth_fallback.test_override.lock()
+                && let Ok(mut next_override) = fresh.test_override.lock()
+            {
+                *next_override = existing_override.clone();
+            }
+            fresh.allow_test_loopback.store(
+                self.npm_install_auth_fallback
+                    .allow_test_loopback
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        let fresh = Arc::new(fresh);
+        posture_cache.push((npmrc, Arc::clone(&fresh)));
+        drop(posture_cache);
+        self.npm_install_auth_fallback = fresh;
+        self
     }
 
     /// Apply `.npmrc`-derived TLS overrides AND eagerly build per-origin
@@ -1300,6 +1394,7 @@ impl RegistryClient {
             u8::from(self.worker_metadata_http3_enabled),
             u8::from(self.synchronous_cache_writes),
             u8::from(self.force_revalidate_metadata),
+            u8::from(self.allow_npm_install_fallback),
         ]);
         match self.prefer_offline_max_staleness {
             Some(window) => {
@@ -1374,6 +1469,9 @@ impl RegistryClient {
             worker_metadata_http3_client: Arc::clone(&self.worker_metadata_http3_client),
             prefer_offline_max_staleness: self.prefer_offline_max_staleness,
             force_revalidate_metadata: self.force_revalidate_metadata,
+            npm_install_auth_fallback: Arc::clone(&self.npm_install_auth_fallback),
+            npm_fallback_by_posture: Arc::clone(&self.npm_fallback_by_posture),
+            allow_npm_install_fallback: self.allow_npm_install_fallback,
         }
     }
 
@@ -1493,9 +1591,12 @@ impl RegistryClient {
     /// credential-store prompt merely to enrich an anonymous request.
     pub fn clone_anonymous(&self) -> Self {
         let mut client = self.clone_with_config();
-        let already_anonymous = client.session.is_none() && client.token.is_none();
+        let already_anonymous = client.session.is_none()
+            && client.token.is_none()
+            && !client.allow_npm_install_fallback;
         client.session = None;
         client.token = None;
+        client.allow_npm_install_fallback = false;
         if !already_anonymous {
             client.reset_metadata_memory_cache_if_enabled();
         }
@@ -1565,6 +1666,30 @@ impl RegistryClient {
         self.worker_metadata_http3_enabled = enabled;
         self.worker_metadata_http3_client = Arc::new(tokio::sync::Mutex::new(None));
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_npm_install_fallback_test_credential(
+        self,
+        credential: Option<(String, lpm_auth::NpmInstallFallbackSource)>,
+        allow_test_loopback: bool,
+    ) -> Self {
+        *self
+            .npm_install_auth_fallback
+            .test_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(credential);
+        self.npm_install_auth_fallback
+            .allow_test_loopback
+            .store(allow_test_loopback, std::sync::atomic::Ordering::Release);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn npm_install_fallback_resolve_attempts(&self) -> usize {
+        self.npm_install_auth_fallback
+            .resolve_attempts
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
