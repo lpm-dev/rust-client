@@ -90,20 +90,27 @@ pub fn register_importers_before_use(importers: &[PathBuf]) -> Result<bool, LpmE
     Ok(unknown(&registry_path, &missing).is_empty())
 }
 
-/// [`register_before_use`] for a command that runs what is installed, which goes
-/// on when the project can't be recorded.
+/// Record a project whose scripts are about to run, and the workspace around it,
+/// if it links into the global store. A command that only runs a script does
+/// without when that fails or takes long: what was installed lately stays anyway.
 pub fn register_before_run(project_dir: &Path) {
+    const WAIT: std::time::Duration = std::time::Duration::from_millis(200);
     if !lpm_common::modules_yaml::may_link_into_global_store(project_dir) {
         return;
     }
-    let registered = register_before_use(project_dir).and_then(|is_new| {
-        if is_new {
-            wait_for_running_prune()?;
+    let registered = LpmRoot::from_env().and_then(|root| {
+        let registry_path = root.known_projects();
+        if was_recorded(&registry_path, project_dir) {
+            return Ok(Some(Vec::new()));
         }
-        Ok(())
+        let importers = workspace_around(project_dir);
+        let dirs: Vec<&Path> = importers.iter().map(PathBuf::as_path).collect();
+        known_projects::register_many_within(&registry_path, &unknown(&registry_path, &dirs), WAIT)
     });
-    if let Err(error) = registered {
-        tracing::debug!("failed to record the project for `lpm cache prune`: {error}");
+    match registered {
+        Ok(Some(_)) => {}
+        Ok(None) => tracing::debug!("the registry of projects is locked; left it as it is"),
+        Err(error) => tracing::debug!("failed to record the project for cache prune: {error}"),
     }
 }
 

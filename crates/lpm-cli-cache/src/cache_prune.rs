@@ -1532,19 +1532,25 @@ fn installed_global_tools(root: &LpmRoot) -> Vec<PathBuf> {
 /// The importers that link into the global store and that the store's own records
 /// lead to, whether the project registry has them or not: it may have been lost.
 fn recorded_global_importers(root: &LpmRoot) -> Vec<PathBuf> {
+    let tools = installed_global_tools(root);
     let mut importers = Vec::new();
-    for owner in lpm_store::CopyOwners::of(root).owners() {
-        if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(&owner) {
+    for folder in lpm_store::CopyOwners::of(root)
+        .owners()
+        .into_iter()
+        .chain(tools.iter().cloned())
+    {
+        if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(&folder) {
             importers.push(workspace.root);
             importers.extend(workspace.members.into_iter().map(|member| member.path));
         }
-        importers.push(owner);
+        importers.push(folder);
     }
     importers.retain(|dir| lpm_common::modules_yaml::may_link_into_global_store(dir));
-    importers.extend(installed_global_tools(root));
+    importers.extend(tools);
     importers
         .into_iter()
         .filter_map(|dir| dir.canonicalize().ok())
+        .filter(|dir| dir.is_dir())
         .collect()
 }
 
@@ -1847,7 +1853,12 @@ fn compute_prune(
     // `/var/folders/...` symlink-shape requires the canonical compare;
     // The strict inventory rejects redirected entries. Deletion uses the
     // raw child path relative to the retained store directory.
-    let link_max_age = max_age.or(flags.keep_recent_links);
+    // No age is less than zero, but that of a record from the future would be.
+    let age_to_keep = max_age.filter(|age| *age > Age::ZERO);
+    let link_max_age = match max_age {
+        Some(_) => age_to_keep,
+        None => flags.keep_recent_links,
+    };
     let mut all_link_entries = Vec::new();
     let mut root_link_indices = Vec::with_capacity(root_link_dirs.len());
     inventory::walk_link_entries(v2_store, |raw_dir, canonical_dir, meta| {
@@ -2048,7 +2059,7 @@ fn compute_prune(
             adopted_objects_to_promote.push(segment.clone());
         }
     }
-    let max_age_std = max_age.and_then(|age| Duration::try_from(age).ok());
+    let max_age_std = age_to_keep.and_then(|age| Duration::try_from(age).ok());
     for (object_dir, segment) in objects {
         object_entries_total += 1;
         if !object_referenced_segments.contains(segment.as_str()) {

@@ -6090,3 +6090,118 @@ async fn store_commands_know_projects_that_link_into_the_global_store() {
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn a_script_runs_while_another_process_holds_the_registry_or_the_store() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    standalone(&neighbours, "before", r#"{"honest-parent":"1.0.0"}"#);
+    run_lpm(&neighbours, "before", &registry, &["install"]);
+    std::fs::rename(neighbours.dir("before"), neighbours.dir("after")).unwrap();
+    let home = neighbours.holder.home().join(".lpm");
+    for lock in ["known-projects.lock", "store/.gc.lock"] {
+        let held = lpm_common::try_acquire_exclusive_lock(home.join(lock))
+            .unwrap()
+            .expect("the lock is free");
+        let started = std::time::Instant::now();
+        let output = support::lpm(&neighbours.holder)
+            .current_dir(neighbours.dir("after"))
+            .timeout(std::time::Duration::from_secs(20))
+            .args(["run", "hi"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{lock}, after {:?}: {output:?}",
+            started.elapsed()
+        );
+        drop(held);
+    }
+}
+
+#[tokio::test]
+async fn cache_prune_keeps_what_a_linked_member_reaches_through_another_member() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    neighbours.write(
+        "before",
+        "package.json",
+        r#"{"name":"ws","private":true,"workspaces":["packages/*"],"lpm":{"virtualStore":"global"}}"#,
+    );
+    neighbours.write(
+        "before",
+        "packages/a/package.json",
+        r#"{"name":"a","version":"1.0.0","bin":{"tool":"cli.js"},"dependencies":{"b":"workspace:*"}}"#,
+    );
+    neighbours.write("before", "packages/a/cli.js", "#!/usr/bin/env node\n");
+    neighbours.write(
+        "before",
+        "packages/b/package.json",
+        r#"{"name":"b","version":"1.0.0","dependencies":{"honest-parent":"1.0.0"}}"#,
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let command = neighbours.dir("before").join("packages/a/cli.js");
+        std::fs::set_permissions(command, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    standalone(&neighbours, "other", r#"{"sloppy":"1.0.0"}"#);
+    for project in ["before", "other"] {
+        run_lpm(&neighbours, project, &registry, &["install"]);
+    }
+    std::fs::rename(neighbours.dir("before"), neighbours.dir("after")).unwrap();
+    run_lpm(
+        &neighbours,
+        "after/packages/a",
+        &registry,
+        &["global", "link"],
+    );
+    std::fs::remove_dir_all(neighbours.holder.home().join(".lpm/store/owners")).unwrap();
+    run_lpm(&neighbours, "other", &registry, PRUNE_ALL);
+    let b = neighbours.dir("after").join("packages/b");
+    assert_eq!(loads(&b, "honest-parent"), "1");
+
+    // A file in place of a checkout that is gone stops no other cleanup.
+    std::fs::remove_dir_all(neighbours.dir("after")).unwrap();
+    std::fs::create_dir_all(neighbours.dir("after/packages")).unwrap();
+    std::fs::write(neighbours.dir("after/packages/a"), "").unwrap();
+    run_lpm(&neighbours, "other", &registry, PRUNE_ALL);
+}
+
+#[tokio::test]
+async fn cache_prune_of_any_age_removes_what_a_wrong_clock_dated_ahead() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    standalone(&neighbours, "gone", r#"{"honest-parent":"1.0.0"}"#);
+    standalone(&neighbours, "here", r#"{"sloppy":"1.0.0"}"#);
+    for project in ["gone", "here"] {
+        run_lpm(&neighbours, project, &registry, &["install"]);
+    }
+    std::fs::remove_dir_all(neighbours.dir("gone")).unwrap();
+    let links = neighbours.holder.home().join(".lpm/store/v2/links");
+    let entries = || -> Vec<PathBuf> {
+        std::fs::read_dir(&links)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("honest-parent@"))
+            })
+            .collect()
+    };
+    let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(7 * 86_400);
+    for entry in entries() {
+        std::fs::File::options()
+            .write(true)
+            .open(entry.join(lpm_store::v2::LINK_META_FILENAME))
+            .and_then(|record| record.set_modified(ahead))
+            .unwrap();
+    }
+    assert_eq!(entries().len(), 1);
+    run_lpm(&neighbours, "here", &registry, PRUNE_ALL);
+    assert_eq!(entries(), Vec::<PathBuf>::new());
+}
