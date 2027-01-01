@@ -1786,16 +1786,8 @@ async fn run_selected_workspace_install(
         let (reconciled_hidden_fallback, shared_workspace_scan) =
             if !dedupe_skip_workspace_mutation {
                 let in_memory_fallback = materialization_coordinator.take_shared_fallback_entries();
-                // If any workspace or dependency lifecycle script ran during
-                // the workspace install, a script may have mutated a package's
-                // `package.json` (e.g. adding `optionalDependencies` or
-                // generated exports) after the pre-script `no_optional_peers`
-                // flag was cached. Fall back to the full disk scan so cached
-                // flags cannot outlive mutations.
-                let fallback_cache = (!any_script_ran.load(Ordering::Acquire)
-                    && !materialization_coordinator.any_dependency_script_ran()
-                    && !had_deferred_optional_prunes)
-                .then_some(&in_memory_fallback);
+                let fallback_cache =
+                    (!had_deferred_optional_prunes).then_some(&in_memory_fallback);
                 match reconcile_workspace_hidden_fallback_before_commit_with_cache(
                     &workspace_root,
                     &workspace.members,
@@ -3831,7 +3823,6 @@ async fn try_run_consolidated_workspace_warm_replay(
                     v2t.warm_object_hints = Some(lpm_linker::v2::WarmObjectHints {
                         readonly_files: reusable.readonly_files,
                         clean_package_root: reusable.clean_package_root,
-                        no_optional_peers: reusable.no_optional_peers,
                         no_lifecycle_scripts: reusable.no_lifecycle_scripts,
                         source_dir: Some(reusable.path.clone()),
                         published_record_identity: reusable.published_record_identity,

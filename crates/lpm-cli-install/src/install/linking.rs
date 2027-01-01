@@ -3345,11 +3345,6 @@ pub(super) async fn run_link_and_finish(
         .await
         {
             Ok(report) => {
-                if (report.built_any_packages() || report.covered_any_packages())
-                    && let Some(coordinator) = super::workspace_materialization::current()
-                {
-                    coordinator.note_dependency_script_ran();
-                }
                 auto_build_report = report;
             }
             Err(e) => {

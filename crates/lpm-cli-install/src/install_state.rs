@@ -5680,9 +5680,12 @@ pub(crate) fn cleanup_stale_self_link_on_up_to_date(
 }
 
 /// Layout epoch recorded as `y:<epoch>` in `.lpm/install-hash`.
-/// Invalidates legacy `l:hoisted` records (which predated real flat hoisting)
-/// on both the O(1) mtime fast lane and the cryptographic slow path.
-pub const INSTALL_LAYOUT_EPOCH: &str = "1";
+/// Invalidates legacy `l:hoisted` records (which predated real flat hoisting),
+/// and records from before the hidden fallback offered every package, on both
+/// the O(1) mtime fast lane and the cryptographic slow path. A workspace's own
+/// record carries no epoch: raise [`lpm_runner::lpm_json::WORKSPACE_SYNC_NOOP_SCHEMA`]
+/// with it.
+pub const INSTALL_LAYOUT_EPOCH: &str = "2";
 
 fn layout_epoch_current(install_hash: &str) -> bool {
     install_hash
@@ -12468,7 +12471,7 @@ mod tests {
         );
         assert!(
             !state.up_to_date,
-            "legacy l:hoisted install-hash missing y:1/h:flat must invalidate"
+            "legacy l:hoisted install-hash missing y:/h:flat must invalidate"
         );
     }
 

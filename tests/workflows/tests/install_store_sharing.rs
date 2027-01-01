@@ -6285,3 +6285,128 @@ async fn store_verify_reports_a_global_member_beside_a_local_root_after_store_cl
         .unwrap();
     assert!(!verify.status.success(), "{verify:?}");
 }
+
+#[tokio::test]
+async fn an_unmet_optional_peer_of_one_package_hides_nothing_from_the_others() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "wants-another-version",
+                "version": "1.0.0",
+                "peerDependencies": { "undeclared-dep": "^9.0.0" },
+                "peerDependenciesMeta": { "undeclared-dep": { "optional": true } }
+            }),
+            &[("index.js", b"module.exports = 1;\n")],
+        )
+        .await;
+    for mode in ["local", "global"] {
+        let dependencies = r#""dependencies": { "honest-parent": "1.0.0", "sloppy": "1.0.0", "wants-another-version": "1.0.0" }"#;
+        let single = TempProject::empty(&format!(
+            r#"{{ "name": "single", "version": "1.0.0", "lpm": {{ "virtualStore": "{mode}" }},
+                "scripts": {{ "cjs": "node cjs.cjs", "esm": "node esm.mjs" }}, {dependencies} }}"#
+        ));
+        let workspace = TempProject::empty(&format!(
+            r#"{{ "name": "ws", "private": true, "workspaces": ["packages/*"], "lpm": {{ "virtualStore": "{mode}" }} }}"#
+        ));
+        workspace.write_file(
+            "packages/app/package.json",
+            &format!(
+                r#"{{ "name": "app", "version": "1.0.0",
+                    "scripts": {{ "cjs": "node cjs.cjs", "esm": "node esm.mjs" }}, {dependencies} }}"#
+            ),
+        );
+        for (project, folder) in [(&single, "."), (&workspace, "packages/app")] {
+            project.write_file(
+                &format!("{folder}/cjs.cjs"),
+                "console.log('cjs:' + require('sloppy'));\n",
+            );
+            project.write_file(
+                &format!("{folder}/esm.mjs"),
+                "import dep from 'sloppy/index.mjs';\nconsole.log('esm:' + dep);\n",
+            );
+            lpm_with_registry(project, &registry.url())
+                .args(["install"])
+                .assert()
+                .success();
+            for script in ["cjs", "esm"] {
+                let output = lpm_with_registry(project, &registry.url())
+                    .current_dir(project.path().join(folder))
+                    .args(["run", script])
+                    .output()
+                    .unwrap();
+                assert!(
+                    String::from_utf8_lossy(&output.stdout).contains("found-undeclared"),
+                    "{mode} {folder:?} {script}: {output:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_project_linked_with_packages_missing_from_the_hidden_fallback_is_linked_again_once() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let dependencies = r#""dependencies": { "honest-parent": "1.0.0", "sloppy": "1.0.0" }"#;
+    for mode in ["local", "global"] {
+        let single = TempProject::empty(&format!(
+            r#"{{ "name": "single", "version": "1.0.0", "lpm": {{ "virtualStore": "{mode}" }}, {dependencies} }}"#
+        ));
+        let workspace = TempProject::empty(&format!(
+            r#"{{ "name": "ws", "private": true, "workspaces": ["packages/*"], "lpm": {{ "virtualStore": "{mode}" }} }}"#
+        ));
+        workspace.write_file(
+            "packages/app/package.json",
+            &format!(r#"{{ "name": "app", "version": "1.0.0", {dependencies} }}"#),
+        );
+        for (project, folder) in [(&single, "."), (&workspace, "packages/app")] {
+            let install = || {
+                let output = lpm_with_registry(project, &registry.url())
+                    .args(["install", "--json"])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{mode} {folder:?}: {output:?}");
+                output
+            };
+            install();
+
+            // What an earlier release left behind: a fallback without the
+            // package, under the install records of that release.
+            let link = project
+                .path()
+                .join("node_modules/.lpm/node_modules/undeclared-dep");
+            assert!(link.exists(), "{mode} {folder:?}");
+            if cfg!(windows) {
+                std::fs::remove_dir(&link).unwrap();
+            } else {
+                std::fs::remove_file(&link).unwrap();
+            }
+            for dir in [".", folder] {
+                let record = format!("{dir}/.lpm/install-hash");
+                if project.file_exists(&record) {
+                    let earlier: String = project
+                        .read_file(&record)
+                        .lines()
+                        .map(|line| if line.starts_with("y:") { "y:1" } else { line })
+                        .map(|line| format!("{line}\n"))
+                        .collect();
+                    project.write_file(&record, &earlier);
+                }
+            }
+            let record = ".lpm/workspace-sync-noop.json";
+            if project.file_exists(record) {
+                let mut state: serde_json::Value =
+                    serde_json::from_str(&project.read_file(record)).unwrap();
+                state["schema"] = serde_json::json!(20);
+                project.write_file(record, &state.to_string());
+            }
+
+            install();
+            assert!(link.exists(), "{mode} {folder:?}: linked again");
+            let report: serde_json::Value = serde_json::from_slice(&install().stdout).unwrap();
+            assert_eq!(report["up_to_date"], true, "{mode} {folder:?}: {report}");
+        }
+    }
+}

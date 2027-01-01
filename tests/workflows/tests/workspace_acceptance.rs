@@ -327,11 +327,11 @@ async fn frozen_workspace_rejects_override_drift_and_mutable_install_updates_run
 }
 
 #[tokio::test]
-async fn optional_peer_is_not_invented_for_a_member_that_does_not_provide_it() {
+async fn strict_hoist_keeps_an_optional_peer_from_a_member_that_does_not_provide_it() {
     let mock = standard_registry().await;
     package(&mock,"optional-plugin",&[("1.0.0",json!({"peerDependencies":{"runtime-core":"*"},"peerDependenciesMeta":{"runtime-core":{"optional":true}}}),"try {module.exports = require('runtime-core')} catch(e) {if(e.code !== 'MODULE_NOT_FOUND') throw e; module.exports = 'absent'}")]).await;
     let project = project(
-        json!({"lpm":{"dedupePeerDependents":false}}),
+        json!({"lpm":{"dedupePeerDependents":false,"strictHoist":true}}),
         &[
             (
                 "with",

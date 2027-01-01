@@ -21,8 +21,7 @@
 //!    no patches, no `removed_peers`, and no member-local `.npmrc` overrides.
 //! 2. `Q` is a type-only `@types/*` package (never a runtime package like
 //!    `next`, `expo-router`, `jiti`, or DB drivers — preserving Next.js
-//!    `@vercel/nft`/Turbopack, Expo/Metro, Drizzle, Vitest, and
-//!    `collect_unresolved_optional_peers_for_entry` runtime isolation).
+//!    `@vercel/nft`/Turbopack, Expo/Metro, Drizzle, and Vitest).
 //! 3. `P` has identical `(name, version, source_sri)` and identical deep
 //!    signatures for all regular dependencies and required peers.
 //! 4. Every importer that binds `(P_base, local_peer_name)` as an optional peer
