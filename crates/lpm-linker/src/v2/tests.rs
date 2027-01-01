@@ -7781,4 +7781,56 @@ fn populate_project_link_entry_rejects_existing_on_disk_collision_even_under_for
         err_force.to_string().contains("collision"),
         "expected collision error under force_restage, got: {err_force}"
     );
+
+    // Also cover the publish-time guard directly when a caller holds a stale
+    // cached `ProjectStoreIndex` snapshot (containing `wid_b`) while a concurrent
+    // publisher has already written colliding `wid_a` into the live `.store-index`
+    // on disk: `publish_project_link_dir` must consult the live index, reject
+    // replacement, clean up `staging_dir`, and leave `wid_a` untouched.
+    let vstore_root = project.join("node_modules").join(".lpm");
+    let key_b = force_plan
+        .key_map
+        .get_for(&force_plan.augmented_targets[0])
+        .unwrap()
+        .clone();
+    let final_dir = vstore_root.join(key_b.dir_name());
+    let live_meta = lpm_store::v2::link_meta::LinkMeta::read_from(&final_dir).unwrap();
+    let mut stale_meta = live_meta.clone();
+    stale_meta.graph_key_digest_hex = key_b.digest_hex();
+    let stale_root = tmp.path().join("stale-snapshot-root");
+    std::fs::create_dir_all(&stale_root).unwrap();
+    let stale_pending = lpm_store::v2::PendingStoreIndex::new();
+    stale_pending.insert(key_b.dir_name().to_owned(), stale_meta);
+    stale_pending.flush_to(&stale_root).unwrap();
+    let stale_index = lpm_store::v2::ProjectStoreIndex::read_from(&stale_root)
+        .unwrap()
+        .expect("stale index must load");
+
+    let staging_dir = vstore_root.join(".tmp-stage-collision-test");
+    std::fs::create_dir_all(&staging_dir).unwrap();
+    std::fs::write(staging_dir.join("marker.txt"), b"staged").unwrap();
+
+    let err_publish = crate::v2::project_store::publish_project_link_dir_for_test(
+        &staging_dir,
+        &final_dir,
+        &vstore_root,
+        &key_b,
+        &force_plan.augmented_targets[0],
+        &store,
+        Some(&stale_index),
+    )
+    .expect_err("publish-time replacement guard must consult live index past stale snapshot");
+    assert!(
+        err_publish.to_string().contains("collision"),
+        "expected collision error at publish time, got: {err_publish}"
+    );
+    assert!(
+        !staging_dir.exists(),
+        "rejected publish must clean up staging directory"
+    );
+    let after_meta = lpm_store::v2::link_meta::LinkMeta::read_from(&final_dir).unwrap();
+    assert_eq!(
+        after_meta.graph_key_digest_hex, live_meta.graph_key_digest_hex,
+        "live colliding entry must remain untouched after rejected publish"
+    );
 }

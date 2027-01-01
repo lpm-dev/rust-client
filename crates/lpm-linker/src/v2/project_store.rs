@@ -1693,10 +1693,9 @@ pub(super) fn populate_project_link_entry(
     // the same 8-hex short directory suffix (including under `--force` restaging).
     // Skip on `direct_stage_eligible` (brand-new virtual store) to avoid wasted
     // `lstat` probes on cold installs; if `create_dir` hits `AlreadyExists`,
-    // `publish_project_link_dir` enforces the same guard before replacement.
+    // `publish_project_link_dir` checks live on-disk metadata before replacement.
     if !direct_stage_eligible {
         reject_existing_on_disk_graph_key_collision(
-            store_root,
             &final_dir,
             &key,
             ready_state.store_index.as_deref(),
@@ -2925,11 +2924,10 @@ pub(super) fn create_relative_dir_symlink(
 }
 
 fn reject_existing_on_disk_graph_key_collision(
-    store_root: &Path,
     final_dir: &Path,
     key: &GraphKey,
     store_index: Option<&ProjectStoreIndex>,
-    allow_live_index_fallback: bool,
+    prefer_live_index: bool,
 ) -> Result<(), LpmError> {
     if !final_dir
         .symlink_metadata()
@@ -2937,25 +2935,19 @@ fn reject_existing_on_disk_graph_key_collision(
     {
         return Ok(());
     }
-    let existing_meta = if final_dir
+    let existing_meta = if prefer_live_index {
+        // `LinkMeta::read_from` reads any per-entry sidecar first and falls back
+        // to the live, stamp-cached `.store-index` lookup (negative-caching
+        // malformed indices), catching concurrent publishers without repeated parses.
+        LinkMeta::read_from(final_dir).ok()
+    } else if final_dir
         .join(lpm_store::v2::link_meta::LINK_META_FILENAME)
         .symlink_metadata()
         .is_ok()
     {
         LinkMeta::read_from(final_dir).ok()
     } else {
-        store_index
-            .and_then(|idx| idx.get(key.dir_name()).cloned())
-            .or_else(|| {
-                allow_live_index_fallback
-                    .then(|| {
-                        ProjectStoreIndex::read_from(store_root)
-                            .ok()
-                            .flatten()
-                            .and_then(|idx| idx.get(key.dir_name()).cloned())
-                    })
-                    .flatten()
-            })
+        store_index.and_then(|idx| idx.get(key.dir_name()).cloned())
     };
     if let Some(existing) = existing_meta
         && existing.graph_key == key.dir_name()
@@ -2975,6 +2967,34 @@ fn reject_existing_on_disk_graph_key_collision(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn publish_project_link_dir_for_test(
+    staging_dir: &Path,
+    final_dir: &Path,
+    store_root: &Path,
+    key: &GraphKey,
+    v2t: &V2Target,
+    store: &Store,
+    store_index: Option<&ProjectStoreIndex>,
+) -> Result<bool, LpmError> {
+    publish_project_link_dir(
+        staging_dir,
+        final_dir,
+        store_root,
+        0,
+        true,
+        key,
+        v2t,
+        &[],
+        store,
+        false,
+        false,
+        lpm_common::PackageImportMethod::Auto,
+        store_index,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3029,13 +3049,9 @@ fn publish_project_link_dir(
                 }
                 return Ok(false);
             }
-            if let Err(err) = reject_existing_on_disk_graph_key_collision(
-                store_root,
-                final_dir,
-                key,
-                store_index,
-                true,
-            ) {
+            if let Err(err) =
+                reject_existing_on_disk_graph_key_collision(final_dir, key, store_index, true)
+            {
                 let _ = remove_path_entry(staging_dir);
                 return Err(err);
             }
