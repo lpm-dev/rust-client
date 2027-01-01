@@ -6410,3 +6410,29 @@ async fn a_project_linked_with_packages_missing_from_the_hidden_fallback_is_link
         }
     }
 }
+
+#[tokio::test]
+async fn a_production_install_linked_with_an_incomplete_hidden_fallback_is_out_of_date() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let project = sloppy_project();
+    lpm_in(&project, ".", &registry, &["install", "--prod"]);
+    let run = || {
+        lpm_with_registry(&project, &registry.url())
+            .env("LPM_VERIFY_DEPS_BEFORE_RUN", "error")
+            .args(["run", "cjs"])
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(output.status.success(), "{output:?}");
+
+    let record = ".lpm/install-omit-state.json";
+    let mut state: serde_json::Value = serde_json::from_str(&project.read_file(record)).unwrap();
+    for earlier in [None, Some("1")] {
+        state["layout_epoch"] = serde_json::json!(earlier);
+        project.write_file(record, &state.to_string());
+        let output = run();
+        assert!(!output.status.success(), "{earlier:?}: {output:?}");
+    }
+}

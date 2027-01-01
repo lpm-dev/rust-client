@@ -8559,6 +8559,9 @@ pub struct OmitInstallState {
     pub strict_hoist: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtual_store: Option<String>,
+    /// [`INSTALL_LAYOUT_EPOCH`] of the release that linked the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_epoch: Option<String>,
     #[serde(default)]
     pub store_version: String,
     #[serde(default)]
@@ -8641,6 +8644,7 @@ pub fn record_omit_install_state(
         linker_override_base,
         strict_hoist: layout.map(|layout| layout.strict_hoist),
         virtual_store: layout.map(|layout| layout.virtual_store.as_str().to_string()),
+        layout_epoch: Some(INSTALL_LAYOUT_EPOCH.to_string()),
         store_version: store_version.to_string(),
         platform: current_platform_key(),
         resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode)
