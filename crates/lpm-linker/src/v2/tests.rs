@@ -7833,4 +7833,19 @@ fn populate_project_link_entry_rejects_existing_on_disk_collision_even_under_for
         after_meta.graph_key_digest_hex, live_meta.graph_key_digest_hex,
         "live colliding entry must remain untouched after rejected publish"
     );
+    assert_eq!(
+        std::fs::read_to_string(
+            final_dir
+                .join("node_modules")
+                .join("collide-disk")
+                .join("index.js")
+        )
+        .unwrap(),
+        "module.exports = 'a';\n",
+        "original package contents must survive rejected publish"
+    );
+    assert!(
+        !final_dir.join("marker.txt").exists(),
+        "staging files must not leak into live directory on rejected publish"
+    );
 }

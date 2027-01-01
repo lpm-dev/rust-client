@@ -1095,7 +1095,10 @@ mod tests {
 
         // Corrupting a byte in the record payload fails per-record BLAKE3 verification,
         // and flushing that same segment self-heals the corrupt payload bytes.
+        #[cfg(unix)]
         let mut bad_rec = valid_bytes.clone();
+        #[cfg(not(unix))]
+        let mut bad_rec = valid_bytes;
         bad_rec[OBJECT_META_INDEX_HEADER_LEN] ^= 0xff;
         std::fs::write(&idx_path, &bad_rec).unwrap();
         let (_, idx) = read_object_meta_index(&meta_dir).expect("table still intact");
