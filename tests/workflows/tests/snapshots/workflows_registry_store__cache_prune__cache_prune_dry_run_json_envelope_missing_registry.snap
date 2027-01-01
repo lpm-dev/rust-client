@@ -36,5 +36,8 @@ expression: json
   "tombstones_retained": [],
   "tombstone_bytes_freed": 0,
   "tombstone_count_error": null,
-  "tombstone_sweep_error": null
+  "tombstone_sweep_error": null,
+  "other_projects_affected": [],
+  "global_tools_affected": [],
+  "other_projects_unknown": null
 }

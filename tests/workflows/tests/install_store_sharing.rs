@@ -4015,6 +4015,68 @@ async fn cache_prune_for_one_workspace_keeps_what_its_members_link_to() {
 }
 
 #[tokio::test]
+async fn cache_prune_for_one_project_names_the_other_projects_that_lose_packages() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    let neighbours = Neighbours::new();
+    for (project, settings) in [
+        ("named", r#""lpm":{"virtualStore":"global"}"#),
+        ("other", r#""lpm":{"virtualStore":"global"}"#),
+        ("tool", r#""lpm":{"virtualStore":"global"}"#),
+        ("own-store", r#""lpm":{"virtualStore":"local"}"#),
+    ] {
+        let dependencies = if project == "named" {
+            r#"{"sloppy":"1.0.0"}"#
+        } else {
+            SLOPPY_DEPENDENCIES
+        };
+        neighbours.write(
+            project,
+            "package.json",
+            &format!(
+                r#"{{"name":"{project}","version":"1.0.0",{settings},"dependencies":{dependencies}}}"#
+            ),
+        );
+        run_lpm(&neighbours, project, &registry, &["install"]);
+    }
+    // Stands for a global tool, which LPM installs as a project in this folder.
+    let tool = neighbours.holder.home().join(".lpm/global/installs/tool");
+    std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    std::fs::rename(neighbours.dir("tool"), &tool).unwrap();
+    lpm_common::known_projects::register(
+        &neighbours.holder.home().join(".lpm/known-projects.json"),
+        &tool,
+    )
+    .unwrap();
+    let named = neighbours.dir("named");
+    let named = named.to_str().unwrap();
+    let other = neighbours.dir("other").canonicalize().unwrap();
+    let tool = tool.canonicalize().unwrap();
+    let affected = |extra: &[&str]| {
+        let mut arguments = vec!["cache", "prune", "--project", named, "--json"];
+        arguments.extend(extra);
+        let output = run_lpm(&neighbours, "named", &registry, &arguments);
+        let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+        serde_json::json!([
+            report["other_projects_affected"],
+            report["global_tools_affected"],
+        ])
+    };
+
+    let expected = serde_json::json!([[other.to_str().unwrap()], [tool.to_str().unwrap()]]);
+    assert_eq!(affected(&[]), expected, "preview");
+    assert_eq!(affected(&["--apply"]), expected, "apply");
+    assert_eq!(
+        affected(&[]),
+        serde_json::json!([[], []]),
+        "nothing left to lose"
+    );
+
+    run_lpm(&neighbours, "other", &registry, &["install"]);
+    assert_eq!(loads(&other, "honest-parent"), "1");
+}
+
+#[tokio::test]
 async fn cache_prune_removes_an_entry_an_interrupted_install_left_without_its_dependency() {
     let registry = MockRegistry::start().await;
     mount_sloppy_packages(&registry).await;

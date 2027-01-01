@@ -174,6 +174,13 @@ pub struct PruneSummary {
     /// without this field the JSON envelope would look identical to a
     /// successful no-op sweep.
     pub tombstone_sweep_error: Option<String>,
+    /// `--project` mode: the other registered projects that link to a package
+    /// this prune removes.
+    pub other_projects_affected: Vec<PathBuf>,
+    /// As [`Self::other_projects_affected`], for the folders of global tools.
+    pub global_tools_affected: Vec<PathBuf>,
+    /// `--project` mode: why a project or tool may be missing from these lists.
+    pub other_projects_unknown: Option<String>,
     live_graph_keys: HashSet<String>,
 }
 
@@ -409,6 +416,10 @@ fn run_all_virtual_stores_locked(
             inventory::validate_deletion_parents(directory, store, plan)?;
         }
     }
+    let others = flags
+        .project
+        .is_some()
+        .then(|| other_projects_losing_packages(root, &stores, &discovery.projects, [&v2, &v3]));
     let mut extra_freed_bytes = 0u64;
     if flags.apply {
         let mut tombstones_handled = false;
@@ -454,6 +465,18 @@ fn run_all_virtual_stores_locked(
     }
     let mut summary = merge_prune_summaries(v2, v3);
     add_removed_bytes(&mut summary.bytes_freed_or_eligible, extra_freed_bytes);
+    if let Some((affected, unknown)) = others {
+        // The registry holds real paths.
+        let tools = root.global_root();
+        let tools = tools.canonicalize().unwrap_or(tools);
+        (
+            summary.global_tools_affected,
+            summary.other_projects_affected,
+        ) = affected
+            .into_iter()
+            .partition(|project| project.starts_with(&tools));
+        summary.other_projects_unknown = unknown;
+    }
     summary.observed_physical_bytes_freed = free_before.and_then(|before| {
         lpm_common::filesystem_available_bytes(v3_store.paths().root())?.checked_sub(before)
     });
@@ -1410,6 +1433,116 @@ pub fn compute_prune_stats_for_stores(
         .collect()
 }
 
+/// The `links` folder of each store, with the store's version.
+struct LinkRoots {
+    paths: Vec<PathBuf>,
+    versions: Vec<lpm_store::StoreVersion>,
+}
+
+impl LinkRoots {
+    fn of(stores: &[&V2Store]) -> Self {
+        Self {
+            paths: stores
+                .iter()
+                .map(|store| {
+                    std::fs::canonicalize(store.paths().links_root())
+                        .unwrap_or_else(|_| store.paths().links_root())
+                })
+                .collect(),
+            versions: stores
+                .iter()
+                .map(|store| store.paths().store_version())
+                .collect(),
+        }
+    }
+
+    /// Adds the entries `project` links to, to the set of the store that holds
+    /// each.
+    fn collect_linked_from(
+        &self,
+        project: &Path,
+        linked: &mut [HashSet<PathBuf>],
+    ) -> Result<(), LpmError> {
+        collect_project_link_roots_for_stores(project, &self.paths, linked)?;
+        if let Some(manifest) = read_project_manifest(project)?
+            && let Some(version) = manifest.global_store
+        {
+            // The manifest also names the packages only the project's hidden
+            // fallback links to.
+            for ((links_root, linked), store_version) in
+                self.paths.iter().zip(linked).zip(&self.versions)
+            {
+                if *store_version == version {
+                    linked.extend(
+                        manifest
+                            .store_keys
+                            .iter()
+                            .map(|key| links_root.join(key))
+                            .filter(|entry| entry.is_dir()),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The registered projects outside `named` that link to an entry the `plans`
+/// remove, and why the list may be incomplete. A plan keeps everything that a
+/// kept entry depends on, so the entries a project links to directly are enough
+/// to tell.
+fn other_projects_losing_packages(
+    root: &LpmRoot,
+    stores: &[&V2Store; 2],
+    named: &[PathBuf],
+    plans: [&PruneSummary; 2],
+) -> (Vec<PathBuf>, Option<String>) {
+    let link_roots = LinkRoots::of(stores);
+    let removed: HashSet<PathBuf> = link_roots
+        .paths
+        .iter()
+        .zip(plans)
+        .flat_map(|(links_root, plan)| {
+            plan.link_entries_orphaned
+                .iter()
+                .filter_map(|entry| entry.file_name())
+                .map(|name| links_root.join(name))
+        })
+        .collect();
+    if removed.is_empty() {
+        return (Vec::new(), None);
+    }
+    let registry = match known_projects::try_load(&root.known_projects()) {
+        Ok(registry) => registry,
+        Err(known_projects::LoadError::NotFound) => {
+            return (Vec::new(), Some("no project registry".into()));
+        }
+        Err(error) => return (Vec::new(), Some(error.to_string())),
+    };
+    let mut affected = Vec::new();
+    let mut unknown = None;
+    for project in registry.projects.into_iter().map(|entry| entry.path) {
+        if !project.is_dir()
+            || named
+                .iter()
+                .any(|known| lpm_workspace::is_same_directory(known, &project))
+        {
+            continue;
+        }
+        let mut linked = vec![HashSet::new(); stores.len()];
+        match link_roots.collect_linked_from(&project, &mut linked) {
+            Ok(()) => {
+                if linked.iter().flatten().any(|entry| removed.contains(entry)) {
+                    affected.push(project);
+                }
+            }
+            Err(error) => unknown = Some(error.to_string()),
+        }
+    }
+    affected.sort();
+    (affected, unknown)
+}
+
 fn discover_prune_inputs(
     root: &LpmRoot,
     stores: &[&V2Store],
@@ -1486,44 +1619,13 @@ fn discover_prune_inputs(
         }
     }
 
-    let links_roots = stores
-        .iter()
-        .map(|store| {
-            std::fs::canonicalize(store.paths().links_root())
-                .unwrap_or_else(|_| store.paths().links_root())
-        })
-        .collect::<Vec<_>>();
-    let store_versions = stores
-        .iter()
-        .map(|store| store.paths().store_version())
-        .collect::<Vec<_>>();
+    let link_roots = LinkRoots::of(stores);
     let mut root_link_dirs = vec![HashSet::new(); stores.len()];
     #[cfg(all(test, unix))]
     let mut project_scans = 0usize;
     if analysis == PruneAnalysis::Available {
         for project in projects.iter() {
-            collect_project_link_roots_for_stores(project, &links_roots, &mut root_link_dirs)?;
-            if let Some(manifest) = read_project_manifest(project)?
-                && let Some(version) = manifest.global_store
-            {
-                // The manifest also names the packages only the project's hidden
-                // fallback links to.
-                for ((links_root, roots), store_version) in links_roots
-                    .iter()
-                    .zip(root_link_dirs.iter_mut())
-                    .zip(&store_versions)
-                {
-                    if *store_version == version {
-                        roots.extend(
-                            manifest
-                                .store_keys
-                                .iter()
-                                .map(|key| links_root.join(key))
-                                .filter(|entry| entry.is_dir()),
-                        );
-                    }
-                }
-            }
+            link_roots.collect_linked_from(project, &mut root_link_dirs)?;
             #[cfg(all(test, unix))]
             {
                 project_scans = project_scans.saturating_add(1);
@@ -1649,6 +1751,9 @@ fn compute_prune(
                 registry_corrupt_reason,
                 tombstone_count_error,
                 tombstone_sweep_error: None,
+                other_projects_affected: Vec::new(),
+                global_tools_affected: Vec::new(),
+                other_projects_unknown: None,
                 live_graph_keys: HashSet::new(),
             },
             PruneStats {
@@ -1943,6 +2048,9 @@ fn compute_prune(
             registry_corrupt_reason,
             tombstone_count_error,
             tombstone_sweep_error: None,
+            other_projects_affected: Vec::new(),
+            global_tools_affected: Vec::new(),
+            other_projects_unknown: None,
             live_graph_keys,
         },
         stats,
@@ -2764,6 +2872,7 @@ fn emit_human(summary: &PruneSummary, applied: bool, elapsed: Duration) -> Resul
             format_bytes(summary.bytes_freed_or_eligible),
         ));
     }
+    warn_about_other_projects(summary, applied);
     if applied && summary.tombstones_swept > 0 {
         install_ui::done_untrusted(&format!(
             "Swept {} global-install tombstone(s) (freed {})",
@@ -2847,6 +2956,60 @@ fn emit_human(summary: &PruneSummary, applied: bool, elapsed: Duration) -> Resul
         install_ui::done_untrusted(&format!("Done · checked cache in {elapsed}"));
     }
     Ok(())
+}
+
+fn warn_about_other_projects(summary: &PruneSummary, applied: bool) {
+    for (affected, one, many, repair) in [
+        (
+            &summary.other_projects_affected,
+            "other project uses",
+            "other projects use",
+            "To get them back, run `lpm install` there",
+        ),
+        (
+            &summary.global_tools_affected,
+            "global tool uses",
+            "global tools use",
+            "To get them back, run `lpm uninstall -g` and `lpm install -g` for each tool",
+        ),
+    ] {
+        if affected.is_empty() {
+            continue;
+        }
+        install_ui::warn_untrusted(&format!(
+            "{} packages that {} {}. {repair}. Without `--project`, packages in use are kept.",
+            if applied {
+                "Removed"
+            } else {
+                "--apply would remove"
+            },
+            affected.len(),
+            if affected.len() == 1 { one } else { many },
+        ));
+        for folder in affected.iter().take(HUMAN_ORPHAN_DETAIL_LIMIT) {
+            install_ui::warn_untrusted(&format!(
+                "  {}",
+                sanitize_for_terminal(&folder.display().to_string())
+            ));
+        }
+        if affected.len() > HUMAN_ORPHAN_DETAIL_LIMIT {
+            install_ui::warn_untrusted(&format!(
+                "  ... and {} more",
+                affected.len() - HUMAN_ORPHAN_DETAIL_LIMIT
+            ));
+        }
+    }
+    if let Some(reason) = &summary.other_projects_unknown {
+        install_ui::warn_untrusted(&format!(
+            "Could not check every other project ({}), so some may use packages that {}.",
+            sanitize_for_terminal(reason),
+            if applied {
+                "were removed"
+            } else {
+                "--apply would remove"
+            },
+        ));
+    }
 }
 
 const HUMAN_ORPHAN_DETAIL_LIMIT: usize = 20;
@@ -2971,6 +3134,9 @@ struct PruneJson<'a> {
     tombstone_bytes_freed: u64,
     tombstone_count_error: Option<&'a str>,
     tombstone_sweep_error: Option<&'a str>,
+    other_projects_affected: JsonPaths<'a>,
+    global_tools_affected: JsonPaths<'a>,
+    other_projects_unknown: Option<&'a str>,
 }
 
 fn emit_json(summary: &PruneSummary) -> Result<(), LpmError> {
@@ -3011,6 +3177,9 @@ fn emit_json(summary: &PruneSummary) -> Result<(), LpmError> {
         tombstone_bytes_freed: summary.tombstone_bytes_freed,
         tombstone_count_error: summary.tombstone_count_error.as_deref(),
         tombstone_sweep_error: summary.tombstone_sweep_error.as_deref(),
+        other_projects_affected: JsonPaths(&summary.other_projects_affected),
+        global_tools_affected: JsonPaths(&summary.global_tools_affected),
+        other_projects_unknown: summary.other_projects_unknown.as_deref(),
     };
     let stdout = std::io::stdout();
     let mut stdout = stdout.lock();
