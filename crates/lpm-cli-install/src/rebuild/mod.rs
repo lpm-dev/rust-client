@@ -3141,6 +3141,34 @@ fn execute_rebuild_packages(
                             .ok()
                             .zip(project_links_root.canonicalize().ok())
                             .is_some_and(|(live, root)| live.starts_with(root));
+                        let is_shared_between_projects = live_pkg_dir
+                            .canonicalize()
+                            .ok()
+                            .zip(virtual_store.paths().links_root().canonicalize().ok())
+                            .is_some_and(|(live, root)| live.starts_with(root));
+                        // Without a record of the files a build leaves, the next
+                        // install of any project takes them for damage and puts
+                        // the published ones back.
+                        let record_shared_build = || {
+                            let link_dir = live_pkg_dir
+                                .ancestors()
+                                .nth(pkg.name.split('/').count() + 1);
+                            if is_shared_between_projects
+                                && let (Some(link_dir), Some(integrity)) =
+                                    (link_dir, pkg.integrity.as_deref())
+                                && let Err(error) = virtual_store.record_patched_link_snapshot(
+                                    link_dir,
+                                    &live_pkg_dir,
+                                    integrity,
+                                )
+                            {
+                                tracing::warn!(
+                                    "failed to record the build of {}@{}: {error}",
+                                    pkg.name,
+                                    pkg.version
+                                );
+                            }
+                        };
                         let tools = match std::fs::create_dir(&script_tmpdir)
                             .map_err(|e| e.to_string())
                             .and_then(|()| {
@@ -3353,6 +3381,7 @@ fn execute_rebuild_packages(
                                                 ));
                                                 return result;
                                             }
+                                            record_shared_build();
                                             if !json_output {
                                                 let label = format!(
                                                     "{:<package_label_width$}",
@@ -3733,6 +3762,32 @@ fn execute_rebuild_packages(
                             }
                         }
 
+                        if (optional_script_failed || script_failure.is_some())
+                            && is_shared_between_projects
+                            && pkg.pristine_path != live_pkg_dir
+                            && pkg.pristine_path.is_dir()
+                            && let Err(error) = restore_pristine_and_reapply_lockfile_patches(
+                                project_dir,
+                                &live_pkg_dir,
+                                &pkg.pristine_path,
+                                pkg.instance_id,
+                                &pkg.name,
+                                &pkg.version,
+                                pkg.integrity.as_deref().unwrap_or_default(),
+                                &lockfile_patch_index.all_matching(&pkg.name, &pkg.version),
+                            )
+                        {
+                            // Other projects load these files, and the script
+                            // may have left them half written.
+                            result.failures.push(failed.package(
+                                pkg,
+                                &format_args!(
+                                    "failed to undo the failed build in the shared store: {error}"
+                                ),
+                            ));
+                            return result;
+                        }
+
                         if optional_script_failed {
                             return result;
                         }
@@ -3775,6 +3830,7 @@ fn execute_rebuild_packages(
                                 ));
                                 return result;
                             }
+                            record_shared_build();
                             result.successes += 1;
                             result.built_packages.push((
                                 pkg.name.clone(),

@@ -851,6 +851,7 @@ pub(super) async fn run_online_auto_build_phase(
             compatibility_bin_names,
             store_version,
             authoritative_peer_context,
+            package_name,
             v2_plan,
         )?;
         let is_shared_store = if !store_version.uses_virtual_store()

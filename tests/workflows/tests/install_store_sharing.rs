@@ -3374,3 +3374,381 @@ async fn global_virtual_store_detects_missing_global_link_entry_and_relinks() {
         "module.exports = 'restored';\n"
     );
 }
+
+/// `top` -> `mid` -> (optional) `bad-opt`, whose postinstall damages its own
+/// files and then fails. Each `index.js` reports what it was built and linked
+/// with.
+async fn mount_failing_optional_chain(registry: &MockRegistry) {
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "bad-opt",
+                "version": "1.0.0",
+                "scripts": {
+                    "postinstall": "node -e \"require('fs').writeFileSync('index.js', 'module.exports = 1 / 0;'); process.exit(7)\""
+                }
+            }),
+            &[("index.js", b"module.exports = 'opt-ok';\n")],
+        )
+        .await;
+    for (name, dependency_field, dependency) in [
+        ("mid", "optionalDependencies", "bad-opt"),
+        ("top", "dependencies", "mid"),
+    ] {
+        let index = format!(
+            "const built = (() => {{ try {{ return require('fs').readFileSync(__dirname + '/built.txt', 'utf8') }} catch {{ return 'unbuilt' }} }})();\n\
+             const dep = (() => {{ try {{ return require('{dependency}') }} catch {{ return 'missing' }} }})();\n\
+             module.exports = '{name}=' + built + ' ' + dep;\n"
+        );
+        registry
+            .with_manifest_package(
+                serde_json::json!({
+                    "name": name,
+                    "version": "1.0.0",
+                    dependency_field: { dependency: "1.0.0" },
+                    "scripts": {
+                        "postinstall": "node -e \"require('fs').writeFileSync('built.txt', 'built')\""
+                    }
+                }),
+                &[("index.js", index.as_bytes())],
+            )
+            .await;
+    }
+}
+
+fn loads(project_dir: &Path, package: &str) -> String {
+    let output = std::process::Command::new("node")
+        .current_dir(project_dir)
+        .args(["-p", &format!("require('{package}')")])
+        .output()
+        .unwrap();
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout).trim(),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn run_lpm(
+    neighbours: &Neighbours,
+    project: &str,
+    registry: &MockRegistry,
+    args: &[&str],
+) -> String {
+    let output = lpm_with_registry(&neighbours.holder, &registry.url())
+        .current_dir(neighbours.dir(project))
+        .args(args)
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{project}$ lpm {args:?}: {text}");
+    text
+}
+
+#[tokio::test]
+async fn global_virtual_store_optional_build_failure_leaves_other_projects_dependency_working() {
+    let registry = MockRegistry::start().await;
+    mount_failing_optional_chain(&registry).await;
+    let neighbours = Neighbours::new();
+    for project in ["bystander", "builder"] {
+        neighbours.write(
+            project,
+            "package.json",
+            &format!(
+                r#"{{"name":"{project}","version":"1.0.0","lpm":{{"virtualStore":"global"}},"dependencies":{{"top":"1.0.0"}},"optionalDependencies":{{"bad-opt":"1.0.0"}}}}"#
+            ),
+        );
+        run_lpm(
+            &neighbours,
+            project,
+            &registry,
+            &["install", "--policy=deny"],
+        );
+    }
+    let bystander = neighbours.dir("bystander");
+    let builder = neighbours.dir("builder");
+    assert_eq!(loads(&bystander, "top"), "top=unbuilt mid=unbuilt opt-ok");
+
+    write_signed_unlock_for(&neighbours.holder, &builder, &["scripts-allow"]);
+    run_lpm(&neighbours, "builder", &registry, &["ci", "--policy=allow"]);
+
+    assert_eq!(
+        loads(&builder, "top"),
+        "top=built mid=built missing",
+        "the project whose build failed keeps its built packages and drops the optional one"
+    );
+    for gone in [
+        "node_modules/bad-opt",
+        "node_modules/.lpm/node_modules/bad-opt",
+    ] {
+        assert!(
+            builder.join(gone).symlink_metadata().is_err(),
+            "{gone} must not offer the failed package"
+        );
+    }
+    assert_eq!(loads(&bystander, "bad-opt"), "opt-ok");
+    assert!(
+        loads(&bystander, "top").ends_with("opt-ok"),
+        "another project's failed build must not remove or damage this project's packages: {}",
+        loads(&bystander, "top")
+    );
+
+    let again = run_lpm(
+        &neighbours,
+        "builder",
+        &registry,
+        &["install", "--policy=deny"],
+    );
+    assert!(again.contains("Up to date"), "{again}");
+    neighbours.write(
+        "newcomer",
+        "package.json",
+        r#"{"name":"newcomer","version":"1.0.0","lpm":{"virtualStore":"global"},"dependencies":{"top":"1.0.0"}}"#,
+    );
+    run_lpm(
+        &neighbours,
+        "newcomer",
+        &registry,
+        &["install", "--policy=deny"],
+    );
+    assert!(loads(&neighbours.dir("newcomer"), "top").ends_with("opt-ok"));
+    assert_eq!(loads(&builder, "top"), "top=built mid=built missing");
+}
+
+#[tokio::test]
+async fn global_virtual_store_workspace_members_each_drop_a_shared_optional_build_failure() {
+    let registry = MockRegistry::start().await;
+    mount_failing_optional_chain(&registry).await;
+    let ws = TempProject::empty(
+        r#"{"name":"ws","private":true,"workspaces":["packages/*"],"lpm":{"virtualStore":"global"}}"#,
+    );
+    for member in ["a", "b"] {
+        ws.write_file(
+            &format!("packages/{member}/package.json"),
+            &format!(r#"{{"name":"{member}","version":"1.0.0","dependencies":{{"top":"1.0.0"}}}}"#),
+        );
+    }
+    for importer in ["", "packages/a", "packages/b"] {
+        write_signed_unlock_for(&ws, &ws.path().join(importer), &["scripts-allow"]);
+    }
+    for _ in 0..2 {
+        lpm_with_registry(&ws, &registry.url())
+            .args(["install", "--policy=allow"])
+            .assert()
+            .success();
+        for member in ["a", "b"] {
+            assert_eq!(
+                loads(&ws.path().join("packages").join(member), "top"),
+                "top=built mid=built missing",
+                "{member}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn global_virtual_store_required_build_failure_leaves_the_shared_files_as_published() {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "damages-itself",
+                "version": "1.0.0",
+                "scripts": {
+                    "postinstall": "node -e \"require('fs').writeFileSync('index.js', 'module.exports = 1 / 0;'); process.exit(7)\""
+                }
+            }),
+            &[("index.js", b"module.exports = 'as-published';\n")],
+        )
+        .await;
+    let neighbours = Neighbours::new();
+    for project in ["bystander", "builder"] {
+        neighbours.write(
+            project,
+            "package.json",
+            &format!(
+                r#"{{"name":"{project}","version":"1.0.0","lpm":{{"virtualStore":"global"}},"dependencies":{{"damages-itself":"1.0.0"}}}}"#
+            ),
+        );
+        run_lpm(
+            &neighbours,
+            project,
+            &registry,
+            &["install", "--policy=deny"],
+        );
+    }
+    let builder = neighbours.dir("builder");
+    write_signed_unlock_for(&neighbours.holder, &builder, &["scripts-allow"]);
+    lpm_with_registry(&neighbours.holder, &registry.url())
+        .current_dir(&builder)
+        .args(["ci", "--policy=allow"])
+        .assert()
+        .failure();
+    assert_eq!(
+        loads(&neighbours.dir("bystander"), "damages-itself"),
+        "as-published"
+    );
+}
+
+#[tokio::test]
+async fn global_virtual_store_optional_build_failure_keeps_the_patch_on_the_consumer() {
+    let registry = MockRegistry::start().await;
+    mount_failing_optional_chain(&registry).await;
+    let parent = serde_json::json!({
+        "name": "patched-parent",
+        "version": "1.0.0",
+        "optionalDependencies": { "bad-opt": "1.0.0" }
+    });
+    let parent_files: &[(&str, &[u8])] = &[("index.js", b"module.exports = 'orig';\n")];
+    registry
+        .with_manifest_package(parent.clone(), parent_files)
+        .await;
+    let integrity = support::mock_registry::compute_integrity(&make_tarball_from_pkg_json(
+        parent,
+        parent_files,
+    ));
+    let manifest = |patched: serde_json::Value| {
+        serde_json::json!({
+            "name": "patched-app",
+            "version": "1.0.0",
+            "lpm": { "virtualStore": "global", "patchedDependencies": patched },
+            "dependencies": { "patched-parent": "1.0.0" }
+        })
+        .to_string()
+    };
+    let project = TempProject::empty(&manifest(serde_json::json!({
+        "patched-parent@1.0.0": {
+            "path": "patches/patched-parent@1.0.0.patch",
+            "originalIntegrity": integrity
+        }
+    })));
+    project.write_file(
+        "patches/patched-parent@1.0.0.patch",
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'orig';\n+module.exports = 'patched';\n",
+    );
+    write_signed_unlock_for(&project, project.path(), &["scripts-allow"]);
+    lpm_with_registry(&project, &registry.url())
+        .args(["install", "--policy=allow"])
+        .assert()
+        .success();
+    assert_eq!(loads(project.path(), "patched-parent"), "patched");
+    let consumer = project
+        .path()
+        .join("node_modules/patched-parent")
+        .canonicalize()
+        .unwrap();
+    assert!(
+        consumer
+            .parent()
+            .unwrap()
+            .join("bad-opt")
+            .symlink_metadata()
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn cache_prune_keeps_what_global_projects_use_and_removes_what_none_do() {
+    let registry = MockRegistry::start().await;
+    mount_sloppy_packages(&registry).await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({ "name": "only-in-deleted", "version": "1.0.0" }),
+            &[("index.js", b"module.exports = 1;\n")],
+        )
+        .await;
+    let neighbours = Neighbours::new();
+    neighbours.write(
+        "kept",
+        "package.json",
+        r#"{"name":"kept","private":true,"workspaces":["packages/*"],"lpm":{"virtualStore":"global"}}"#,
+    );
+    neighbours.write(
+        "kept",
+        "packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"honest-parent":"1.0.0","sloppy":"1.0.0"}}"#,
+    );
+    neighbours.write(
+        "deleted",
+        "package.json",
+        r#"{"name":"deleted","version":"1.0.0","lpm":{"virtualStore":"global"},"dependencies":{"only-in-deleted":"1.0.0"}}"#,
+    );
+    for project in ["kept", "deleted"] {
+        run_lpm(&neighbours, project, &registry, &["install"]);
+    }
+    std::fs::remove_dir_all(neighbours.dir("deleted")).unwrap();
+
+    run_lpm(
+        &neighbours,
+        "kept",
+        &registry,
+        &["cache", "prune", "--apply"],
+    );
+
+    let entries: Vec<String> =
+        std::fs::read_dir(neighbours.holder.home().join(".lpm/store/v2/links"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+    let holds = |name: &str| entries.iter().any(|entry| entry.starts_with(name));
+    assert!(
+        holds("honest-parent@") && holds("sloppy@") && holds("undeclared-dep@"),
+        "{entries:?}"
+    );
+    assert!(!holds("only-in-deleted@"), "{entries:?}");
+    let app = neighbours.dir("kept").join("packages/app");
+    assert!(
+        app.join("node_modules/.lpm/node_modules/undeclared-dep/index.js")
+            .is_file()
+    );
+    assert_eq!(loads(&app, "honest-parent"), "1");
+}
+
+#[tokio::test]
+async fn global_virtual_store_build_output_survives_another_projects_install() {
+    let registry = MockRegistry::start().await;
+    mount_failing_optional_chain(&registry).await;
+    registry
+        .with_manifest_package(
+            serde_json::json!({
+                "name": "native",
+                "version": "1.0.0",
+                "scripts": {
+                    "postinstall": "node -e \"require('fs').writeFileSync('built.txt', 'built')\""
+                }
+            }),
+            &[(
+                "index.js",
+                b"module.exports = require('fs').readFileSync(__dirname + '/built.txt', 'utf8');\n",
+            )],
+        )
+        .await;
+    let neighbours = Neighbours::new();
+    for project in ["builder", "newcomer"] {
+        neighbours.write(
+            project,
+            "package.json",
+            &format!(
+                r#"{{"name":"{project}","version":"1.0.0","lpm":{{"virtualStore":"global"}},"dependencies":{{"native":"1.0.0"}}}}"#
+            ),
+        );
+    }
+    let builder = neighbours.dir("builder");
+    write_signed_unlock_for(&neighbours.holder, &builder, &["scripts-allow"]);
+    run_lpm(
+        &neighbours,
+        "builder",
+        &registry,
+        &["install", "--policy=allow"],
+    );
+    assert_eq!(loads(&builder, "native"), "built");
+    for args in [["install", "--policy=deny"], ["install", "--force"]] {
+        run_lpm(&neighbours, "newcomer", &registry, &args);
+        assert_eq!(loads(&builder, "native"), "built", "after {args:?}");
+    }
+}

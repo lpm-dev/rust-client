@@ -8105,3 +8105,111 @@ fn rebuilt_global_store_bin_keeps_the_project_hidden_fallback() {
         "the shim must name the project's fallback, not {home_fallback}: {shim}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn entry_made_from_another_ones_files_keeps_build_output_and_its_own_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::at(tmp.path().join("store/v2"));
+    let project = tmp.path().join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let make_target = |name: &str, dependency: Option<(&str, &V2Target)>| {
+        let sri = synthetic_sri(format!("{name}@1.0.0").as_bytes());
+        write_object(
+            &store,
+            &sri,
+            &[
+                (
+                    "package.json",
+                    format!(r#"{{"name":"{name}","version":"1.0.0"}}"#).as_bytes(),
+                ),
+                ("index.js", b"module.exports = 1;\n"),
+            ],
+        );
+        V2Target {
+            instance_id: lpm_common::PackageInstanceId::derive(name, "1.0.0", "registry+npm", &sri),
+            target: Arc::new(LinkTarget {
+                name: name.to_string(),
+                version: "1.0.0".to_string(),
+                store_path: PathBuf::new(),
+                dependencies: dependency
+                    .iter()
+                    .map(|(local, target)| LinkDependency {
+                        local: local.to_string(),
+                        target_name: target.target.name.clone(),
+                        target_version: "1.0.0".to_string(),
+                        target_wrapper_id: None,
+                    })
+                    .collect(),
+                aliases: HashMap::new(),
+                is_direct: true,
+                root_link_names: None,
+                wrapper_id: None,
+                materialization: Materialization::CasBacked,
+                peers: Vec::new(),
+                patch_fingerprint: None,
+            }),
+            dependency_targets: dependency
+                .iter()
+                .map(|(local, target)| (local.to_string(), target.instance_id))
+                .collect(),
+            peer_targets: HashMap::new(),
+            source_sri: sri,
+            runtime_abi: None,
+            project_scope: Some(Arc::from("proj")),
+            project_scope_writes_beside_only: true,
+            verified_object_integrity: None,
+            fresh_object: None,
+            warm_object_hints: None,
+        }
+    };
+    let prepare = |targets: Vec<V2Target>| {
+        link_v2_prepare(&project, targets, &store, LinkerMode::Linked)
+            .unwrap()
+            .with_virtual_store_mode(crate::VirtualStoreMode::Global, &store)
+    };
+
+    let optional = make_target("optional", None);
+    let with_optional = make_target("@scope/generator", Some(("optional", &optional)));
+    let plan = prepare(vec![with_optional.clone(), optional.clone()]);
+    let built_key = plan.graph_key_for(&with_optional).unwrap();
+    for target in [&with_optional, &optional] {
+        link_v2_one(&plan, target, &store).unwrap();
+    }
+    let built = store.paths().link_package_dir(&built_key);
+    std::fs::write(built.join("generated.js"), "generated").unwrap();
+    std::fs::write(built.join(".lpm-built"), "marker").unwrap();
+    let built_modules = store.paths().link_dir(&built_key).join("node_modules");
+    std::fs::create_dir_all(built_modules.join(".prisma/client")).unwrap();
+    std::fs::write(built_modules.join(".prisma/client/index.js"), "beside").unwrap();
+    std::fs::create_dir_all(built_modules.join("@scope/written")).unwrap();
+    std::fs::write(built_modules.join("@scope/written/index.js"), "scoped").unwrap();
+
+    let without_optional = make_target("@scope/generator", None);
+    let plan = prepare(vec![without_optional.clone()]);
+    let key = plan.graph_key_for(&without_optional).unwrap();
+    assert_ne!(key, built_key);
+    for pass in ["created", "reused"] {
+        link_v2_one_with_files_of(&plan, &without_optional, &store, &built_key).unwrap();
+        let modules = store.paths().link_dir(&key).join("node_modules");
+        let package = modules.join("@scope/generator");
+        for (path, content) in [
+            (package.join("generated.js"), "generated"),
+            (package.join(".lpm-built"), "marker"),
+            (modules.join(".prisma/client/index.js"), "beside"),
+            (modules.join("@scope/written/index.js"), "scoped"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(&path).ok().as_deref(),
+                Some(content),
+                "{pass}: {}",
+                path.display()
+            );
+        }
+        assert!(modules.join("optional").symlink_metadata().is_err());
+    }
+    assert!(
+        built_modules.join("optional/index.js").is_file(),
+        "the entry other projects use must keep its links"
+    );
+}

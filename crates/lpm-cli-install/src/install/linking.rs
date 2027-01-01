@@ -1380,6 +1380,7 @@ pub(super) fn prune_failed_optional_entries_in_place(
     compatibility_bin_names: &[String],
     store_version: lpm_store::StoreVersion,
     authoritative_peer_context: bool,
+    self_package_name: Option<&str>,
     existing_v2_plan: Option<&lpm_linker::v2::LinkPlanV2>,
 ) -> Result<OmittedOptionalClosure, LpmError> {
     if optional_failures.is_empty() {
@@ -1496,6 +1497,29 @@ pub(super) fn prune_failed_optional_entries_in_place(
             None
         });
     if closure.omitted_indices.is_empty() {
+        return Ok(closure);
+    }
+
+    if let Some(plan) = active_v2_plan
+        && plan.virtual_store_mode == lpm_linker::VirtualStoreMode::Global
+    {
+        let store_v2 = lpm_store::v2::Store::from_lpm_root_for_version_with_object_integrity_policy(
+            lpm_root,
+            store_version,
+            object_integrity_policy,
+        );
+        relink_global_project_without(
+            project_dir,
+            packages,
+            link_targets,
+            &closure.omitted_indices,
+            &key_by_index,
+            &store_v2,
+            linker_mode,
+            compatibility_bin_names,
+            authoritative_peer_context,
+            self_package_name,
+        )?;
         return Ok(closure);
     }
 
@@ -1930,6 +1954,108 @@ pub(super) fn prune_failed_optional_entries_in_place(
     }
 
     Ok(closure)
+}
+
+/// Link a global-store project again without the packages at `omitted`.
+///
+/// Other projects use the same store entries, so none is edited or removed.
+/// What an entry links to is part of its key: each package that reached an
+/// omitted one gets an entry of its own, with the files the project already
+/// built and patched.
+#[allow(clippy::too_many_arguments)]
+fn relink_global_project_without(
+    project_dir: &Path,
+    packages: &[InstallPackage],
+    link_targets: &[Arc<LinkTarget>],
+    omitted: &HashSet<usize>,
+    key_by_index: &[Option<Arc<lpm_store::v2::GraphKey>>],
+    store: &lpm_store::v2::Store,
+    linker_mode: lpm_linker::LinkerMode,
+    compatibility_bin_names: &[String],
+    authoritative_peer_context: bool,
+    self_package_name: Option<&str>,
+) -> Result<(), LpmError> {
+    let omitted_ids: HashSet<lpm_common::PackageInstanceId> = omitted
+        .iter()
+        .filter_map(|&idx| packages[idx].instance_id)
+        .collect();
+    let mut kept_packages = Vec::with_capacity(packages.len() - omitted.len());
+    let mut kept_targets = Vec::with_capacity(packages.len() - omitted.len());
+    let mut previous_keys = Vec::with_capacity(packages.len() - omitted.len());
+    for (idx, (package, target)) in packages.iter().zip(link_targets).enumerate() {
+        if omitted.contains(&idx) {
+            continue;
+        }
+        let dropped: HashSet<&str> = package
+            .dependency_targets
+            .iter()
+            .chain(&package.peer_targets)
+            .filter(|(_, id)| omitted_ids.contains(id))
+            .map(|(local, _)| local.as_str())
+            .collect();
+        previous_keys.push(key_by_index[idx].clone());
+        if dropped.is_empty() {
+            kept_packages.push(package.clone());
+            kept_targets.push(Arc::clone(target));
+            continue;
+        }
+        let mut target = LinkTarget::clone(target);
+        target
+            .dependencies
+            .retain(|dependency| !dropped.contains(dependency.local.as_str()));
+        target
+            .peers
+            .retain(|peer| !dropped.contains(peer.local_name.as_str()));
+        target
+            .aliases
+            .retain(|local, _| !dropped.contains(local.as_str()));
+        let mut kept = package.clone();
+        kept.dependency_targets
+            .retain(|_, id| !omitted_ids.contains(id));
+        kept.peer_targets.retain(|_, id| !omitted_ids.contains(id));
+        kept_packages.push(kept);
+        kept_targets.push(Arc::new(target));
+    }
+
+    let v2_targets = build_v2_targets(project_dir, &kept_packages, &kept_targets)?;
+    let prepare = if authoritative_peer_context {
+        lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names
+    } else {
+        lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names
+    };
+    let plan = crate::linker_config::configure_link_plan_for_project(
+        project_dir,
+        prepare(
+            project_dir,
+            v2_targets,
+            store,
+            linker_mode,
+            compatibility_bin_names,
+        )?,
+        store,
+        true,
+    )?;
+    if plan.augmented_targets.len() != previous_keys.len() {
+        return Err(LpmError::Internal(format!(
+            "relink without optional packages: {} targets for {} packages",
+            plan.augmented_targets.len(),
+            previous_keys.len()
+        )));
+    }
+    for (target, previous) in plan.augmented_targets.iter().zip(&previous_keys) {
+        let key = plan.graph_key_for(target)?;
+        match previous {
+            Some(previous) if *previous == key => {}
+            Some(previous) => {
+                lpm_linker::v2::link_v2_one_with_files_of(&plan, target, store, previous)?;
+            }
+            None => {
+                lpm_linker::v2::link_v2_one(&plan, target, store)?;
+            }
+        }
+    }
+    lpm_linker::v2::link_v2_finalize(project_dir, &plan, store, self_package_name)?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3304,6 +3430,7 @@ pub(super) async fn run_link_and_finish(
                 compatibility_bin_names,
                 store_version,
                 authoritative_peer_context,
+                pkg.name.as_deref(),
                 None,
             )?;
             let is_shared_store = store_version.uses_virtual_store()

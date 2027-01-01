@@ -41,6 +41,7 @@
 pub mod build_cache;
 pub(crate) mod finalize_permits;
 pub(crate) mod fs_util;
+mod global_rel;
 pub mod graph_key;
 pub(crate) mod integrity;
 pub mod link_meta;
@@ -73,6 +74,10 @@ pub use fs_util::windows_copy::{
     pair_supports_refs as windows_pair_supports_refs,
 };
 pub use fs_util::{ensure_tree_regular_files_owner_writable, is_staging_dir_name};
+pub use global_rel::{
+    GLOBAL_VIRTUAL_STORE_REL_PREFIX, global_virtual_store_rel_tag,
+    parse_global_virtual_store_rel_tag,
+};
 pub use graph_key::{DepEdge, GraphKey, GraphKeyInputs, LinkerModeTag, PeerEntry};
 pub use integrity::source_object_integrity;
 pub use link_meta::{

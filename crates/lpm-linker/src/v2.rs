@@ -1328,6 +1328,112 @@ where
         .map(|(materialized, freshly_populated, _)| (materialized, freshly_populated))
 }
 
+/// Materialize `target`'s global-store entry with the package files of
+/// `existing`, another entry of the same package that differs only in what it
+/// links to. Build output and applied patches carry over, so nothing has to run
+/// again, and `existing` itself stays as the projects that use it know it.
+pub fn link_v2_one_with_files_of(
+    plan: &LinkPlanV2,
+    target: &V2Target,
+    store: &Store,
+    existing: &GraphKey,
+) -> Result<(), LpmError> {
+    const BUILD_MARKER: &str = ".lpm-built";
+    let key = plan.graph_key_for(target)?;
+    let source_package = store.paths().link_package_dir(existing);
+    let own_package = store.paths().link_package_dir(&key);
+    let source_is_built = source_package.join(BUILD_MARKER).is_file();
+    let own_is_built = own_package.join(BUILD_MARKER).is_file();
+    if target.target.patch_fingerprint.is_none()
+        && own_package.is_dir()
+        && (own_is_built || !source_is_built)
+    {
+        return link_v2_one(plan, target, store).map(|_| ());
+    }
+
+    let source_node_modules = store.paths().link_dir(existing).join("node_modules");
+    let depends_on_own_name = target
+        .target
+        .dependencies
+        .iter()
+        .any(|dependency| dependency.local == target.target.name);
+    let copy_files = |staging: &Path, _pristine: &Path| -> Result<bool, LpmError> {
+        // A dependency with the package's own name is linked inside the package,
+        // and the staged link is the one that fits this entry.
+        let nested = staging.join("node_modules").join(&target.target.name);
+        let nested_target = depends_on_own_name
+            .then(|| std::fs::read_link(&nested).ok())
+            .flatten();
+        lpm_common::symlink::remove_path_entry(staging)?;
+        crate::materialize::copy_dir_recursive(&source_package, staging, true)?;
+        if nested
+            .symlink_metadata()
+            .is_ok_and(|meta| lpm_common::symlink::is_symlink_or_junction(&meta))
+        {
+            lpm_common::symlink::remove_path_entry(&nested)?;
+        }
+        if let Some(nested_target) = nested_target {
+            if let Some(parent) = nested.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            lpm_common::symlink::create_dir_symlink_or_junction(&nested_target, &nested)?;
+        }
+        // Only an entry that belongs to one project may hold such files. In a
+        // shared one they count as damage.
+        if key.is_unshared()
+            && let Some(staged_node_modules) = staging
+                .ancestors()
+                .nth(target.target.name.split('/').count())
+        {
+            copy_files_beside_package(
+                &source_node_modules,
+                staged_node_modules,
+                &target.target.name,
+            )?;
+        }
+        Ok(true)
+    };
+    if own_package.is_dir() {
+        link_v2_one_with_post_stage_force_restage(plan, target, store, copy_files)?;
+    } else {
+        link_v2_one_with_post_stage(plan, target, store, copy_files)?;
+    }
+    Ok(())
+}
+
+/// Copy what a generator wrote beside `package_name`, such as
+/// `.prisma/client`: every real file or folder there, since dependencies are
+/// links.
+fn copy_files_beside_package(
+    source_node_modules: &Path,
+    staged_node_modules: &Path,
+    package_name: &str,
+) -> Result<(), LpmError> {
+    for entry in std::fs::read_dir(source_node_modules)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let meta = entry.path().symlink_metadata()?;
+        if lpm_common::symlink::is_symlink_or_junction(&meta) || name_str == package_name {
+            continue;
+        }
+        let destination = staged_node_modules.join(&name);
+        if name_str.starts_with('@') && meta.is_dir() {
+            let scoped_name = package_name
+                .strip_prefix(name_str.as_ref())
+                .and_then(|rest| rest.strip_prefix('/'))
+                .unwrap_or_default();
+            std::fs::create_dir_all(&destination)?;
+            copy_files_beside_package(&entry.path(), &destination, scoped_name)?;
+        } else if meta.is_dir() {
+            crate::materialize::copy_dir_recursive(&entry.path(), &destination, true)?;
+        } else {
+            std::fs::copy(entry.path(), &destination)?;
+        }
+    }
+    Ok(())
+}
+
 type PostStageHook<'a> = &'a mut dyn FnMut(&Path, &Path) -> Result<bool, LpmError>;
 
 #[tracing::instrument(

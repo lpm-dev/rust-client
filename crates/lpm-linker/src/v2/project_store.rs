@@ -383,25 +383,10 @@ pub fn resolve_virtual_store_root(project_dir: &Path) -> (PathBuf, bool) {
     (project_virtual_store_root(project_dir), false)
 }
 
-/// Prefix used in `ProjectOwnershipManifest::virtual_store_rel` when a project
-/// uses the machine-global virtual store (`<LPM_HOME>/store/v2/links/` or `v3/links/`).
-pub const GLOBAL_VIRTUAL_STORE_REL_PREFIX: &str = "global:";
-
-/// Format the `virtual_store_rel` sentinel for a global virtual store version
-/// (`"global:v2"` or `"global:v3"`).
-pub fn global_virtual_store_rel_tag(version: lpm_store::StoreVersion) -> String {
-    format!("{GLOBAL_VIRTUAL_STORE_REL_PREFIX}{version}")
-}
-
-/// Parse a `"global:<version>"` sentinel into the corresponding [`lpm_store::StoreVersion`].
-pub fn parse_global_virtual_store_rel_tag(rel: &str) -> Option<lpm_store::StoreVersion> {
-    let raw = rel.strip_prefix(GLOBAL_VIRTUAL_STORE_REL_PREFIX)?;
-    match raw {
-        "v2" => Some(lpm_store::StoreVersion::V2),
-        "v3" => Some(lpm_store::StoreVersion::V3),
-        _ => None,
-    }
-}
+pub use lpm_store::v2::{
+    GLOBAL_VIRTUAL_STORE_REL_PREFIX, global_virtual_store_rel_tag,
+    parse_global_virtual_store_rel_tag,
+};
 
 /// Resolve the virtual store root currently recorded in `<project>/node_modules/.lpm/.manifest.json`,
 /// falling back to [`resolve_virtual_store_root`] when no manifest exists.
