@@ -265,6 +265,13 @@ impl UnsharedPackages {
                 .any(|pattern| crate::install::package_name_glob_matches(pattern, name))
     }
 
+    /// Whether the project the copies belong to has an id that is its own, as
+    /// every install that links to the global store gives it. A copy of a
+    /// project has none until it is installed.
+    pub fn has_owner_id(&self) -> bool {
+        recorded_id(&self.owner).is_some()
+    }
+
     /// The id of the project the copies belong to, given now if it has none.
     pub fn owner_id(&self) -> Result<Arc<str>, LpmError> {
         if let Some(id) = self.owner_id.get() {

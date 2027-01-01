@@ -11,10 +11,16 @@ const moduleApi = require("module");
 const path = require("path");
 const { pathToFileURL } = require("url");
 
-const hiddenFallback = path.join(path.sep, "node_modules", ".lpm", "node_modules");
+const store = path.join(path.sep, "node_modules", ".lpm");
+const hiddenFallbacks = [
+  path.join(store, "node_modules"),
+  path.join(store, ".global-fallback", "node_modules"),
+];
 const fallbackParents = (process.env.NODE_PATH || "")
   .split(path.delimiter)
-  .filter((dir) => path.normalize(dir).endsWith(hiddenFallback))
+  .filter(Boolean)
+  .map((dir) => path.resolve(dir))
+  .filter((dir) => hiddenFallbacks.some((fallback) => dir.endsWith(fallback)))
   .map((hidden) => pathToFileURL(path.join(path.dirname(hidden), "fallback.mjs")).href);
 
 function isUndeclaredImport(specifier, parentURL, error) {

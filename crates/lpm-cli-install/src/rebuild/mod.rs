@@ -2664,6 +2664,18 @@ fn execute_rebuild_packages(
     preflighted: Option<PreflightedExecution>,
 ) -> Result<MemberExecutionSummary, LpmError> {
     let total_to_build: usize = to_build_layers.iter().map(Vec::len).sum();
+    // The links of a copied project lead to the packages of the original, which
+    // a build here would change.
+    if total_to_build > 0
+        && lpm_linker::v2::ProjectOwnershipManifest::read_from(project_dir)
+            .is_some_and(|manifest| manifest.is_global_virtual_store())
+        && !crate::unshared_packages::UnsharedPackages::for_project(project_dir).has_owner_id()
+    {
+        return Err(LpmError::Script(format!(
+            "{} links to packages that belong to another project. Run `lpm install` there first",
+            project_dir.display()
+        )));
+    }
     // A build is recorded under the policy the next install checks it with.
     let object_integrity_policy =
         lpm_cli_config::resolve_object_integrity_policy(&lpm_cli_config::GlobalConfig::load())?;
@@ -3159,12 +3171,11 @@ fn execute_rebuild_packages(
                                 .ancestors()
                                 .nth(pkg.name.split('/').count() + 1);
                             if is_global_entry
-                                && let (Some(link_dir), Some(integrity)) =
-                                    (link_dir, pkg.integrity.as_deref())
+                                && let Some(link_dir) = link_dir
                                 && let Err(error) = virtual_store.record_patched_link_snapshot(
                                     link_dir,
                                     &live_pkg_dir,
-                                    integrity,
+                                    &pkg.source_integrity,
                                 )
                             {
                                 tracing::warn!(

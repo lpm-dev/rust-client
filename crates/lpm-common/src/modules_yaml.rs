@@ -26,6 +26,11 @@ struct LpmModulesYaml {
     lpm_global_virtual_store: bool,
 }
 
+/// The folder in a workspace root's `node_modules/.lpm` that holds the hidden
+/// fallback its global-store importers share. The root's own virtual store,
+/// whose fallback is beside it, never touches this one.
+pub const WORKSPACE_GLOBAL_FALLBACK_DIRNAME: &str = ".global-fallback";
+
 /// The store named by `<node_modules>/.modules.yaml` when LPM wrote that file.
 pub fn read_lpm_modules_yaml(node_modules: &Path) -> Option<PathBuf> {
     let content =

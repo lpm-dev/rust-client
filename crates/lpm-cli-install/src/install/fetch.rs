@@ -1999,7 +1999,6 @@ pub(super) async fn run_online_fetch_phase(
         linker_mode,
         virtual_store_mode,
         strict_hoist,
-        global_config,
     );
     let isolate_for_strict_hoist = linker_mode == lpm_linker::LinkerMode::Hoisted
         || virtual_store_mode == lpm_linker::VirtualStoreMode::Global

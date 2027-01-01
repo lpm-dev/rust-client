@@ -14646,7 +14646,10 @@ fn link_entry_is_reusable(
     }
     // The tools that write into the entry change what it holds, so its files
     // say nothing about its state. The tree policy compares them anyway.
-    if keeps_tool_output && policy == ObjectIntegrityPolicy::Source && !require_layout_snapshot {
+    let trusts_files =
+        keeps_tool_output && policy == ObjectIntegrityPolicy::Source && !require_layout_snapshot;
+    let is_local_source = has_local_source_sentinel(object_dir);
+    if trusts_files && !is_local_source {
         return Ok(Some(LinkEntryReuseHit::clean_with_warm_eligibility(
             sidecar_mtime,
             false,
@@ -14656,10 +14659,22 @@ fn link_entry_is_reusable(
         Some(digest) => Cow::Borrowed(digest.as_str()),
         None => Cow::Owned(object_integrity_for_link(object_dir, source_sri, policy)?),
     };
+    // A folder can change under the same key, so its copy is good for as long as
+    // the folder is the one it was made from.
+    if trusts_files
+        && let Some(snapshot) = sidecar
+            .tree_snapshot
+            .as_ref()
+            .cloned()
+            .or_else(|| read_tree_snapshot(dir))
+    {
+        return Ok((snapshot.content_integrity == expected.as_ref())
+            .then(|| LinkEntryReuseHit::clean_with_warm_eligibility(sidecar_mtime, false)));
+    }
     let source_policy = policy == ObjectIntegrityPolicy::Source
         && verified_object_digest
             .and_then(VerifiedObjectIntegrity::uses_source_integrity)
-            .unwrap_or_else(|| !has_local_source_sentinel(object_dir));
+            .unwrap_or(!is_local_source);
     pkg_probe.pop();
     pkg_probe.push(LINK_BUILD_MARKER);
     let source_shallow_eligible = source_policy && pkg_probe.symlink_metadata().is_err();

@@ -73,7 +73,10 @@ pub use fs_util::windows_copy::{
     pair_refs_support as windows_pair_refs_support,
     pair_supports_refs as windows_pair_supports_refs,
 };
-pub use fs_util::{ensure_tree_regular_files_owner_writable, is_staging_dir_name};
+pub use fs_util::{
+    ensure_tree_regular_files_owner_writable, is_staging_dir_name,
+    package_dir_may_run_install_scripts, staging_sibling,
+};
 pub use global_rel::{
     GLOBAL_VIRTUAL_STORE_REL_PREFIX, global_virtual_store_rel_tag,
     parse_global_virtual_store_rel_tag,

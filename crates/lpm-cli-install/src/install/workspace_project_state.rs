@@ -287,7 +287,17 @@ impl WorkspaceProjectStateTransaction {
                 // Preserve a live project-local `<project>/node_modules/.lpm/`
                 // virtual store in place unless migrating/switching to flat hoisted,
                 // and preserve unknown user-owned directories in place.
-                transaction.backup_owned_node_modules_entries(backup_nm_dot_lpm)?;
+                if backup_nm_dot_lpm {
+                    let lpm_root =
+                        lpm_common::LpmRoot::from_env().map_err(std::io::Error::other)?;
+                    lpm_store::CopyOwners::of(&lpm_root)
+                        .keeping_id(project_dir, || {
+                            transaction.backup_owned_node_modules_entries(true)
+                        })
+                        .map_err(std::io::Error::other)?;
+                } else {
+                    transaction.backup_owned_node_modules_entries(false)?;
+                }
             }
             Ok(_) => {
                 let lpm_root = lpm_common::LpmRoot::from_env().map_err(std::io::Error::other)?;

@@ -1128,6 +1128,22 @@ fn watched_store_stamp(
     }
 }
 
+/// Whether the hidden fallback that global-store targets share is still at the
+/// workspace root.
+fn shared_global_fallback_in_place(
+    workspace_root: &Path,
+    targets: &[WorkspaceSyncNoopTarget],
+) -> bool {
+    let is_shared = targets.iter().any(|target| {
+        target.virtual_store == lpm_linker::VirtualStoreMode::Global
+            && target.linker == lpm_linker::LinkerMode::Linked.as_str()
+            && !target.strict_hoist
+            && target.has_node_modules
+            && !target.no_dependencies
+    });
+    !is_shared || lpm_linker::v2::workspace_global_fallback_store(workspace_root).is_dir()
+}
+
 fn verify_workspace_shared_store_intact(
     workspace_root: &Path,
     targets: &[WorkspaceSyncNoopTarget],
@@ -2273,7 +2289,10 @@ fn check_workspace_fresh_fast_inner(
             changed_target_stamps.push((rel_path, pkg_stamp));
         }
     }
-    if root_store_changed && !verify_workspace_shared_store_intact(workspace_root, &state.targets) {
+    if !shared_global_fallback_in_place(workspace_root, &state.targets)
+        || (root_store_changed
+            && !verify_workspace_shared_store_intact(workspace_root, &state.targets))
+    {
         return WorkspaceFastFreshness::Stale;
     }
     // Uniform workspaces with unchanged `package.json` / `lpm.json` / `.nvmrc`
@@ -3898,7 +3917,10 @@ pub fn try_workspace_up_to_date(
             }
         }
     }
-    if root_store_changed && !verify_workspace_shared_store_intact(workspace_root, &state.targets) {
+    if !shared_global_fallback_in_place(workspace_root, &state.targets)
+        || (root_store_changed
+            && !verify_workspace_shared_store_intact(workspace_root, &state.targets))
+    {
         return Ok(None);
     }
 

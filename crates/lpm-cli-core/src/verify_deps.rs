@@ -460,6 +460,13 @@ fn check_omit_install_state(
         Some(recorded) => recorded == current_virtual_store.as_str(),
         None => current_virtual_store == lpm_linker::VirtualStoreMode::Local,
     };
+    // A copied project still links to the packages that are the original's own.
+    let unshared_packages_ok = lpm_cli_install::unshared_packages::record_is_current(
+        state.unshared_packages.as_deref(),
+        project_dir,
+        pkg_content,
+        || project_dir.join(lpm_lockfile::LOCKFILE_NAME).exists(),
+    );
     let store_version = lpm_store::StoreVersion::from_env();
     let target =
         lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir).target;
@@ -468,6 +475,7 @@ fn check_omit_install_state(
         let env_ok = resolution_mode_ok
             && strict_hoist_ok
             && virtual_store_ok
+            && unshared_packages_ok
             && (state.linker.is_empty() || state.linker == linker_mode.as_str())
             && (state.store_version.is_empty() || state.store_version == store_version.to_string())
             && (state.platform.is_empty() || state.platform == current_platform_key());

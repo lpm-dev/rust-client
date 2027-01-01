@@ -63,7 +63,6 @@ pub(super) struct InstallSetupContext {
     pub(super) peer_conflict_auto_isolation_allowed: bool,
     pub(super) auto_isolated_peer_conflicts: bool,
     pub(super) linker_mode: lpm_linker::LinkerMode,
-    pub(super) virtual_store_mode: lpm_linker::VirtualStoreMode,
     pub(super) store_version: lpm_store::StoreVersion,
     pub(super) manifest_deps: HashMap<String, String>,
     pub(super) root_optional_dependency_names: HashSet<String>,
@@ -324,7 +323,8 @@ pub(super) fn prepare_install_setup_context(
         Some(&pkg),
     )
     .map_err(LpmError::Config)?;
-    let virtual_store_mode = crate::linker_config::resolve_effective_virtual_store_for_linker(
+    // Refuse a setting the linker can't follow before anything is downloaded.
+    crate::linker_config::resolve_effective_virtual_store_for_linker(
         configured_linker_mode,
         crate::linker_config::current_virtual_store_override(),
         Some(&pkg),
@@ -431,7 +431,6 @@ pub(super) fn prepare_install_setup_context(
         peer_conflict_auto_isolation_allowed,
         auto_isolated_peer_conflicts,
         linker_mode,
-        virtual_store_mode,
         store_version,
         manifest_deps,
         root_optional_dependency_names,

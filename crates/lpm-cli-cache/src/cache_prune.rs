@@ -1429,7 +1429,12 @@ fn discover_prune_inputs(
             projects.push(workspace.root);
             projects.extend(workspace.members.into_iter().map(|member| member.path));
         }
-        projects.push(project);
+        if !projects
+            .iter()
+            .any(|known| lpm_workspace::is_same_directory(known, &project))
+        {
+            projects.push(project);
+        }
     } else {
         match known_projects::try_load(&registry_path) {
             Ok(mut registry) => {

@@ -1029,6 +1029,17 @@ fn key_dir_matches_package_name(key_dir: &str, pkg_name: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('@'))
 }
 
+/// The package's folder in the store entry named `key_dir`.
+pub fn store_key_package_dir(store_root: &Path, key_dir: &str) -> Option<PathBuf> {
+    let (encoded, _version) = strip_store_key_digest(key_dir).rsplit_once('@')?;
+    let name = if encoded.starts_with('@') {
+        encoded.replacen('+', "/", 1)
+    } else {
+        encoded.to_string()
+    };
+    Some(store_root.join(key_dir).join("node_modules").join(name))
+}
+
 fn strip_store_key_digest(key_dir: &str) -> &str {
     if let Some((base, suffix)) = key_dir.rsplit_once('+')
         && matches!(
@@ -1441,65 +1452,109 @@ pub(super) fn sync_modules_yaml(
     })
 }
 
-/// Name `global_store` at the workspace root, and settle the hidden fallback
-/// there, after a member was installed on its own, which no workspace-wide
-/// install follows up on. Leaves a root that another package manager installed
-/// as it is.
-pub(super) fn settle_global_store_at_workspace_root(
-    project_dir: &Path,
-    global_store: &Path,
-    shares_root_fallback: bool,
-) {
+/// Settle the workspace around a project that was linked on its own, which no
+/// workspace-wide install follows up on.
+pub(super) fn settle_workspace_around(project_dir: &Path, is_global: bool) {
     let Ok(Some(location)) = lpm_workspace::find_workspace_location(project_dir) else {
         return;
     };
     if location.undeclared_project.is_some()
-        || lpm_workspace::is_same_directory(&location.root, project_dir)
-        || detect_foreign_package_manager(&location.root).is_some()
+        || !(is_global
+            || workspace_global_fallback_store(&location.root)
+                .symlink_metadata()
+                .is_ok()
+            || lpm_common::modules_yaml::read_lpm_modules_yaml(&location.root.join("node_modules"))
+                .is_some())
     {
         return;
     }
-    if let Err(error) = super::reconcile::ensure_node_modules_dir(&location.root)
-        .and_then(|_| sync_modules_yaml(&location.root, Some(global_store)))
-    {
-        tracing::warn!("failed to update the workspace root .modules.yaml: {error}");
-    }
-    if shares_root_fallback
-        && let Ok(Some(workspace)) = lpm_workspace::discover_workspace(&location.root)
-    {
+    if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(&location.root) {
         let member_dirs: Vec<PathBuf> = workspace.members.into_iter().map(|m| m.path).collect();
-        if let Err(error) = reconcile_global_workspace_hidden_fallback(&location.root, &member_dirs)
-        {
-            tracing::warn!("failed to update the workspace's hidden fallback: {error}");
+        if let Err(error) = settle_workspace_global_store(&location.root, &member_dirs) {
+            tracing::warn!("failed to update what the workspace root holds for members: {error}");
         }
     }
 }
 
-/// Keep a workspace root's `.modules.yaml` naming the global store while the
-/// root or any member links into it. Vite reads the file from the workspace
-/// root only, even when the root itself installs nothing.
-pub fn sync_workspace_root_modules_yaml(
+/// Refuse to write a hidden fallback through a link that replaced a folder on
+/// the way from `node_modules` to `fallback_store`.
+fn ensure_fallback_path_is_real(fallback_store: &Path) -> Result<(), LpmError> {
+    for dir in fallback_store.ancestors() {
+        if dir.symlink_metadata().is_ok() {
+            ensure_real_dir(dir, "virtual store holding the hidden fallback")?;
+        }
+        if dir.ends_with("node_modules") {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Where the importers of the workspace at `workspace_root` that link into the
+/// global store share a hidden fallback.
+pub fn workspace_global_fallback_store(workspace_root: &Path) -> PathBuf {
+    project_virtual_store_root(workspace_root)
+        .join(lpm_common::modules_yaml::WORKSPACE_GLOBAL_FALLBACK_DIRNAME)
+}
+
+/// Bring what a workspace root holds for importers that link into the global
+/// store in line with what they have installed: the `.modules.yaml` that names
+/// the store, which Vite reads from the root only, and the hidden fallback they
+/// share. Both go when the last such importer does. A root that another package
+/// manager installed is left as it is.
+pub fn settle_workspace_global_store(
     workspace_root: &Path,
     member_dirs: &[PathBuf],
 ) -> Result<(), LpmError> {
     if detect_foreign_package_manager(workspace_root).is_some() {
         return Ok(());
     }
-    let global_store = ProjectOwnershipManifest::read_from(workspace_root)
-        .filter(ProjectOwnershipManifest::is_global_virtual_store)
-        .and_then(|manifest| manifest.resolve_virtual_store_root(workspace_root))
-        .or_else(|| {
-            member_dirs
-                .iter()
-                .filter(|dir| !lpm_workspace::is_same_directory(dir, workspace_root))
-                .find_map(|dir| {
-                    lpm_common::modules_yaml::read_lpm_modules_yaml(&dir.join("node_modules"))
-                })
-        });
-    if global_store.is_some() {
+    let mut store_root: Option<PathBuf> = None;
+    let mut tiers: BTreeMap<String, u8> = BTreeMap::new();
+    let importers = std::iter::once((workspace_root, 2)).chain(
+        member_dirs
+            .iter()
+            .filter(|dir| !lpm_workspace::is_same_directory(dir, workspace_root))
+            .map(|dir| (dir.as_path(), 1)),
+    );
+    for (dir, direct_tier) in importers {
+        let Some(manifest) = ProjectOwnershipManifest::read_from(dir)
+            .filter(ProjectOwnershipManifest::is_global_virtual_store)
+        else {
+            continue;
+        };
+        let Some(store) = manifest.resolve_virtual_store_root(dir) else {
+            continue;
+        };
+        if store_root.get_or_insert_with(|| store.clone()) != &store || manifest.strict_hoist {
+            continue;
+        }
+        let node_modules = dir.join("node_modules");
+        for entry in &manifest.root_entries {
+            if let Some(key) = global_root_link_key_dir(&node_modules, entry, &store) {
+                let tier = tiers.entry(key).or_default();
+                *tier = (*tier).max(direct_tier);
+            }
+        }
+        for key in &manifest.store_keys {
+            tiers.entry(key.clone()).or_default();
+        }
+    }
+    if store_root.is_some() {
         super::reconcile::ensure_node_modules_dir(workspace_root)?;
     }
-    sync_modules_yaml(workspace_root, global_store.as_deref())
+    sync_modules_yaml(workspace_root, store_root.as_deref())?;
+    let entries = store_root.map_or_else(Vec::new, |store| {
+        hidden_fallback_entries_for_keys(&store, &tiers, true)
+    });
+    let fallback = workspace_global_fallback_store(workspace_root);
+    if !entries.is_empty() {
+        ensure_fallback_path_is_real(&fallback)?;
+        write_hidden_fallback_entries_for_store(&fallback, &entries, true, true)?;
+    } else if fallback.symlink_metadata().is_ok() {
+        remove_node_modules_entry(&fallback, "shared hidden fallback")?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -2763,41 +2818,7 @@ pub(super) fn resolve_package_source_dir(
 
 #[cfg(any(target_os = "linux", windows, test))]
 pub(super) fn package_has_lifecycle_scripts(source_dir: &Path) -> bool {
-    match source_dir.join("binding.gyp").symlink_metadata() {
-        Ok(_) => return true,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return true,
-    }
-    let raw = match lpm_common::read_text_file_capped_nofollow(
-        &source_dir.join("package.json"),
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    ) {
-        Ok(raw) => raw,
-        Err(lpm_common::BoundedReadError::NotFound { .. }) => return false,
-        Err(_) => return true,
-    };
-    #[derive(Deserialize)]
-    struct LifecycleScriptsOnly {
-        #[serde(default)]
-        scripts: Option<LifecycleScriptFields>,
-    }
-    #[derive(Deserialize)]
-    struct LifecycleScriptFields {
-        preinstall: Option<String>,
-        install: Option<String>,
-        postinstall: Option<String>,
-    }
-    let Ok(parsed) =
-        serde_json::from_str::<LifecycleScriptsOnly>(raw.trim_start_matches('\u{feff}'))
-    else {
-        return true;
-    };
-    parsed.scripts.is_some_and(|scripts| {
-        [scripts.preinstall, scripts.install, scripts.postinstall]
-            .into_iter()
-            .flatten()
-            .any(|cmd| !cmd.trim().is_empty())
-    })
+    lpm_store::v2::package_dir_may_run_install_scripts(source_dir)
 }
 
 #[cfg(target_os = "linux")]
@@ -3408,7 +3429,7 @@ pub(super) fn reconcile_global_hidden_fallback(
     let own_store = project_virtual_store_root(project_dir);
     let is_shared = workspace_fallback_root.is_some();
     let fallback_store = workspace_fallback_root.unwrap_or(&own_store);
-    if !lpm_workspace::is_same_directory(fallback_store, &own_store) {
+    if is_shared {
         remove_hidden_fallback(project_dir)?;
     }
     let entries: Vec<(String, PathBuf, PathBuf)> = collect_hidden_fallback_entries(
@@ -3422,11 +3443,7 @@ pub(super) fn reconcile_global_hidden_fallback(
     .into_iter()
     .map(|(name, _, abs_target)| (name, abs_target.clone(), abs_target))
     .collect();
-    for dir in fallback_store.parent().into_iter().chain([fallback_store]) {
-        if dir.symlink_metadata().is_ok() {
-            ensure_real_dir(dir, "virtual store holding the hidden fallback")?;
-        }
-    }
+    ensure_fallback_path_is_real(fallback_store)?;
     static WORKSPACE_FALLBACK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = is_shared.then(|| {
         WORKSPACE_FALLBACK_LOCK
@@ -4185,7 +4202,12 @@ pub fn prune_orphaned_local_store_entries(
         let _ = remove_path_entry(&store_id);
     }
     let hidden_nm = local_store.join(PROJECT_HIDDEN_NODE_MODULES);
-    if !manifest.is_global_virtual_store() && hidden_nm.symlink_metadata().is_ok() {
+    let shares_fallback = workspace_global_fallback_store(project_dir)
+        .symlink_metadata()
+        .is_ok();
+    if (shares_fallback || !manifest.is_global_virtual_store())
+        && hidden_nm.symlink_metadata().is_ok()
+    {
         let _ = remove_node_modules_entry(&hidden_nm, "orphaned local hidden fallback");
     }
     Ok(())
@@ -4239,10 +4261,10 @@ pub fn reconcile_global_hidden_fallback_from_manifest(project_dir: &Path) -> Res
         return remove_hidden_fallback(project_dir);
     }
     if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir)
-        && global_members_share_root_fallback(&workspace.root)
+        && workspace_global_fallback_store(&workspace.root).is_dir()
     {
         let member_dirs: Vec<PathBuf> = workspace.members.into_iter().map(|m| m.path).collect();
-        return reconcile_global_workspace_hidden_fallback(&workspace.root, &member_dirs);
+        return settle_workspace_global_store(&workspace.root, &member_dirs);
     }
     let Some(store_root) = manifest.resolve_virtual_store_root(project_dir) else {
         return Ok(());
@@ -4250,102 +4272,16 @@ pub fn reconcile_global_hidden_fallback_from_manifest(project_dir: &Path) -> Res
     reconcile_hidden_fallback_from_manifest(project_dir, &manifest, &store_root)
 }
 
-/// Whether the members of a workspace that link into the global store use the
-/// hidden fallback at its root. A root that was never installed itself has no
-/// manifest, and only what its members' installs left there.
-pub fn global_members_share_root_fallback(workspace_root: &Path) -> bool {
-    match ProjectOwnershipManifest::read_from(workspace_root) {
-        Some(root) => root.is_global_virtual_store() && !root.strict_hoist,
-        None => {
-            lpm_common::modules_yaml::read_lpm_modules_yaml(&workspace_root.join("node_modules"))
-                .is_some()
-                && project_hidden_node_modules_dir(workspace_root).is_dir()
-                && !project_virtual_store_root(workspace_root)
-                    .join(PROJECT_STORE_ID_FILENAME)
-                    .exists()
-        }
-    }
-}
-
-/// Whether a folder without an ownership manifest may hold packages.
-fn may_hold_unrecorded_packages(node_modules: &Path) -> bool {
-    match std::fs::read_dir(node_modules) {
-        Ok(mut entries) => entries.any(|entry| {
-            entry.is_ok_and(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
-        }),
-        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-    }
-}
-
-/// Rebuild the hidden fallback at a workspace root whose importers link into
-/// the global store, from the packages all of them use. Does nothing when the
-/// root keeps a store of its own, and leaves out importers that are strict.
-pub fn reconcile_global_workspace_hidden_fallback(
-    workspace_root: &Path,
-    member_dirs: &[PathBuf],
-) -> Result<(), LpmError> {
-    let root_manifest = ProjectOwnershipManifest::read_from(workspace_root);
-    if let Some(root) = root_manifest.as_ref() {
-        if !root.is_global_virtual_store() {
-            return Ok(());
-        }
-        if root.strict_hoist {
-            return remove_hidden_fallback(workspace_root);
-        }
-    }
-    let mut store_root: Option<PathBuf> = None;
-    let mut tiers: BTreeMap<String, u8> = BTreeMap::new();
-    let mut may_prune = true;
-    let importers = std::iter::once((workspace_root, root_manifest)).chain(
-        member_dirs
-            .iter()
-            .filter(|dir| !lpm_workspace::is_same_directory(dir, workspace_root))
-            .map(|dir| (dir.as_path(), ProjectOwnershipManifest::read_from(dir))),
-    );
-    for (dir, manifest) in importers {
-        let Some(manifest) = manifest else {
-            may_prune &= !may_hold_unrecorded_packages(&dir.join("node_modules"));
-            continue;
-        };
-        if !manifest.is_global_virtual_store() || manifest.strict_hoist {
-            continue;
-        }
-        let Some(store) = manifest.resolve_virtual_store_root(dir) else {
-            continue;
-        };
-        if store_root.get_or_insert_with(|| store.clone()) != &store {
-            continue;
-        }
-        let node_modules = dir.join("node_modules");
-        let direct_tier = if lpm_workspace::is_same_directory(dir, workspace_root) {
-            2
-        } else {
-            1
-        };
-        for entry in &manifest.root_entries {
-            if let Some(key) = global_root_link_key_dir(&node_modules, entry, &store) {
-                let tier = tiers.entry(key).or_default();
-                *tier = (*tier).max(direct_tier);
-            }
-        }
-        for key in &manifest.store_keys {
-            tiers.entry(key.clone()).or_default();
-        }
-    }
-    let Some(store_root) = store_root else {
-        return Ok(());
-    };
-    let entries = hidden_fallback_entries_for_keys(&store_root, &tiers, true);
-    let hidden_nm = project_hidden_node_modules_dir(workspace_root);
-    if !entries.is_empty() || hidden_nm.symlink_metadata().is_ok() {
-        write_hidden_fallback_entries(&hidden_nm, &entries, may_prune, true)?;
-    }
-    Ok(())
-}
-
+/// Remove the project's own hidden fallback, unless it is a workspace root whose
+/// members still link into the local store beside it.
 fn remove_hidden_fallback(project_dir: &Path) -> Result<(), LpmError> {
     let hidden_nm = project_hidden_node_modules_dir(project_dir);
-    if hidden_nm.symlink_metadata().is_ok() {
+    if hidden_nm.symlink_metadata().is_ok()
+        && !super::flat_hoist::workspace_members_reference_shared_store(
+            project_dir,
+            &project_virtual_store_root(project_dir),
+        )
+    {
         remove_node_modules_entry(&hidden_nm, "hidden private fallback node_modules")?;
     }
     Ok(())
@@ -5063,6 +4999,7 @@ pub(super) fn prune_stale_project_store_entries(
             || name_str == ".workspace-member-bins-unbuilt"
             || name_str == ".workspace-member-links"
             || name_str == ".package-copies"
+            || name_str == lpm_common::modules_yaml::WORKSPACE_GLOBAL_FALLBACK_DIRNAME
             || name_str == ".ephemeral-compat-claims"
         {
             continue;
@@ -5150,8 +5087,19 @@ pub fn restore_pristine_project_package_dir(
         .and_then(Path::parent)
         .unwrap_or(parent);
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let staging = stage_root.join(format!(".tmp-restore-{}-{seq}", std::process::id()));
-    let backup = stage_root.join(format!(".tmp-tampered-{}-{seq}", std::process::id()));
+    let (staging, backup) = if stage_root.ends_with("links") && !is_flat_hoisted_dir {
+        // What an interrupted restore leaves in the global store must have a
+        // name that the store's cleanup knows.
+        (
+            lpm_store::v2::staging_sibling(&stage_root.join("restore")),
+            lpm_store::v2::staging_sibling(&stage_root.join("tampered")),
+        )
+    } else {
+        (
+            stage_root.join(format!(".tmp-restore-{}-{seq}", std::process::id())),
+            stage_root.join(format!(".tmp-tampered-{}-{seq}", std::process::id())),
+        )
+    };
 
     let source_has_nm = source_object_dir
         .join("node_modules")

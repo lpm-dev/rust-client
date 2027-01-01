@@ -43,7 +43,9 @@ pub(super) fn warn_if_workspace_next_cannot_read_global_store<'a>(
 
 fn next_global_store_hint(project_dir: &Path) -> Option<String> {
     let node_modules = project_dir.join("node_modules");
-    lpm_common::modules_yaml::read_lpm_modules_yaml(&node_modules)?;
+    // The root's `.modules.yaml` may be there for a member only.
+    lpm_linker::v2::ProjectOwnershipManifest::read_from(project_dir)
+        .filter(lpm_linker::v2::ProjectOwnershipManifest::is_global_virtual_store)?;
     let manifest = read_json(&project_dir.join("package.json"))?;
     let declares_next = ["dependencies", "devDependencies"].iter().any(|field| {
         manifest
@@ -121,13 +123,28 @@ mod tests {
             format!(r#"{{"scripts":{scripts},"dependencies":{{"next":"{version}"}}}}"#),
         )
         .unwrap();
-        if global {
-            lpm_common::modules_yaml::write_lpm_modules_yaml(
-                &dir.path().join("node_modules"),
-                dir.path(),
-            )
-            .unwrap();
-        }
+        // A root has the file for its members too, whatever its own store is.
+        lpm_common::modules_yaml::write_lpm_modules_yaml(
+            &dir.path().join("node_modules"),
+            dir.path(),
+        )
+        .unwrap();
+        let virtual_store_rel = if global { "global:v2" } else { "." };
+        std::fs::create_dir(dir.path().join("node_modules/.lpm")).unwrap();
+        std::fs::write(
+            lpm_linker::v2::project_manifest_path(dir.path()),
+            serde_json::json!({
+                "schema_version": 1,
+                "layout": "project-local-v2",
+                "linker_mode": "linked",
+                "strict_hoist": false,
+                "virtual_store_rel": virtual_store_rel,
+                "root_entries": ["next"],
+                "store_keys": []
+            })
+            .to_string(),
+        )
+        .unwrap();
         dir
     }
 

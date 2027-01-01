@@ -16,10 +16,12 @@ const VERSION: &str = "v1";
 /// local virtual store, whose packages already reach it by walking up.
 pub(crate) fn preload_for_hidden_dirs(hidden_dirs: &[PathBuf]) -> Option<PathBuf> {
     let any_global = hidden_dirs.iter().any(|hidden| {
-        hidden
-            .parent()
-            .and_then(Path::parent)
-            .is_some_and(|nm| lpm_common::modules_yaml::read_lpm_modules_yaml(nm).is_some())
+        hidden.parent().is_some_and(|store| {
+            store.ends_with(lpm_common::modules_yaml::WORKSPACE_GLOBAL_FALLBACK_DIRNAME)
+                || store
+                    .parent()
+                    .is_some_and(|nm| lpm_common::modules_yaml::read_lpm_modules_yaml(nm).is_some())
+        })
     });
     if !any_global {
         return None;

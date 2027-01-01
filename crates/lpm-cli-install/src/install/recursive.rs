@@ -1348,14 +1348,14 @@ async fn run_selected_workspace_install(
                     &workspace.members,
                     pre_install_root_strict_hoist,
                 );
-                let root_settled_every_member =
-                    lpm_linker::v2::ProjectOwnershipManifest::read_from(&workspace_root)
-                        .is_some_and(|root| root.is_global_virtual_store());
+                settle_global_store_of(&workspace_root, &workspace.members);
+                let shares_fallback =
+                    lpm_linker::v2::workspace_global_fallback_store(&workspace_root).is_dir();
                 for dir in workspace
                     .members
                     .iter()
                     .map(|member| &member.path)
-                    .filter(|_| !root_settled_every_member)
+                    .filter(|_| !shares_fallback)
                 {
                     if let Err(error) =
                         lpm_linker::v2::reconcile_global_hidden_fallback_from_manifest(dir)
@@ -1944,16 +1944,7 @@ async fn run_selected_workspace_install(
             );
         }
         if !dedupe_skip_workspace_mutation {
-            let member_dirs: Vec<PathBuf> = workspace
-                .members
-                .iter()
-                .map(|member| member.path.clone())
-                .collect();
-            if let Err(error) =
-                lpm_linker::v2::sync_workspace_root_modules_yaml(&workspace_root, &member_dirs)
-            {
-                tracing::warn!("failed to update the workspace root .modules.yaml: {error}");
-            }
+            settle_global_store_of(&workspace_root, &workspace.members);
         }
         if lockfile_committed && !workspace_frozen && !dedupe_capture_only {
             workspace_lockfile::remove_member_lockfiles(
@@ -3921,7 +3912,6 @@ async fn try_run_consolidated_workspace_warm_replay(
                 linker_mode,
                 virtual_store_mode,
                 strict_hoist,
-                &lpm_cli_config::GlobalConfig::load(),
             );
             let plan = lpm_common::platform::with_sync_target_platform(target_platform, || {
                 let mut base_plan = if authoritative_peer_context {
@@ -4777,9 +4767,7 @@ fn maybe_spawn_workspace_replay_prefetch(
     let streaming_fetch = std::env::var("LPM_STREAM_FETCH").map_or(true, |v| v != "0");
     let fused_specs = if !options.force
         && std::env::var("LPM_SERIAL_LINK").as_deref() != Ok("1")
-        && lpm_linker::v2::LinkPlanV2::supports_fused_cold_extract_for_mode(
-            setup.virtual_store_mode,
-        )
+        && lpm_linker::v2::LinkPlanV2::supports_fused_cold_extract()
         && store_v2.fused_cold_extract_supported()
     {
         // Order importers heaviest-first so large members' primary GraphKeys
@@ -4808,7 +4796,6 @@ fn maybe_spawn_workspace_replay_prefetch(
         let engine_policy_for_specs = dependency_engine_policy;
         let store_v2_for_specs = Arc::clone(&store_v2);
         let linker_mode = setup.linker_mode;
-        let virtual_store_mode = setup.virtual_store_mode;
         let materialization_for_specs = Arc::clone(materialization_coordinator);
         let workspace_for_specs = Arc::clone(workspace);
         let freshness_for_specs = Arc::clone(workspace_freshness_cache);
@@ -4827,7 +4814,6 @@ fn maybe_spawn_workspace_replay_prefetch(
                             &engine_policy_for_specs,
                             &store_v2_for_specs,
                             linker_mode,
-                            virtual_store_mode,
                             materialization_for_specs.graph_key_cache(),
                             &ordered_importers,
                         )
@@ -5035,6 +5021,14 @@ fn capture_pre_install_workspace_root_strict_hoist(workspace_root: &Path) -> boo
         .is_err()
 }
 
+fn settle_global_store_of(workspace_root: &Path, members: &[lpm_workspace::WorkspaceMember]) {
+    let member_dirs: Vec<PathBuf> = members.iter().map(|member| member.path.clone()).collect();
+    if let Err(error) = lpm_linker::v2::settle_workspace_global_store(workspace_root, &member_dirs)
+    {
+        tracing::warn!("failed to update what the workspace root holds for members: {error}");
+    }
+}
+
 #[inline(never)]
 fn reconcile_workspace_hidden_fallback_with_strict_hoist(
     workspace_root: &Path,
@@ -5043,21 +5037,15 @@ fn reconcile_workspace_hidden_fallback_with_strict_hoist(
     root_strict_hoist: bool,
     in_memory_entries: Option<&HashMap<String, lpm_linker::v2::SharedFallbackEntryMeta>>,
 ) -> Result<(bool, Option<lpm_linker::v2::SharedWorkspaceScan>), LpmError> {
-    if lpm_linker::v2::ProjectOwnershipManifest::read_from(workspace_root)
-        .is_some_and(|manifest| manifest.is_global_virtual_store())
-        || lpm_linker::v2::global_members_share_root_fallback(workspace_root)
-    {
-        if targets_changed_state {
-            let member_dirs: Vec<PathBuf> = members.iter().map(|m| m.path.clone()).collect();
-            lpm_linker::v2::reconcile_global_workspace_hidden_fallback(
-                workspace_root,
-                &member_dirs,
-            )?;
-        }
-        return Ok((targets_changed_state, None));
-    }
+    let root_is_global = lpm_linker::v2::ProjectOwnershipManifest::read_from(workspace_root)
+        .is_some_and(|manifest| manifest.is_global_virtual_store());
     if lpm_linker::v2::hoisted_v2_manifest_path(workspace_root).is_file()
         || !lpm_linker::v2::project_virtual_store_root(workspace_root).is_dir()
+        || (root_is_global
+            && !lpm_linker::v2::workspace_members_reference_shared_store(
+                workspace_root,
+                &lpm_linker::v2::project_virtual_store_root(workspace_root),
+            ))
     {
         return Ok((false, None));
     }
@@ -5197,7 +5185,7 @@ fn finalize_workspace_virtual_stores_after_commit(
         let root_lpm = lpm_linker::v2::project_virtual_store_root(workspace_root);
         if root_lpm.symlink_metadata().is_ok()
             && !lpm_linker::v2::workspace_members_reference_shared_store(workspace_root, &root_lpm)
-            && let Err(error) = lpm_common::symlink::remove_path_entry(&root_lpm)
+            && let Err(error) = lpm_linker::v2::remove_root_virtual_store(workspace_root, &root_lpm)
         {
             tracing::warn!(
                 "failed to clean up unreferenced root virtual store after flat hoisted migration: {error}"

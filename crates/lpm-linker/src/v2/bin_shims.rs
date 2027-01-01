@@ -2032,7 +2032,11 @@ fn workspace_hidden_fallback(project_dir: &Path) -> Option<PathBuf> {
         .ok()
         .flatten()
         .filter(|location| location.undeclared_project.is_none())?;
-    Some(super::project_hidden_node_modules_dir(&location.root)).filter(|hidden| hidden.is_dir())
+    Some(
+        super::workspace_global_fallback_store(&location.root)
+            .join(super::project_store::PROJECT_HIDDEN_NODE_MODULES),
+    )
+    .filter(|hidden| hidden.is_dir())
 }
 
 /// Refreshes `.bin/` shims ONLY for the direct dependencies listed in

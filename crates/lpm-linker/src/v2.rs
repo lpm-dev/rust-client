@@ -95,7 +95,7 @@ pub use self::flat_hoist::{
     HOISTED_V2_NM_ID_FILENAME, HoistedV2Entry, HoistedV2Manifest, hoisted_v2_id_path,
     hoisted_v2_manifest_path, hoisted_v2_nm_id_path, is_flat_hoist_layout_impossibility,
     link_packages_flat_hoisted, read_hoisted_v2_generation_id, refresh_flat_hoisted_bins,
-    remove_hoisted_v2_state, workspace_members_reference_shared_store,
+    remove_hoisted_v2_state, remove_root_virtual_store, workspace_members_reference_shared_store,
 };
 use self::keymap::derive_graph_keys;
 pub use self::keymap::{GraphKeyCache, KeyMap};
@@ -104,19 +104,19 @@ pub use self::project_store::{
     PROJECT_MANIFEST_FILENAME, PROJECT_STORE_ID_FILENAME, PROJECT_VIRTUAL_STORE_DIR,
     ProjectOwnershipManifest, SharedFallbackEntryMeta, SharedWorkspaceScan,
     detect_foreign_package_manager, ensure_virtual_store_id, finalize_deferred_isolated_store,
-    finalize_shared_workspace_store_prune, global_members_share_root_fallback,
-    global_virtual_store_rel_tag, is_lpm_managed_symlink, link_dir_in, link_package_dir_in,
-    parse_global_virtual_store_rel_tag, project_hidden_node_modules_dir, project_link_dir,
-    project_link_package_dir, project_manifest_path, project_virtual_store_root,
-    prune_orphaned_local_store_entries, prune_removed_packages_from_project_store,
-    prune_shared_workspace_virtual_store, prune_shared_workspace_virtual_store_with_scan,
-    read_virtual_store_id, reconcile_global_hidden_fallback_from_manifest,
-    reconcile_global_workspace_hidden_fallback, reconcile_shared_workspace_hidden_fallback,
+    finalize_shared_workspace_store_prune, global_virtual_store_rel_tag, is_lpm_managed_symlink,
+    link_dir_in, link_package_dir_in, parse_global_virtual_store_rel_tag,
+    project_hidden_node_modules_dir, project_link_dir, project_link_package_dir,
+    project_manifest_path, project_virtual_store_root, prune_orphaned_local_store_entries,
+    prune_removed_packages_from_project_store, prune_shared_workspace_virtual_store,
+    prune_shared_workspace_virtual_store_with_scan, read_virtual_store_id,
+    reconcile_global_hidden_fallback_from_manifest, reconcile_shared_workspace_hidden_fallback,
     reconcile_shared_workspace_hidden_fallback_with_cache,
     reconcile_shared_workspace_hidden_fallback_with_scan, reconcile_shared_workspace_virtual_store,
     resolve_installed_virtual_store_root, resolve_virtual_store_root,
     restore_pristine_project_package_dir, scan_shared_workspace_ownership,
-    sync_workspace_root_modules_yaml, update_project_store_after_uninstall,
+    settle_workspace_global_store, store_key_package_dir, update_project_store_after_uninstall,
+    workspace_global_fallback_store,
 };
 #[cfg(all(test, unix))]
 use self::reconcile::symlink_points_to;
@@ -348,7 +348,7 @@ impl LinkPlanV2 {
     }
 
     /// Offer a global-mode importer's packages through the hidden fallback in
-    /// `root_store`, the workspace root's `node_modules/.lpm`.
+    /// `root_store`, the workspace root's [`workspace_global_fallback_store`].
     pub fn with_workspace_fallback(mut self, root_store: Option<PathBuf>) -> Self {
         self.workspace_fallback_root = root_store;
         self
@@ -546,15 +546,10 @@ impl LinkPlanV2 {
         self
     }
 
-    /// Whether the active virtual store mode supports fused cold extraction
-    /// directly during download/extraction into `<LPM_HOME>/store/v2/links/`.
+    /// Whether project-local virtual store linking currently supports fused
+    /// cold extraction directly during download/extraction.
     pub const fn supports_fused_cold_extract() -> bool {
         false
-    }
-
-    /// Whether `mode` supports fused cold extraction directly into `links/<graph-key>/`.
-    pub const fn supports_fused_cold_extract_for_mode(mode: VirtualStoreMode) -> bool {
-        matches!(mode, VirtualStoreMode::Global)
     }
 
     /// The hidden fallback `.bin/` shims add to `NODE_PATH`, if the plan has one.
@@ -573,8 +568,8 @@ impl LinkPlanV2 {
 
     /// Reconcile the hidden fallback of a project that shares it with no other
     /// importer. A global-mode importer that does share one only adds to it:
-    /// [`reconcile_global_workspace_hidden_fallback`] settles it once every
-    /// importer has recorded its packages.
+    /// [`settle_workspace_global_store`] settles it once every importer has
+    /// recorded its packages.
     fn reconcile_own_hidden_fallback(
         &self,
         targets: &[Arc<V2Target>],
@@ -625,28 +620,10 @@ impl LinkPlanV2 {
     /// `<project>/node_modules/.lpm/<graph-key>/` and return `Ok(None)`.
     pub fn fused_link_spec_for(
         &self,
-        target: &V2Target,
-        store: &Store,
+        _target: &V2Target,
+        _store: &Store,
     ) -> Result<Option<lpm_store::v2::FusedLinkSpec>, LpmError> {
-        if self.virtual_store_mode != VirtualStoreMode::Global
-            || target.target.materialization != Materialization::CasBacked
-            || target.target.patch_fingerprint.is_some()
-        {
-            return Ok(None);
-        }
-        let Some(graph_key) = self.key_map.get_for(target) else {
-            return Ok(None);
-        };
-        let deps = collect_dep_links(target, &self.key_map)?;
-        let spec = lpm_store::v2::FusedLinkSpec {
-            graph_key: Arc::clone(graph_key),
-            deps,
-            platform: Arc::clone(&self.meta_platform),
-        };
-        if !store.can_fuse_cold_extract(&spec) {
-            return Ok(None);
-        }
-        Ok(Some(spec))
+        Ok(None)
     }
 
     /// Are all targets ready for the event-driven path? True iff every
@@ -1105,10 +1082,11 @@ enum PeerContextMode {
     TrustTargets,
 }
 
-/// Give scriptable/native targets their `runtime_abi` and `script_scope`, and
-/// take both off all others, so pure-JS packages continue sharing a single
-/// virtual-store entry. Runs only when at least one target carries either, so
-/// uniform projects on a local store perform zero extra checks.
+/// Give scriptable/native targets their `runtime_abi`, and those a script or an
+/// edit may change their `script_scope`, and take both off all others, so
+/// pure-JS packages continue sharing a single virtual-store entry. Runs only
+/// when at least one target carries either, so uniform projects on a local
+/// store perform zero extra checks.
 ///
 /// A script writes into the entry it runs in. In an entry the global store
 /// shares, its output would reach projects that run another Node version or
@@ -1122,11 +1100,21 @@ fn scope_scriptable_targets(targets: &mut [V2Target], store: &Store, linker_mode
         if target.runtime_abi.is_none() && script_scope.is_none() {
             continue;
         }
-        if !may_have_lifecycle_scripts(target, store) {
+        let may_have_scripts = may_have_lifecycle_scripts(target, store);
+        if !may_have_scripts {
             target.runtime_abi = None;
-        } else if target.target.materialization == Materialization::CasBacked
-            && target.project_scope.is_none()
-        {
+        }
+        let is_own = match target.target.materialization {
+            // A patch may add a script.
+            Materialization::CasBacked => {
+                may_have_scripts || target.target.patch_fingerprint.is_some()
+            }
+            // A folder's copy also follows edits to the folder, which another
+            // project would otherwise get with this one's install.
+            Materialization::DirectorySource => true,
+            Materialization::LinkedDirectory => false,
+        };
+        if is_own && target.project_scope.is_none() {
             target.project_scope = script_scope;
         }
     }
@@ -1145,43 +1133,8 @@ fn may_have_lifecycle_scripts(target: &V2Target, store: &Store) -> bool {
     } else {
         Some(target.target.store_path.clone())
     };
-    source_dir.is_none_or(|dir| !dir.is_dir() || v2_target_has_lifecycle_scripts(&dir))
-}
-
-fn v2_target_has_lifecycle_scripts(source_dir: &Path) -> bool {
-    match source_dir.join("binding.gyp").symlink_metadata() {
-        Ok(_) => return true,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return true,
-    }
-    let raw = match lpm_common::read_text_file_capped_nofollow(
-        &source_dir.join("package.json"),
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    ) {
-        Ok(raw) => raw,
-        Err(lpm_common::BoundedReadError::NotFound { .. }) => return false,
-        Err(_) => return true,
-    };
-    #[derive(serde::Deserialize)]
-    struct LifecycleScriptsOnly {
-        #[serde(default)]
-        scripts: Option<LifecycleScriptFields>,
-    }
-    #[derive(serde::Deserialize)]
-    struct LifecycleScriptFields {
-        preinstall: Option<String>,
-        install: Option<String>,
-        postinstall: Option<String>,
-    }
-    let Ok(parsed) = serde_json::from_str::<LifecycleScriptsOnly>(&raw) else {
-        return true;
-    };
-    parsed.scripts.is_some_and(|s| {
-        [s.preinstall, s.install, s.postinstall]
-            .into_iter()
-            .flatten()
-            .any(|v| !v.trim().is_empty())
-    })
+    source_dir
+        .is_none_or(|dir| !dir.is_dir() || lpm_store::v2::package_dir_may_run_install_scripts(&dir))
 }
 
 fn link_v2_prepare_inner(
@@ -2243,12 +2196,8 @@ fn link_v2_finalize_inner(
         &emitted_bins,
     )?;
 
-    if is_global && !plan.defer_store_pruning {
-        project_store::settle_global_store_at_workspace_root(
-            project_dir,
-            &plan.virtual_store_root,
-            plan.workspace_fallback_root.is_some(),
-        );
+    if !plan.defer_store_pruning {
+        project_store::settle_workspace_around(project_dir, is_global);
     }
 
     // Remove flat hoisted metadata when converging back to a virtual-store layout.

@@ -4181,6 +4181,17 @@ pub(crate) fn node_modules_entries_intact_with_shared_store_cache(
             return false;
         }
     }
+    // A build script's package is replaced in place, so an entry can be there
+    // without its package.
+    if store_root_modified_since_hash
+        && manifest.is_global_virtual_store()
+        && !manifest.store_keys.iter().all(|key| {
+            lpm_linker::v2::store_key_package_dir(&store_root, key)
+                .is_none_or(|package| package.symlink_metadata().is_ok())
+        })
+    {
+        return false;
+    }
     let mut canon_project_dir: Option<Option<std::path::PathBuf>> = None;
     let mut project_pkg_name: Option<Option<String>> = None;
     for entry in &manifest.root_entries {
@@ -5050,6 +5061,31 @@ fn verify_install_subdir_stamp(
     }
 }
 
+/// Whether a project that links into the global store still has the hidden
+/// fallback it was linked with. A workspace's is at the root, which other
+/// commands may have removed or taken over.
+fn global_fallback_in_place(
+    project_dir: &Path,
+    linker_mode: lpm_linker::LinkerMode,
+    strict_hoist: bool,
+) -> bool {
+    if linker_mode != lpm_linker::LinkerMode::Linked || strict_hoist {
+        return true;
+    }
+    let holds_packages = lpm_linker::v2::ProjectOwnershipManifest::read_from(project_dir)
+        .is_some_and(|manifest| !manifest.store_keys.is_empty());
+    !holds_packages
+        || crate::linker_config::workspace_global_fallback_root(
+            project_dir,
+            linker_mode,
+            lpm_linker::VirtualStoreMode::Global,
+            strict_hoist,
+        )
+        .unwrap_or_else(|| lpm_linker::v2::project_virtual_store_root(project_dir))
+        .join(lpm_linker::v2::PROJECT_HIDDEN_NODE_MODULES)
+        .is_dir()
+}
+
 /// The folder of the global store that holds its link entries.
 pub(crate) fn global_links_root(
     store_version: lpm_store::StoreVersion,
@@ -5809,7 +5845,8 @@ fn current_virtual_store_signature_with_linker_and_strict(
             && lpm_common::modules_yaml::lpm_modules_yaml_names_store(
                 &project_dir.join("node_modules"),
                 &links_root,
-            ))
+            )
+            && global_fallback_in_place(project_dir, linker_mode, member_strict))
         .then(|| store_version.to_string());
         return Some(("global".to_string(), id));
     }
@@ -8589,6 +8626,9 @@ pub struct OmitInstallState {
     pub strict_hoist: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtual_store: Option<String>,
+    /// [`crate::unshared_packages::install_record`] of the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unshared_packages: Option<String>,
     #[serde(default)]
     pub store_version: String,
     #[serde(default)]
@@ -8683,6 +8723,10 @@ pub fn record_omit_install_state(
         linker_override_base,
         strict_hoist,
         virtual_store,
+        unshared_packages: Some(crate::unshared_packages::install_record(
+            project_dir,
+            &pkg_content,
+        )),
         store_version: store_version.to_string(),
         platform: current_platform_key(),
         resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode)
