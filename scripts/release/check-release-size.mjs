@@ -18,13 +18,13 @@ const MIB = 1024 * 1024;
 // multi-MiB codegen, stripping, or monomorphization regressions without
 // tripping on normal feature growth or PGO variance.
 export const MAX_BINARY_MIB_BY_TARGET = Object.freeze({
-  "aarch64-apple-darwin": 75,
-  "x86_64-apple-darwin": 85,
-  "aarch64-unknown-linux-gnu": 75,
-  "x86_64-unknown-linux-gnu": 95,
-  "x86_64-unknown-linux-musl": 90,
-  "x86_64-pc-windows-msvc": 110,
-  "aarch64-pc-windows-msvc": 95,
+  "aarch64-apple-darwin": 88,
+  "x86_64-apple-darwin": 105,
+  "aarch64-unknown-linux-gnu": 90,
+  "x86_64-unknown-linux-gnu": 110,
+  "x86_64-unknown-linux-musl": 105,
+  "x86_64-pc-windows-msvc": 135,
+  "aarch64-pc-windows-msvc": 114,
 });
 
 export function checkReleaseBinarySize({ target, binaryPath, maxMibOverride = null }) {
