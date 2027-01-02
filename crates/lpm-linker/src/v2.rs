@@ -125,14 +125,11 @@ use self::reconcile::{
 };
 
 /// Cached immutable object flags forwarded from [`lpm_store::v2::ReusableObject`]
-/// so project-local linking avoids a second `<sri>.json` read on warm hits and
-/// hidden-fallback reconciliation can skip `package.json` scans for packages
-/// without `peerDependenciesMeta`.
+/// so project-local linking avoids a second `<sri>.json` read on warm hits.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WarmObjectHints {
     pub readonly_files: bool,
     pub clean_package_root: bool,
-    pub no_optional_peers: bool,
     pub no_lifecycle_scripts: bool,
     /// Prevalidated object directory path (from `ReusableObject::path`),
     /// allowing `resolve_package_source_dir` to skip redundant SRI decoding,
@@ -312,12 +309,6 @@ pub struct LinkPlanV2 {
     /// plans targeting a shared store still own their own pending batch and
     /// therefore flush it on `Drop`.
     has_external_store_index: bool,
-    /// GraphKey directory names whose freshly linked, unpatched CAS targets
-    /// carried `no_optional_peers = true` during `link_v2_one`, so
-    /// `link_v2_finalize` can skip re-opening `package.json` even though
-    /// `fetch.rs` attaches `warm_object_hints` to per-task `V2Target` clones.
-    observed_no_optional_peers: std::sync::Mutex<HashSet<String>>,
-    observed_optional_peer_names: std::sync::Mutex<HashMap<String, Vec<String>>>,
     observed_no_bin: std::sync::Mutex<HashSet<String>>,
 }
 
@@ -576,9 +567,6 @@ impl LinkPlanV2 {
         &self,
         targets: &[Arc<V2Target>],
         prune_unlisted: bool,
-        observed_no_optional_peers: Option<&HashSet<String>>,
-        observed_optional_peer_names: Option<&HashMap<String, Vec<String>>>,
-        use_cached_manifest_hints: bool,
     ) -> Result<usize, LpmError> {
         if self.virtual_store_mode == VirtualStoreMode::Global {
             return project_store::reconcile_global_hidden_fallback(
@@ -588,9 +576,6 @@ impl LinkPlanV2 {
                 &self.key_map,
                 self.strict_hoist || self.linker_mode != LinkerMode::Linked,
                 self.workspace_fallback_root.as_deref(),
-                observed_no_optional_peers,
-                observed_optional_peer_names,
-                use_cached_manifest_hints,
             );
         }
         project_store::reconcile_hidden_fallback_node_modules(
@@ -600,9 +585,6 @@ impl LinkPlanV2 {
             self.linker_mode,
             self.strict_hoist,
             prune_unlisted,
-            observed_no_optional_peers,
-            observed_optional_peer_names,
-            use_cached_manifest_hints,
         )
     }
 
@@ -925,7 +907,7 @@ pub fn reconcile_standalone_hidden_fallback_for_kept_targets(
     if plan.is_shared_workspace_store {
         return Ok(0);
     }
-    plan.reconcile_own_hidden_fallback(kept_targets, true, None, None, false)
+    plan.reconcile_own_hidden_fallback(kept_targets, true)
 }
 
 pub fn finalize_existing_link_entries_with_plan(
@@ -1234,8 +1216,6 @@ fn link_v2_prepare_inner(
         shared_store_created_fresh: false,
         pending_store_index: Arc::new(lpm_store::v2::PendingStoreIndex::new()),
         has_external_store_index: false,
-        observed_no_optional_peers: std::sync::Mutex::new(HashSet::new()),
-        observed_optional_peer_names: std::sync::Mutex::new(HashMap::new()),
         observed_no_bin: std::sync::Mutex::new(HashSet::new()),
     })
 }
@@ -1489,35 +1469,6 @@ fn link_v2_one_inner(
         && target.target.materialization == Materialization::CasBacked
         && target.known_no_lifecycle_scripts()
     {
-        if target
-            .warm_object_hints
-            .as_ref()
-            .is_some_and(|h| h.no_optional_peers)
-            || target
-                .fresh_object
-                .as_ref()
-                .is_some_and(|obj| obj.no_optional_peers())
-        {
-            plan.observed_no_optional_peers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(entry.key.dir_name().to_owned());
-        } else if let Some(names) = target
-            .verified_object_integrity
-            .as_ref()
-            .and_then(|v| v.optional_peer_names())
-            .or_else(|| {
-                target
-                    .fresh_object
-                    .as_ref()
-                    .and_then(|obj| obj.optional_peer_names())
-            })
-        {
-            plan.observed_optional_peer_names
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(entry.key.dir_name().to_owned(), names.to_vec());
-        }
         if reconcile::is_direct(&target.target)
             && (target
                 .verified_object_integrity
@@ -1676,18 +1627,13 @@ pub fn link_v2_try_warm_hit_with_meta(
 /// chunk instead of locking per package.
 #[derive(Debug, Default)]
 pub struct WarmHitHintsBatch {
-    no_optional_peers: Vec<String>,
-    optional_peer_names: Vec<(String, Vec<String>)>,
     no_bin: Vec<String>,
     scriptless_pkg_dirs: Vec<PathBuf>,
 }
 
 impl WarmHitHintsBatch {
     pub fn is_empty(&self) -> bool {
-        self.no_optional_peers.is_empty()
-            && self.optional_peer_names.is_empty()
-            && self.no_bin.is_empty()
-            && self.scriptless_pkg_dirs.is_empty()
+        self.no_bin.is_empty() && self.scriptless_pkg_dirs.is_empty()
     }
 }
 
@@ -1726,12 +1672,6 @@ impl LinkPlanV2 {
             let Some(key) = self.key_map.get_for(target) else {
                 return;
             };
-            if hints.no_optional_peers {
-                out.no_optional_peers.push(key.dir_name().to_owned());
-            } else if let Some(names) = hints.optional_peer_names.as_ref() {
-                out.optional_peer_names
-                    .push((key.dir_name().to_owned(), names.clone()));
-            }
             if reconcile::is_direct(&target.target) && hints.has_bin == Some(false) {
                 out.no_bin.push(key.dir_name().to_owned());
             }
@@ -1750,18 +1690,6 @@ impl LinkPlanV2 {
     pub fn apply_warm_hit_hints_batch(&self, batch: WarmHitHintsBatch, store: &Store) {
         if batch.is_empty() {
             return;
-        }
-        if !batch.no_optional_peers.is_empty() {
-            self.observed_no_optional_peers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(batch.no_optional_peers);
-        }
-        if !batch.optional_peer_names.is_empty() {
-            self.observed_optional_peer_names
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(batch.optional_peer_names);
         }
         if !batch.no_bin.is_empty() {
             self.observed_no_bin
@@ -1858,7 +1786,7 @@ pub fn refresh_links_after_package_mutation(
         is_global,
     )?;
     if !plan.is_shared_workspace_store {
-        plan.reconcile_own_hidden_fallback(&plan.augmented_targets, true, None, None, false)?;
+        plan.reconcile_own_hidden_fallback(&plan.augmented_targets, true)?;
     }
     let emitted_bins = create_bin_links_v2(
         project_dir,
@@ -1880,10 +1808,9 @@ pub fn refresh_links_after_package_mutation(
     Ok(emitted_bins.len())
 }
 
-/// Refresh hidden-fallback optional-peer links and `.bin` shims affected by
-/// mutated link package directories. Returns `Ok(None)` when no direct package
-/// was affected so callers keep the prior `.bin` count without re-scanning all
-/// direct manifests.
+/// Refresh the `.bin` shims affected by mutated link package directories.
+/// Returns `Ok(None)` when no direct package was affected so callers keep the
+/// prior `.bin` count without re-scanning all direct manifests.
 pub fn refresh_links_after_mutated_packages(
     project_dir: &Path,
     plan: &LinkPlanV2,
@@ -1909,7 +1836,6 @@ pub fn refresh_links_after_mutated_packages(
         }
     }
 
-    let mut any_target_mutated = false;
     let mut any_direct_mutated = false;
     let mut canonical_scratch = PathBuf::with_capacity(
         canonical_links_root
@@ -1933,26 +1859,10 @@ pub fn refresh_links_after_mutated_packages(
                     canonical_scratch.push(rel);
                     mutated_canonical.contains(canonical_scratch.as_path())
                 }));
-        if matched {
-            any_target_mutated = true;
-            if reconcile::is_direct(&v2t.target) {
-                any_direct_mutated = true;
-                break;
-            }
+        if matched && reconcile::is_direct(&v2t.target) {
+            any_direct_mutated = true;
+            break;
         }
-    }
-
-    if any_target_mutated
-        && !plan.is_shared_workspace_store
-        && !(plan.strict_hoist && plan.defer_store_pruning)
-    {
-        plan.reconcile_own_hidden_fallback(
-            &plan.augmented_targets,
-            !plan.defer_store_pruning,
-            None,
-            None,
-            false,
-        )?;
     }
 
     if any_direct_mutated {
@@ -2064,31 +1974,13 @@ fn link_v2_finalize_inner(
     let reconcile_ms = stage_timer.elapsed().as_millis();
 
     let stage_timer = std::time::Instant::now();
-    let observed_no_optional_peers = plan
-        .observed_no_optional_peers
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let observed_ref =
-        (!observed_no_optional_peers.is_empty()).then_some(&*observed_no_optional_peers);
-    let observed_optional_peer_names = plan
-        .observed_optional_peer_names
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let observed_opt_names_ref =
-        (!observed_optional_peer_names.is_empty()).then_some(&*observed_optional_peer_names);
     let use_cached_manifest_hints = !package_contents_may_have_changed;
     let _hidden_fallback_count = if !plan.is_shared_workspace_store {
         if !is_global && plan.strict_hoist && plan.defer_store_pruning {
             0
         } else {
             let _s = tracing::info_span!("linker.finalize.hidden_fallback").entered();
-            plan.reconcile_own_hidden_fallback(
-                augmented_slice,
-                !plan.defer_store_pruning,
-                observed_ref,
-                observed_opt_names_ref,
-                use_cached_manifest_hints,
-            )?
+            plan.reconcile_own_hidden_fallback(augmented_slice, !plan.defer_store_pruning)?
         }
     } else if !plan.strict_hoist {
         if plan.defer_store_pruning && plan.defer_hidden_fallback {
@@ -2101,15 +1993,12 @@ fn link_v2_finalize_inner(
             // Additively populate missing hidden-fallback links under the shared
             // store so dependency lifecycle scripts running before the final
             // workspace reconcile can resolve undeclared transitive packages.
-            // Collect candidates and optional-peer exclusions BEFORE locking
-            // so `SHARED_FALLBACK_LOCK` only serializes symlink emission.
+            // Collect candidates BEFORE locking so `SHARED_FALLBACK_LOCK` only
+            // serializes symlink emission.
             let entries = project_store::collect_hidden_fallback_entries(
                 &plan.virtual_store_root,
                 augmented_slice,
                 &plan.key_map,
-                observed_ref,
-                observed_opt_names_ref,
-                use_cached_manifest_hints,
             );
             static SHARED_FALLBACK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let _guard = SHARED_FALLBACK_LOCK
@@ -2125,8 +2014,6 @@ fn link_v2_finalize_inner(
     } else {
         0
     };
-    drop(observed_optional_peer_names);
-    drop(observed_no_optional_peers);
     let compatibility_ms = stage_timer.elapsed().as_millis();
 
     let empty_compat = CompatibilityLinks::default();

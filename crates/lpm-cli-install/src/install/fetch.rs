@@ -2953,7 +2953,6 @@ pub(super) async fn run_online_fetch_phase(
                     target.warm_object_hints = Some(lpm_linker::v2::WarmObjectHints {
                         readonly_files: reusable_object.readonly_files,
                         clean_package_root: reusable_object.clean_package_root,
-                        no_optional_peers: reusable_object.no_optional_peers,
                         no_lifecycle_scripts: reusable_object.no_lifecycle_scripts,
                         source_dir: Some(reusable_object.path.clone()),
                         published_record_identity: reusable_object.published_record_identity,
@@ -2996,7 +2995,6 @@ pub(super) async fn run_online_fetch_phase(
                 target.warm_object_hints = Some(lpm_linker::v2::WarmObjectHints {
                     readonly_files: reusable_object.readonly_files,
                     clean_package_root: reusable_object.clean_package_root,
-                    no_optional_peers: reusable_object.no_optional_peers,
                     no_lifecycle_scripts: reusable_object.no_lifecycle_scripts,
                     source_dir: Some(reusable_object.path.clone()),
                     published_record_identity: reusable_object.published_record_identity,
@@ -4510,7 +4508,6 @@ pub(super) async fn run_online_fetch_phase(
                                     Some(lpm_linker::v2::WarmObjectHints {
                                         readonly_files: reusable_object.readonly_files,
                                         clean_package_root: reusable_object.clean_package_root,
-                                        no_optional_peers: reusable_object.no_optional_peers,
                                         no_lifecycle_scripts: reusable_object.no_lifecycle_scripts,
                                         source_dir: Some(reusable_object.path.clone()),
                                         published_record_identity: reusable_object
@@ -8783,8 +8780,7 @@ fn run_inline_project_link(
     let mut target_with_fresh = (*link.target).clone();
     target_with_fresh.source_sri = sri.to_owned();
     target_with_fresh.fresh_object = Some(object.clone());
-    // Claim single-flight ownership *after* extraction succeeds (with
-    // `fresh_object` populated so `no_optional_peers` is accurate), so fetch
+    // Claim single-flight ownership *after* extraction succeeds, so fetch
     // failures never poison sibling workspace members and cancelled workspace
     // rollbacks never race with inline link materialization.
     let workspace_claim = match link.coordinator.as_deref() {

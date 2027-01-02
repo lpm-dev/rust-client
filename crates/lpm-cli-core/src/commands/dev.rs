@@ -9367,11 +9367,12 @@ mod tests {
         // With the shim format and store key schema this release links with,
         // as the install writes them.
         let file = format!(
-            "{hash}\ns:{}\nk:{}\nr:{}\nw:{}\ny:1\nh:fallback\nvs:.:none\nu:project:none\n",
+            "{hash}\ns:{}\nk:{}\nr:{}\nw:{}\ny:{}\nh:fallback\nvs:.:none\nu:project:none\n",
             lpm_linker::BIN_SHIM_FORMAT,
             lpm_store::v2::GraphKey::SCHEMA_VERSION,
             lpm_security::INSTALL_SCRIPT_RULES,
-            crate::install_state::WORKSPACE_LINK_LAYOUT
+            crate::install_state::WORKSPACE_LINK_LAYOUT,
+            crate::install_state::INSTALL_LAYOUT_EPOCH
         );
         fs::write(dir.path().join(".lpm/install-hash"), file).unwrap();
 
@@ -9570,7 +9571,11 @@ mod tests {
             ],
             "the record ends with the store generation and automatic install's deny script policy"
         );
-        assert_eq!(lines[12], "y:1", "line 13 must record layout epoch");
+        assert_eq!(
+            lines[12],
+            format!("y:{}", lpm_cli_install::install_state::INSTALL_LAYOUT_EPOCH),
+            "line 13 must record layout epoch"
+        );
         assert!(
             lines[13].starts_with("h:"),
             "line 14 must record hoist mode, got {:?}",

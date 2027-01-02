@@ -1490,6 +1490,11 @@ impl ProjectLayout {
         })
     }
 
+    /// Whether packages can find what they don't declare.
+    pub fn has_hidden_fallback(&self) -> bool {
+        self.linker == LinkerMode::Linked && !self.strict_hoist
+    }
+
     pub fn is_global(&self) -> bool {
         self.virtual_store == VirtualStoreMode::Global
     }
@@ -1718,7 +1723,7 @@ pub fn workspace_global_fallback_root(
     project_dir: &Path,
     layout: ProjectLayout,
 ) -> Option<std::path::PathBuf> {
-    if !layout.is_global() || layout.linker != LinkerMode::Linked || layout.strict_hoist {
+    if !layout.is_global() || !layout.has_hidden_fallback() {
         return None;
     }
     let root = if let Some((_, Some(workspace))) =

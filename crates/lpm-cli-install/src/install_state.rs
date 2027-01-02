@@ -5068,7 +5068,7 @@ fn global_fallback_in_place(
     project_dir: &Path,
     layout: crate::linker_config::ProjectLayout,
 ) -> bool {
-    if layout.linker != lpm_linker::LinkerMode::Linked || layout.strict_hoist {
+    if !layout.has_hidden_fallback() {
         return true;
     }
     let holds_packages = lpm_linker::v2::ProjectOwnershipManifest::read_from(project_dir)
@@ -5680,15 +5680,31 @@ pub(crate) fn cleanup_stale_self_link_on_up_to_date(
 }
 
 /// Layout epoch recorded as `y:<epoch>` in `.lpm/install-hash`.
-/// Invalidates legacy `l:hoisted` records (which predated real flat hoisting)
-/// on both the O(1) mtime fast lane and the cryptographic slow path.
-pub const INSTALL_LAYOUT_EPOCH: &str = "1";
+/// Invalidates legacy `l:hoisted` records (which predated real flat hoisting),
+/// and records from before the hidden fallback offered every package, on both
+/// the O(1) mtime fast lane and the cryptographic slow path.
+pub const INSTALL_LAYOUT_EPOCH: &str = "2";
 
 fn layout_epoch_current(install_hash: &str) -> bool {
-    install_hash
-        .lines()
-        .find_map(|line| line.strip_prefix("y:"))
-        .is_some_and(|epoch| epoch == INSTALL_LAYOUT_EPOCH)
+    let recorded = |field| {
+        install_hash
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+    };
+    let epoch = recorded("y:");
+    let has_hidden_fallback = !matches!(recorded("h:"), Some("flat" | "strict"));
+    epoch.is_some() && layout_is_current(epoch, has_hidden_fallback)
+}
+
+/// Whether a project linked under `epoch` has the layout this release gives it.
+/// The epoch before the current one, which some records don't name, differs
+/// only in what the hidden fallback offers.
+pub fn layout_is_current(epoch: Option<&str>, has_hidden_fallback: bool) -> bool {
+    match epoch {
+        Some(INSTALL_LAYOUT_EPOCH) => true,
+        None | Some("1") => !has_hidden_fallback,
+        Some(_) => false,
+    }
 }
 
 fn strict_hoist_and_virtual_store_current(
@@ -8556,6 +8572,9 @@ pub struct OmitInstallState {
     pub strict_hoist: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtual_store: Option<String>,
+    /// [`INSTALL_LAYOUT_EPOCH`] of the release that linked the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_epoch: Option<String>,
     #[serde(default)]
     pub store_version: String,
     #[serde(default)]
@@ -8638,6 +8657,7 @@ pub fn record_omit_install_state(
         linker_override_base,
         strict_hoist: layout.map(|layout| layout.strict_hoist),
         virtual_store: layout.map(|layout| layout.virtual_store.as_str().to_string()),
+        layout_epoch: Some(INSTALL_LAYOUT_EPOCH.to_string()),
         store_version: store_version.to_string(),
         platform: current_platform_key(),
         resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode)
@@ -9853,6 +9873,27 @@ mod tests {
             assert!(!check_install_state_with_content(p, pkg).up_to_date);
             assert!(!check_install_state(p).up_to_date);
         }
+    }
+
+    #[test]
+    fn an_earlier_layout_is_out_of_date_only_where_it_had_a_hidden_fallback() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path();
+        let _home = scoped_home_for(p);
+        for (earlier, hoist, is_current) in [
+            ("1", "fallback", false),
+            ("1", "strict", true),
+            ("1", "flat", true),
+            ("0", "flat", false),
+        ] {
+            let record = format!("abc\ny:{earlier}\nh:{hoist}\n");
+            assert_eq!(
+                layout_epoch_current(&record),
+                is_current,
+                "epoch {earlier}, {hoist}"
+            );
+        }
+        assert!(!layout_epoch_current("abc\nh:flat\n"));
     }
 
     #[test]
@@ -12468,7 +12509,7 @@ mod tests {
         );
         assert!(
             !state.up_to_date,
-            "legacy l:hoisted install-hash missing y:1/h:flat must invalidate"
+            "legacy l:hoisted install-hash missing y:/h:flat must invalidate"
         );
     }
 

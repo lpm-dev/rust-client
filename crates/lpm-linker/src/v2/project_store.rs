@@ -3338,80 +3338,13 @@ pub(super) fn collect_hidden_fallback_entries(
     virtual_store_root: &Path,
     targets: &[Arc<V2Target>],
     key_map: &KeyMap,
-    observed_no_optional_peers: Option<&HashSet<String>>,
-    observed_optional_peer_names: Option<&HashMap<String, Vec<String>>>,
-    use_cached_manifest_hints: bool,
 ) -> Vec<(String, PathBuf, PathBuf)> {
-    let mut excluded_optional_peers: HashSet<String> = HashSet::new();
     let mut winners: BTreeMap<std::borrow::Cow<'_, str>, (&str, &V2Target, Arc<GraphKey>)> =
         BTreeMap::new();
     for v2t in targets {
         let Some(key) = key_map.get_for(v2t) else {
             continue;
         };
-        let is_unpatched_cas = use_cached_manifest_hints
-            && v2t.target.patch_fingerprint.is_none()
-            && v2t.target.materialization == Materialization::CasBacked;
-        let can_use_target_hints = is_unpatched_cas && v2t.known_no_lifecycle_scripts();
-        let skip_optional_peer_scan = is_unpatched_cas
-            && (observed_no_optional_peers.is_some_and(|set| set.contains(key.dir_name()))
-                || (can_use_target_hints
-                    && (v2t
-                        .warm_object_hints
-                        .as_ref()
-                        .is_some_and(|h| h.no_optional_peers)
-                        || v2t
-                            .fresh_object
-                            .as_ref()
-                            .is_some_and(|obj| obj.no_optional_peers()))));
-        if !skip_optional_peer_scan {
-            let cached_optional_peers = if is_unpatched_cas {
-                observed_optional_peer_names
-                    .and_then(|map| map.get(key.dir_name()).map(Vec::as_slice))
-                    .or_else(|| {
-                        can_use_target_hints
-                            .then(|| {
-                                v2t.verified_object_integrity
-                                    .as_ref()
-                                    .and_then(|v| v.optional_peer_names())
-                                    .or_else(|| {
-                                        v2t.fresh_object
-                                            .as_ref()
-                                            .and_then(|obj| obj.optional_peer_names())
-                                    })
-                            })
-                            .flatten()
-                    })
-            } else {
-                None
-            };
-            if let Some(optional_peers) = cached_optional_peers {
-                for peer_name in optional_peers {
-                    if !v2t.dependency_targets.contains_key(peer_name.as_str())
-                        && !v2t.peer_targets.contains_key(peer_name.as_str())
-                    {
-                        excluded_optional_peers
-                            .insert(hidden_fallback_slot_key(peer_name).into_owned());
-                    }
-                }
-            } else {
-                let pkg_dir = virtual_store_root
-                    .join(key.dir_name())
-                    .join("node_modules")
-                    .join(&v2t.target.name);
-                let present_deps: HashSet<&str> = v2t
-                    .dependency_targets
-                    .keys()
-                    .chain(v2t.peer_targets.keys())
-                    .map(String::as_str)
-                    .collect();
-                collect_unresolved_optional_peers_for_entry(
-                    &pkg_dir,
-                    &present_deps,
-                    &mut excluded_optional_peers,
-                );
-            }
-        }
         let name = v2t.target.name.as_str();
         if !is_safe_root_link_name(name) {
             continue;
@@ -3430,9 +3363,6 @@ pub(super) fn collect_hidden_fallback_entries(
 
     winners
         .into_values()
-        .filter(|(pkg_name, _, _)| {
-            !excluded_optional_peers.contains(hidden_fallback_slot_key(pkg_name).as_ref())
-        })
         .map(|(pkg_name, _, key)| {
             let rel_target = relative_hidden_fallback_target(pkg_name, &key);
             let abs_target = virtual_store_root
@@ -3457,7 +3387,6 @@ pub(super) fn write_hidden_fallback_entries_for_store(
 /// Like [`reconcile_hidden_fallback_node_modules`], for packages that live in
 /// the machine-global store: the fallback stays in the project or workspace,
 /// because which undeclared packages it offers depends on that.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn reconcile_global_hidden_fallback(
     project_dir: &Path,
     global_store_root: &Path,
@@ -3465,9 +3394,6 @@ pub(super) fn reconcile_global_hidden_fallback(
     key_map: &KeyMap,
     strict_hoist: bool,
     workspace_fallback_root: Option<&Path>,
-    observed_no_optional_peers: Option<&HashSet<String>>,
-    observed_optional_peer_names: Option<&HashMap<String, Vec<String>>>,
-    use_cached_manifest_hints: bool,
 ) -> Result<usize, LpmError> {
     if strict_hoist {
         remove_hidden_fallback(project_dir)?;
@@ -3479,17 +3405,11 @@ pub(super) fn reconcile_global_hidden_fallback(
     if is_shared {
         remove_hidden_fallback(project_dir)?;
     }
-    let entries: Vec<(String, PathBuf, PathBuf)> = collect_hidden_fallback_entries(
-        global_store_root,
-        targets,
-        key_map,
-        observed_no_optional_peers,
-        observed_optional_peer_names,
-        use_cached_manifest_hints,
-    )
-    .into_iter()
-    .map(|(name, _, abs_target)| (name, abs_target.clone(), abs_target))
-    .collect();
+    let entries: Vec<(String, PathBuf, PathBuf)> =
+        collect_hidden_fallback_entries(global_store_root, targets, key_map)
+            .into_iter()
+            .map(|(name, _, abs_target)| (name, abs_target.clone(), abs_target))
+            .collect();
     ensure_fallback_path_is_real(fallback_store)?;
     static WORKSPACE_FALLBACK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = is_shared.then(|| {
@@ -3500,7 +3420,6 @@ pub(super) fn reconcile_global_hidden_fallback(
     write_hidden_fallback_entries_for_store(fallback_store, &entries, !is_shared, !is_shared)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn reconcile_hidden_fallback_node_modules(
     virtual_store_root: &Path,
     targets: &[Arc<V2Target>],
@@ -3508,9 +3427,6 @@ pub(super) fn reconcile_hidden_fallback_node_modules(
     _linker_mode: LinkerMode,
     strict_hoist: bool,
     prune_unlisted: bool,
-    observed_no_optional_peers: Option<&HashSet<String>>,
-    observed_optional_peer_names: Option<&HashMap<String, Vec<String>>>,
-    use_cached_manifest_hints: bool,
 ) -> Result<usize, LpmError> {
     let hidden_nm = virtual_store_root.join(PROJECT_HIDDEN_NODE_MODULES);
     if strict_hoist {
@@ -3520,14 +3436,7 @@ pub(super) fn reconcile_hidden_fallback_node_modules(
         return Ok(0);
     }
 
-    let entries = collect_hidden_fallback_entries(
-        virtual_store_root,
-        targets,
-        key_map,
-        observed_no_optional_peers,
-        observed_optional_peer_names,
-        use_cached_manifest_hints,
-    );
+    let entries = collect_hidden_fallback_entries(virtual_store_root, targets, key_map);
     write_hidden_fallback_entries(&hidden_nm, &entries, prune_unlisted, prune_unlisted)
 }
 
@@ -3879,13 +3788,11 @@ pub fn reconcile_shared_workspace_hidden_fallback(
 
 /// In-memory metadata for a shared workspace virtual-store entry collected
 /// during linking so pre-commit hidden-fallback reconciliation avoids re-reading
-/// `.lpm-link-meta.json` (and `package.json` when `no_optional_peers` is set).
+/// `.lpm-link-meta.json`.
 #[derive(Debug, Clone)]
 pub struct SharedFallbackEntryMeta {
     pub name: String,
     pub version: String,
-    pub no_optional_peers: bool,
-    pub present_dep_locals: Vec<String>,
 }
 
 /// Like [`reconcile_shared_workspace_hidden_fallback`], returning the scanned
@@ -3907,8 +3814,8 @@ pub fn reconcile_shared_workspace_hidden_fallback_with_scan(
 /// Like [`reconcile_shared_workspace_hidden_fallback_with_scan`], reusing
 /// `in_memory_entries` (keyed by `<graph-key>` dir name) for entries already
 /// linked in this process so hidden-fallback reconciliation skips re-reading
-/// `.lpm-link-meta.json` and `package.json` from disk. Any active key absent
-/// from `in_memory_entries` falls back cleanly to on-disk reads.
+/// `.lpm-link-meta.json` from disk. Any active key absent from
+/// `in_memory_entries` falls back cleanly to on-disk reads.
 pub fn reconcile_shared_workspace_hidden_fallback_with_cache(
     workspace_root: &Path,
     importer_dirs: &[PathBuf],
@@ -3949,7 +3856,7 @@ pub fn reconcile_shared_workspace_hidden_fallback_with_cache(
         .map(String::as_str)
         .filter(|key_dir| is_safe_store_key_dir_name(key_dir))
         .collect();
-    let read_one_entry = |key_dir: &str| -> Option<(SharedFallbackCandidate, Vec<String>)> {
+    let read_one_entry = |key_dir: &str| -> Option<SharedFallbackCandidate> {
         let tier = if scan.root_direct_keys.contains(key_dir) {
             2
         } else if scan.member_direct_keys.contains(key_dir) {
@@ -3961,32 +3868,12 @@ pub fn reconcile_shared_workspace_hidden_fallback_with_cache(
             && is_safe_root_link_name(&cached.name)
             && key_dir_matches_package_name(key_dir, &cached.name)
         {
-            let mut entry_excluded = HashSet::new();
-            if !cached.no_optional_peers {
-                let pkg_dir = shared_root
-                    .join(key_dir)
-                    .join("node_modules")
-                    .join(&cached.name);
-                let present_deps: HashSet<&str> = cached
-                    .present_dep_locals
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
-                collect_unresolved_optional_peers_for_entry(
-                    &pkg_dir,
-                    &present_deps,
-                    &mut entry_excluded,
-                );
-            }
-            return Some((
-                SharedFallbackCandidate {
-                    tier,
-                    version: cached.version.clone(),
-                    key_dir: key_dir.to_owned(),
-                    pkg_name: cached.name.clone(),
-                },
-                entry_excluded.into_iter().collect(),
-            ));
+            return Some(SharedFallbackCandidate {
+                tier,
+                version: cached.version.clone(),
+                key_dir: key_dir.to_owned(),
+                pkg_name: cached.name.clone(),
+            });
         }
         let entry_dir = shared_root.join(key_dir);
         let meta = LinkMeta::read_from(&entry_dir).ok()?;
@@ -3994,36 +3881,28 @@ pub fn reconcile_shared_workspace_hidden_fallback_with_cache(
         {
             return None;
         }
-        let pkg_dir = entry_dir.join("node_modules").join(&meta.name);
-        let present_deps: HashSet<&str> = meta.deps.iter().map(|d| d.local.as_str()).collect();
-        let mut entry_excluded = HashSet::new();
-        collect_unresolved_optional_peers_for_entry(&pkg_dir, &present_deps, &mut entry_excluded);
-        Some((
-            SharedFallbackCandidate {
-                tier,
-                version: meta.version,
-                key_dir: key_dir.to_owned(),
-                pkg_name: meta.name,
-            },
-            entry_excluded.into_iter().collect(),
-        ))
+        Some(SharedFallbackCandidate {
+            tier,
+            version: meta.version,
+            key_dir: key_dir.to_owned(),
+            pkg_name: meta.name,
+        })
     };
 
-    type ScannedFallbackEntry = (SharedFallbackCandidate, Vec<String>);
-    let scanned_entries: Vec<ScannedFallbackEntry> = if active_keys_vec.len() > 64 {
+    let scanned_entries: Vec<SharedFallbackCandidate> = if active_keys_vec.len() > 64 {
         let workers = std::thread::available_parallelism()
             .map_or(4, std::num::NonZeroUsize::get)
             .clamp(2, 4)
             .min(active_keys_vec.len());
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
-        let worker_results: Vec<std::sync::Mutex<Vec<ScannedFallbackEntry>>> = (0..workers)
+        let worker_results: Vec<std::sync::Mutex<Vec<SharedFallbackCandidate>>> = (0..workers)
             .map(|_| std::sync::Mutex::new(Vec::new()))
             .collect();
         std::thread::scope(|scope| {
             let (first_bucket, rest_buckets) = worker_results
                 .split_first()
                 .expect("workers >= 2 guarantees at least one bucket");
-            let drain_bucket = |bucket: &std::sync::Mutex<Vec<ScannedFallbackEntry>>| {
+            let drain_bucket = |bucket: &std::sync::Mutex<Vec<SharedFallbackCandidate>>| {
                 let mut local = Vec::new();
                 loop {
                     let idx = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -4059,10 +3938,8 @@ pub fn reconcile_shared_workspace_hidden_fallback_with_cache(
             .collect()
     };
 
-    let mut excluded_optional_peers: HashSet<String> = HashSet::new();
     let mut winners: BTreeMap<String, SharedFallbackCandidate> = BTreeMap::new();
-    for (candidate, excluded) in scanned_entries {
-        excluded_optional_peers.extend(excluded);
+    for candidate in scanned_entries {
         let slot = hidden_fallback_slot_key(&candidate.pkg_name).into_owned();
         let replace = match winners.get(&slot) {
             None => true,
@@ -4092,9 +3969,6 @@ pub fn reconcile_shared_workspace_hidden_fallback_with_cache(
 
     let entries: Vec<(String, PathBuf, PathBuf)> = winners
         .into_values()
-        .filter(|winner| {
-            !excluded_optional_peers.contains(hidden_fallback_slot_key(&winner.pkg_name).as_ref())
-        })
         .map(|winner| {
             let mut rel_target = PathBuf::new();
             rel_target.push("..");
@@ -4380,7 +4254,6 @@ fn hidden_fallback_entries_for_keys(
         pkg_name: String,
     }
     let mut winners: BTreeMap<String, FallbackCandidate> = BTreeMap::new();
-    let mut excluded_optional_peers: HashSet<String> = HashSet::new();
     for (key_dir, &tier) in tiers {
         if !is_safe_store_key_dir_name(key_dir) {
             continue;
@@ -4392,16 +4265,6 @@ fn hidden_fallback_entries_for_keys(
         {
             continue;
         }
-        let pkg_dir = store_root
-            .join(key_dir)
-            .join("node_modules")
-            .join(&meta.name);
-        let present_deps: HashSet<&str> = meta.deps.iter().map(|d| d.local.as_str()).collect();
-        collect_unresolved_optional_peers_for_entry(
-            &pkg_dir,
-            &present_deps,
-            &mut excluded_optional_peers,
-        );
         let slot = hidden_fallback_slot_key(&meta.name).into_owned();
         let replace = match winners.get(&slot) {
             None => true,
@@ -4438,9 +4301,6 @@ fn hidden_fallback_entries_for_keys(
     }
     winners
         .into_values()
-        .filter(|winner| {
-            !excluded_optional_peers.contains(hidden_fallback_slot_key(&winner.pkg_name).as_ref())
-        })
         .map(|winner| {
             let abs_target = store_root
                 .join(&winner.key_dir)
@@ -4460,49 +4320,6 @@ fn hidden_fallback_entries_for_keys(
             (winner.pkg_name, rel_target, abs_target)
         })
         .collect()
-}
-
-/// Record optional `peerDependencies` declared by `pkg_dir/package.json` that
-/// are absent from `present_deps`. Excluding those names from the hidden
-/// private fallback (`node_modules/.lpm/node_modules`) ensures Node does not
-/// accidentally satisfy an intentionally omitted optional peer from a sibling
-/// importer or unrelated package in the shared virtual store.
-fn collect_unresolved_optional_peers_for_entry(
-    pkg_dir: &Path,
-    present_deps: &HashSet<&str>,
-    out: &mut HashSet<String>,
-) {
-    let Ok(content) = std::fs::read(pkg_dir.join("package.json")) else {
-        return;
-    };
-    // Optional peers can only be declared via `peerDependenciesMeta` (or an
-    // escaped JSON key using `\u`). Skipping manifests without either avoids
-    // full JSON deserialization for the vast majority of packages.
-    const PEER_META_KEY: &[u8] = b"peerDependenciesMeta";
-    const UNICODE_ESCAPE: &[u8] = b"\\u";
-    if !content
-        .windows(PEER_META_KEY.len())
-        .any(|w| w == PEER_META_KEY)
-        && !content
-            .windows(UNICODE_ESCAPE.len())
-            .any(|w| w == UNICODE_ESCAPE)
-    {
-        return;
-    }
-    let Ok((peer_deps, peer_deps_meta)) =
-        lpm_workspace::parse_unshadowed_peer_dependencies(&content)
-    else {
-        return;
-    };
-    for peer_name in peer_deps.keys() {
-        if peer_deps_meta
-            .get(peer_name)
-            .is_some_and(|meta| meta.optional)
-            && !present_deps.contains(peer_name.as_str())
-        {
-            out.insert(hidden_fallback_slot_key(peer_name).into_owned());
-        }
-    }
 }
 
 fn hidden_fallback_ranks_higher(
@@ -6285,9 +6102,6 @@ mod tests {
             LinkerMode::Isolated,
             true,
             false,
-            None,
-            None,
-            true,
         )
         .unwrap();
         assert!(
@@ -7432,8 +7246,7 @@ mod tests {
             .unwrap();
         }
 
-        let entries =
-            collect_hidden_fallback_entries(&vstore, &targets, &key_map, None, None, true);
+        let entries = collect_hidden_fallback_entries(&vstore, &targets, &key_map);
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             assert_eq!(
@@ -7461,9 +7274,6 @@ mod tests {
             &key_map,
             LinkerMode::Linked,
             false,
-            true,
-            None,
-            None,
             true,
         )
         .expect("writing hidden fallback entries must succeed on first install");

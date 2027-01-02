@@ -459,6 +459,10 @@ fn check_omit_install_state(
             && strict_hoist_ok
             && virtual_store_ok
             && owns_packages
+            && crate::install_state::layout_is_current(
+                state.layout_epoch.as_deref(),
+                layout.has_hidden_fallback(),
+            )
             && (state.linker.is_empty() || state.linker == linker_mode.as_str())
             && (state.store_version.is_empty() || state.store_version == store_version.to_string())
             && (state.platform.is_empty() || state.platform == current_platform_key());

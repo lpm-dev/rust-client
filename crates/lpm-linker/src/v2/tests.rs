@@ -6637,7 +6637,7 @@ fn package_import_method_copy_produces_independent_owner_writable_files_and_deta
 }
 
 #[test]
-fn cached_optional_peer_names_and_has_bin_preserve_hidden_fallback_and_bin_shims() {
+fn hidden_fallback_offers_a_package_another_one_names_as_an_unmet_optional_peer() {
     let tmp = tempfile::tempdir().unwrap();
     let store = V2Store::at(tmp.path().join("store"));
     let project = tmp.path().join("project");
@@ -6704,7 +6704,6 @@ fn cached_optional_peer_names_and_has_bin_preserve_hidden_fallback_and_bin_shims
     host_target.warm_object_hints = Some(crate::v2::WarmObjectHints {
         readonly_files: host_reused.readonly_files,
         clean_package_root: host_reused.clean_package_root,
-        no_optional_peers: host_reused.no_optional_peers,
         no_lifecycle_scripts: host_reused.no_lifecycle_scripts,
         source_dir: Some(host_reused.path),
         published_record_identity: host_reused.published_record_identity,
@@ -6732,10 +6731,10 @@ fn cached_optional_peer_names_and_has_bin_preserve_hidden_fallback_and_bin_shims
     let result = link_packages_v2_with_plan(&project, plan, &store, None).unwrap();
     assert_eq!(result.bin_linked, 1, "only opt-peer declares a bin shim");
     assert!(
-        !project
+        project
             .join("node_modules/.lpm/node_modules/opt-peer")
             .exists(),
-        "unresolved optional peer must be excluded from hidden fallback via cached optional_peer_names"
+        "one package's unmet optional peer must stay visible to every other package"
     );
     assert!(
         project
@@ -6802,7 +6801,6 @@ fn linux_warm_hardlink_fails_closed_when_package_json_is_made_writable() {
     t.warm_object_hints = Some(crate::v2::WarmObjectHints {
         readonly_files: reused.readonly_files,
         clean_package_root: reused.clean_package_root,
-        no_optional_peers: reused.no_optional_peers,
         no_lifecycle_scripts: reused.no_lifecycle_scripts,
         source_dir: Some(reused.path),
         published_record_identity: reused.published_record_identity,
@@ -6874,7 +6872,6 @@ fn linux_warm_hardlink_copies_writable_nested_file_even_without_anchor_drift() {
     t.warm_object_hints = Some(crate::v2::WarmObjectHints {
         readonly_files: reused.readonly_files,
         clean_package_root: reused.clean_package_root,
-        no_optional_peers: reused.no_optional_peers,
         no_lifecycle_scripts: reused.no_lifecycle_scripts,
         source_dir: Some(reused.path),
         published_record_identity: reused.published_record_identity,
@@ -6902,7 +6899,7 @@ fn linux_warm_hardlink_copies_writable_nested_file_even_without_anchor_drift() {
 }
 
 #[test]
-fn refresh_links_after_package_mutation_ignores_cached_has_bin_and_optional_peer_hints() {
+fn refresh_links_after_package_mutation_ignores_the_cached_has_bin_hint() {
     let tmp = tempfile::tempdir().unwrap();
     let store = V2Store::at(tmp.path().join("store"));
     let project = tmp.path().join("project");
@@ -6942,7 +6939,6 @@ fn refresh_links_after_package_mutation_ignores_cached_has_bin_and_optional_peer
 
     let tool_reused = store.reusable_object(&tool_sri).unwrap().unwrap();
     assert_eq!(tool_reused.object_integrity.has_bin(), Some(false));
-    assert!(tool_reused.no_optional_peers);
     let peer_reused = store.reusable_object(&peer_sri).unwrap().unwrap();
 
     let mut tool_target = target("mutable-tool", "1.0.0", &tool_sri, true);
@@ -6950,7 +6946,6 @@ fn refresh_links_after_package_mutation_ignores_cached_has_bin_and_optional_peer
     tool_target.warm_object_hints = Some(crate::v2::WarmObjectHints {
         readonly_files: tool_reused.readonly_files,
         clean_package_root: tool_reused.clean_package_root,
-        no_optional_peers: tool_reused.no_optional_peers,
         no_lifecycle_scripts: tool_reused.no_lifecycle_scripts,
         source_dir: Some(tool_reused.path),
         published_record_identity: tool_reused.published_record_identity,
@@ -7031,10 +7026,10 @@ fn refresh_links_after_package_mutation_ignores_cached_has_bin_and_optional_peer
         "post-cli shim must exist after refresh"
     );
     assert!(
-        !project
+        project
             .join("node_modules/.lpm/node_modules/late-peer")
             .exists(),
-        "refresh_links_after_package_mutation must re-read package.json and drop newly declared optional peer from hidden fallback"
+        "an optional peer declared after linking must not hide the package from the others"
     );
 
     // Also verify refresh_links_after_mutated_packages ignores stale has_bin=Some(false).
@@ -7103,7 +7098,6 @@ fn package_with_postinstall_adding_bin_retains_shim_across_subsequent_warm_insta
         t.warm_object_hints = Some(crate::v2::WarmObjectHints {
             readonly_files: reused.readonly_files,
             clean_package_root: reused.clean_package_root,
-            no_optional_peers: reused.no_optional_peers,
             no_lifecycle_scripts: reused.no_lifecycle_scripts,
             source_dir: Some(reused.path),
             published_record_identity: reused.published_record_identity,
@@ -7182,129 +7176,6 @@ fn package_with_postinstall_adding_bin_retains_shim_across_subsequent_warm_insta
             .symlink_metadata()
             .is_ok(),
         "gen-cli shim must survive the subsequent warm install"
-    );
-}
-
-#[test]
-fn refresh_links_after_mutated_packages_updates_hidden_fallback_optional_peer_links() {
-    let tmp = tempfile::tempdir().unwrap();
-    let store = V2Store::at(tmp.path().join("store"));
-    let project = tmp.path().join("project");
-    std::fs::create_dir_all(&project).unwrap();
-
-    let build_tgz = |entries: &[(&str, &[u8])]| -> Vec<u8> {
-        let mut tar_bytes = Vec::new();
-        {
-            let gz = flate2::write::GzEncoder::new(&mut tar_bytes, flate2::Compression::fast());
-            let mut tar = tar::Builder::new(gz);
-            for (rel, content) in entries {
-                let mut header = tar::Header::new_gnu();
-                header.set_size(content.len() as u64);
-                header.set_mode(0o644);
-                header.set_cksum();
-                tar.append_data(&mut header, format!("package/{rel}"), *content)
-                    .unwrap();
-            }
-            tar.into_inner().unwrap().finish().unwrap();
-        }
-        tar_bytes
-    };
-
-    let host_tgz = build_tgz(&[
-        (
-            "package.json",
-            br#"{"name":"host-pkg","version":"1.0.0","scripts":{"postinstall":"node setup.js"}}"#,
-        ),
-        ("index.js", b"module.exports = 'host';\n"),
-    ]);
-    let peer_tgz = build_tgz(&[
-        (
-            "package.json",
-            br#"{"name":"late-opt-peer","version":"1.0.0"}"#,
-        ),
-        ("index.js", b"module.exports = 'peer';\n"),
-    ]);
-    let (_, host_sri, _) = store.extract_object_from_bytes(&host_tgz, None).unwrap();
-    let (_, peer_sri, _) = store.extract_object_from_bytes(&peer_tgz, None).unwrap();
-
-    let host_reused = store.reusable_object(&host_sri).unwrap().unwrap();
-    let peer_reused = store.reusable_object(&peer_sri).unwrap().unwrap();
-
-    let mut host_target = target("host-pkg", "1.0.0", &host_sri, true);
-    host_target.verified_object_integrity = Some(host_reused.object_integrity);
-    host_target.warm_object_hints = Some(crate::v2::WarmObjectHints {
-        readonly_files: host_reused.readonly_files,
-        clean_package_root: host_reused.clean_package_root,
-        no_optional_peers: host_reused.no_optional_peers,
-        no_lifecycle_scripts: host_reused.no_lifecycle_scripts,
-        source_dir: Some(host_reused.path),
-        published_record_identity: host_reused.published_record_identity,
-        expected_file_count: host_reused.expected_file_count,
-        expected_total_bytes: host_reused.expected_total_bytes,
-    });
-    let mut peer_target = target("late-opt-peer", "1.0.0", &peer_sri, false);
-    peer_target.verified_object_integrity = Some(peer_reused.object_integrity);
-
-    let plan = crate::v2::link_v2_prepare_with_authoritative_peer_context(
-        &project,
-        vec![host_target, peer_target],
-        &store,
-        LinkerMode::Linked,
-    )
-    .unwrap();
-    let mut materialized = Vec::new();
-    for v2t in &plan.augmented_targets {
-        let (mat, _) = crate::v2::link_v2_one(&plan, v2t, &store).unwrap();
-        materialized.push(mat);
-    }
-    let _ = crate::v2::link_v2_finalize(&project, &plan, &store, None).unwrap();
-    assert!(
-        project
-            .join("node_modules/.lpm/node_modules/late-opt-peer")
-            .exists(),
-        "initially late-opt-peer must be exposed in hidden fallback"
-    );
-
-    let host_dir = materialized
-        .iter()
-        .find(|m| m.name == "host-pkg")
-        .unwrap()
-        .destination
-        .clone();
-    let pkg_json = host_dir.join("package.json");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if std::fs::symlink_metadata(&pkg_json)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o200
-            == 0
-        {
-            let _ = std::fs::remove_file(&pkg_json);
-        }
-    }
-    std::fs::write(
-        &pkg_json,
-        br#"{
-            "name": "host-pkg",
-            "version": "1.0.0",
-            "scripts": { "postinstall": "node setup.js" },
-            "peerDependencies": { "late-opt-peer": "^1.0.0" },
-            "peerDependenciesMeta": { "late-opt-peer": { "optional": true } }
-        }"#,
-    )
-    .unwrap();
-
-    let mutated: std::collections::HashSet<&Path> = [host_dir.as_path()].into_iter().collect();
-    let _ =
-        crate::v2::refresh_links_after_mutated_packages(&project, &plan, &store, &mutated).unwrap();
-    assert!(
-        !project
-            .join("node_modules/.lpm/node_modules/late-opt-peer")
-            .exists(),
-        "refresh_links_after_mutated_packages must refresh hidden fallback so newly declared optional peers are excluded immediately"
     );
 }
 
@@ -7392,7 +7263,8 @@ fn refresh_links_after_mutated_packages_preserves_hidden_fallback_when_store_pru
 }
 
 #[test]
-fn refresh_links_after_mutated_packages_updates_hidden_fallback_for_mutated_transitive_package() {
+fn refresh_links_after_mutated_packages_keeps_the_hidden_fallback_of_a_mutated_transitive_package()
+{
     let tmp = tempfile::tempdir().unwrap();
     let store = V2Store::at(tmp.path().join("store"));
     let project = tmp.path().join("project");
@@ -7492,10 +7364,10 @@ fn refresh_links_after_mutated_packages_updates_hidden_fallback_for_mutated_tran
         "mutating only a transitive package must skip direct .bin rescan"
     );
     assert!(
-        !project
+        project
             .join("node_modules/.lpm/node_modules/late-opt-peer")
             .exists(),
-        "mutating a transitive package must still refresh hidden-fallback optional-peer links"
+        "an optional peer declared after linking must not hide the package from the others"
     );
 }
 

@@ -756,7 +756,6 @@ pub struct WorkspaceMaterializationCoordinator {
         StdMutex<HashMap<LinkMaterializationKey, Arc<RetainedOperation<LinkMaterialization>>>>,
     links_cancelled: Arc<std::sync::atomic::AtomicBool>,
     allow_defer_hidden_fallback: std::sync::atomic::AtomicBool,
-    dependency_script_ran: std::sync::atomic::AtomicBool,
     had_deferred_shared_optional_prunes: std::sync::atomic::AtomicBool,
     deferred_shared_optional_prunes: StdMutex<HashSet<DeferredSharedOptionalPrune>>,
     shared_virtual_stores_created_fresh: StdMutex<HashSet<std::path::PathBuf>>,
@@ -819,7 +818,6 @@ impl WorkspaceMaterializationCoordinator {
             link_materializations: StdMutex::new(HashMap::new()),
             links_cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             allow_defer_hidden_fallback: std::sync::atomic::AtomicBool::new(false),
-            dependency_script_ran: std::sync::atomic::AtomicBool::new(false),
             had_deferred_shared_optional_prunes: std::sync::atomic::AtomicBool::new(false),
             deferred_shared_optional_prunes: StdMutex::new(HashSet::new()),
             shared_virtual_stores_created_fresh: StdMutex::new(HashSet::new()),
@@ -843,16 +841,6 @@ impl WorkspaceMaterializationCoordinator {
 
     pub(super) fn allow_defer_hidden_fallback(&self) -> bool {
         self.allow_defer_hidden_fallback
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    pub(super) fn note_dependency_script_ran(&self) {
-        self.dependency_script_ran
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    pub(super) fn any_dependency_script_ran(&self) -> bool {
-        self.dependency_script_ran
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -990,36 +978,11 @@ impl WorkspaceMaterializationCoordinator {
         if self.shared_fallback_entries.contains_key(key_dir) {
             return;
         }
-        let no_optional_peers = target.target.patch_fingerprint.is_none()
-            && target.target.materialization == lpm_linker::Materialization::CasBacked
-            && (target
-                .warm_object_hints
-                .as_ref()
-                .is_some_and(|hints| hints.no_optional_peers)
-                || target
-                    .fresh_object
-                    .as_ref()
-                    .is_some_and(|obj| obj.no_optional_peers()));
-        let present_dep_locals = if no_optional_peers {
-            Vec::new()
-        } else {
-            let mut locals: Vec<String> = target
-                .dependency_targets
-                .keys()
-                .chain(target.peer_targets.keys())
-                .cloned()
-                .collect();
-            locals.sort_unstable();
-            locals.dedup();
-            locals
-        };
         self.shared_fallback_entries
             .entry(key_dir.to_owned())
             .or_insert_with(|| lpm_linker::v2::SharedFallbackEntryMeta {
                 name: target.target.name.clone(),
                 version: target.target.version.clone(),
-                no_optional_peers,
-                present_dep_locals,
             });
     }
 
