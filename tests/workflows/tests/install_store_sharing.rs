@@ -4689,13 +4689,13 @@ async fn a_patched_package_is_the_projects_own_because_a_patch_can_add_a_script(
     assert_ne!(entry("first"), entry("second"));
 }
 
+#[cfg(unix)]
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap().flatten() {
         let (source, target) = (entry.path(), to.join(entry.file_name()));
         let kind = entry.file_type().unwrap();
         if kind.is_symlink() {
-            #[cfg(unix)]
             std::os::unix::fs::symlink(std::fs::read_link(&source).unwrap(), &target).unwrap();
         } else if kind.is_dir() {
             copy_tree(&source, &target);
