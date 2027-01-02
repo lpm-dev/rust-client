@@ -1825,6 +1825,7 @@ fn config_list_json_reports_every_known_effective_key() {
             "verify-deps-before-run",
             "resolution-mode",
             "linker",
+            "virtual-store",
             "package-import-method",
             "workspace-concurrency",
             "tunnel.relay-url",

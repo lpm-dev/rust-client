@@ -186,6 +186,16 @@ fn seed_orphaned_store_link(project: &TempProject) -> std::path::PathBuf {
             }),
         })
         .expect("create doctor fixture link");
+    // A package linked lately stays, although no project is known to use it.
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 86_400);
+    let mut record = lpm_store::v2::LinkMeta::read_from(&link_dir).expect("read link record");
+    record.last_referenced_at = long_ago.into();
+    let record = record.write_to(&link_dir).expect("age link record");
+    std::fs::File::options()
+        .write(true)
+        .open(record)
+        .and_then(|record| record.set_modified(long_ago))
+        .expect("age the doctor fixture link");
     link_dir
 }
 

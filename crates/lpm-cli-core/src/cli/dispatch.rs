@@ -450,9 +450,9 @@ fn discover_workspace_member_dirs(
 
 use super::args::{
     Cli, Commands, DoctorAction, InitPackageTargetCli, LinkerCli, OutdatedRegistryScope,
-    ReleaseCommands, ReleaseSelectionArgs, SetupAction, StageCommands, build as build_args,
-    lifecycle as lifecycle_args, network as network_args, registry as registry_args,
-    release as release_args, security as security_args,
+    ReleaseCommands, ReleaseSelectionArgs, SetupAction, StageCommands, VirtualStoreCli,
+    build as build_args, lifecycle as lifecycle_args, network as network_args,
+    registry as registry_args, release as release_args, security as security_args,
 };
 use super::format::{
     argv_has_global_registry_flag, argv_has_setup_ci_registry_flag, exit_with_lpm_error,
@@ -736,7 +736,7 @@ pub(crate) fn run() -> Result<()> {
                                 }
                             })
                             .collect();
-                        register_known_projects_if_missing(&workspace_paths);
+                        register_known_projects(&workspace_paths, fast_lane.json);
                         let elapsed_ms =
                             u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                         commands::install::sync_noop::emit_workspace_sync_noop_report(
@@ -769,7 +769,7 @@ pub(crate) fn run() -> Result<()> {
                             keep_state_ignored_at_exit_from(&cwd);
                             keep_state_ignored_at_exit();
                         }
-                        register_known_project_if_missing(&cwd);
+                        register_known_projects(std::slice::from_ref(&cwd), fast_lane.json);
                         let elapsed_ms = start.elapsed().as_millis();
                         let node_env_prod_warn = commands::install::is_node_env_production()
                             && commands::install::manifest_content_has_dev_dependencies(
@@ -1054,67 +1054,18 @@ fn strip_first_double_dash_separator_if_unconsumed(
     out
 }
 
-fn register_known_project_if_missing(project_dir: &std::path::Path) {
-    register_known_projects_if_missing(&[project_dir.to_path_buf()]);
-}
-
-fn register_known_projects_if_missing(project_dirs: &[std::path::PathBuf]) {
-    if project_dirs.is_empty() {
-        return;
-    }
+/// A project that links into the global store isn't up to date unless
+/// `lpm cache prune` knows it, so the command fails when it can't be recorded.
+fn register_known_projects(project_dirs: &[std::path::PathBuf], json: bool) {
     let Ok(lpm_root) = lpm_common::LpmRoot::from_env() else {
         return;
     };
-    register_known_projects_if_missing_at(&lpm_root.known_projects(), project_dirs);
-}
-
-fn register_known_projects_if_missing_at(
-    known_projects_path: &std::path::Path,
-    project_dirs: &[std::path::PathBuf],
-) {
-    let mut missing_owned = Vec::new();
-    let mut seen_missing = std::collections::HashSet::new();
-    match lpm_common::known_projects::try_load(known_projects_path) {
-        Ok(registry) => {
-            let registered: std::collections::HashSet<&std::path::Path> = registry
-                .projects
-                .iter()
-                .map(|entry| entry.path.as_path())
-                .collect();
-            for dir in project_dirs {
-                // Canonical paths already present in the registry skip per-target
-                // `canonicalize` syscalls on the hot sync-noop path.
-                if registered.contains(dir.as_path()) {
-                    continue;
-                }
-                let Ok(canonical) = std::fs::canonicalize(dir) else {
-                    continue;
-                };
-                if !registered.contains(canonical.as_path())
-                    && seen_missing.insert(canonical.clone())
-                {
-                    missing_owned.push(canonical);
-                }
-            }
-        }
-        Err(lpm_common::known_projects::LoadError::NotFound) => {
-            for dir in project_dirs {
-                let Ok(canonical) = std::fs::canonicalize(dir) else {
-                    continue;
-                };
-                if seen_missing.insert(canonical.clone()) {
-                    missing_owned.push(canonical);
-                }
-            }
-        }
-        Err(_) => return,
-    }
-    if !missing_owned.is_empty() {
-        let missing: Vec<&std::path::Path> = missing_owned
-            .iter()
-            .map(std::path::PathBuf::as_path)
-            .collect();
-        let _ = lpm_common::known_projects::register_many(known_projects_path, &missing);
+    let dirs: Vec<&std::path::Path> = project_dirs
+        .iter()
+        .map(std::path::PathBuf::as_path)
+        .collect();
+    if let Err(error) = lpm_cli_install::prune_registration::register_installed(&lpm_root, &dirs) {
+        exit_with_lpm_error(&error, json);
     }
 }
 
@@ -2415,6 +2366,7 @@ async fn async_main(
                 unverified_provenance,
                 unverified_provenance_all,
                 linker,
+                virtual_store,
                 skills,
                 no_skills,
                 no_security_summary,
@@ -2456,11 +2408,21 @@ async fn async_main(
                 (false, true) => Some(false),
                 _ => None,
             };
+            let cli_virtual_store = virtual_store.map(VirtualStoreCli::into_virtual_store_mode);
             if let Some(cli_linker) = linker.map(LinkerCli::into_linker_mode) {
                 lpm_cli_install::linker_config::validate_linker_strict_hoist_combination(
                     cli_linker,
                     cli_strict_hoist,
                     None,
+                )
+                .map_err(|message| lpm_common::LpmError::Usage {
+                    kind: lpm_common::UsageKind::ArgumentConflict,
+                    message,
+                })?;
+                lpm_cli_install::linker_config::validate_linker_virtual_store_combination(
+                    cli_linker,
+                    cli_virtual_store,
+                    lpm_cli_install::linker_config::DeclaredLayout::default(),
                 )
                 .map_err(|message| lpm_common::LpmError::Usage {
                     kind: lpm_common::UsageKind::ArgumentConflict,
@@ -2556,13 +2518,16 @@ async fn async_main(
                 let client = prefer_offline_client.as_ref().unwrap_or(&client);
                 return lpm_cli_install::linker_config::scope_strict_hoist_override(
                     cli_strict_hoist,
-                    crate::trust_snapshot::scope_install(commands::install_global::run(
-                        client,
-                        package,
-                        resolution,
-                        cli.json,
-                        overrides,
-                    )),
+                    lpm_cli_install::linker_config::scope_virtual_store_override(
+                        cli_virtual_store,
+                        crate::trust_snapshot::scope_install(commands::install_global::run(
+                            client,
+                            package,
+                            resolution,
+                            cli.json,
+                            overrides,
+                        )),
+                    ),
                 )
                 .await;
             }
@@ -2815,7 +2780,9 @@ async fn async_main(
                 add_options.linker_override,
                 lpm_cli_install::linker_config::scope_strict_hoist_override(
                     cli_strict_hoist,
-                    async {
+                    lpm_cli_install::linker_config::scope_virtual_store_override(
+                        cli_virtual_store,
+                        async {
                     if packages.is_empty() {
                 if !cwd.join("package.json").exists() {
                     return Err(lpm_common::LpmError::NotFound(format!(
@@ -3115,7 +3082,7 @@ async fn async_main(
                 )
                 .await
                 }
-            }))
+            })))
             .await;
             if installed.is_err() && created_manifest {
                 remove_created_manifest(&cwd);
@@ -5238,6 +5205,7 @@ async fn async_main(
                 unverified_provenance,
                 unverified_provenance_all,
                 linker,
+                virtual_store,
                 skills,
                 no_skills,
                 no_security_summary,
@@ -5268,11 +5236,21 @@ async fn async_main(
                 (false, true) => Some(false),
                 _ => None,
             };
+            let cli_virtual_store = virtual_store.map(VirtualStoreCli::into_virtual_store_mode);
             if let Some(cli_linker) = linker.map(LinkerCli::into_linker_mode) {
                 lpm_cli_install::linker_config::validate_linker_strict_hoist_combination(
                     cli_linker,
                     cli_strict_hoist,
                     None,
+                )
+                .map_err(|message| lpm_common::LpmError::Usage {
+                    kind: lpm_common::UsageKind::ArgumentConflict,
+                    message,
+                })?;
+                lpm_cli_install::linker_config::validate_linker_virtual_store_combination(
+                    cli_linker,
+                    cli_virtual_store,
+                    lpm_cli_install::linker_config::DeclaredLayout::default(),
                 )
                 .map_err(|message| lpm_common::LpmError::Usage {
                     kind: lpm_common::UsageKind::ArgumentConflict,
@@ -5424,7 +5402,9 @@ async fn async_main(
                     cli_linker,
                     lpm_cli_install::linker_config::scope_strict_hoist_override(
                         cli_strict_hoist,
-                        async {
+                        lpm_cli_install::linker_config::scope_virtual_store_override(
+                            cli_virtual_store,
+                            async {
                 if recursive_install {
                     Box::pin(commands::install::run_recursive_workspace_install(
                         client,
@@ -5542,7 +5522,7 @@ async fn async_main(
                     .await
                 }
             },
-            )));
+            ))));
             let installed = if let Some(scope) = committed_scope {
                 security_approval::scope_committed_approval_options(scope, ci_install_future).await
             } else {
@@ -7229,51 +7209,6 @@ mod update_check_dispatch_tests {
             super::strip_first_double_dash_separator_if_unconsumed(&parsed_consumed, &raw_consumed,),
             ["my-app", "--", "--example"]
         );
-    }
-
-    #[test]
-    fn register_known_projects_if_missing_only_writes_unseen_canonical_paths() {
-        let temp = tempfile::tempdir().unwrap();
-        let registry_path = temp.path().join("known-projects.json");
-        let root = temp.path().join("ws");
-        let pkg_a = root.join("packages/a");
-        let pkg_b = root.join("packages/b");
-        std::fs::create_dir_all(&pkg_a).unwrap();
-        std::fs::create_dir_all(&pkg_b).unwrap();
-
-        let canon_root = std::fs::canonicalize(&root).unwrap();
-        let canon_a = std::fs::canonicalize(&pkg_a).unwrap();
-        let canon_b = std::fs::canonicalize(&pkg_b).unwrap();
-
-        super::register_known_projects_if_missing_at(
-            &registry_path,
-            &[canon_root.clone(), canon_a.clone(), canon_a.clone()],
-        );
-        let first = lpm_common::known_projects::try_load(&registry_path).unwrap();
-        let first_paths: Vec<_> = first.projects.iter().map(|e| e.path.clone()).collect();
-        assert_eq!(first_paths.len(), 2);
-        assert!(first_paths.contains(&canon_root));
-        assert!(first_paths.contains(&canon_a));
-
-        // Re-running with already-registered canonical paths must be a no-op.
-        let before_bytes = std::fs::read(&registry_path).unwrap();
-        super::register_known_projects_if_missing_at(
-            &registry_path,
-            &[canon_root.clone(), canon_a.clone()],
-        );
-        assert_eq!(std::fs::read(&registry_path).unwrap(), before_bytes);
-
-        // Adding one new target registers only the missing entry while keeping existing ones.
-        super::register_known_projects_if_missing_at(
-            &registry_path,
-            &[canon_root.clone(), canon_a.clone(), pkg_b],
-        );
-        let second = lpm_common::known_projects::try_load(&registry_path).unwrap();
-        let second_paths: Vec<_> = second.projects.iter().map(|e| e.path.clone()).collect();
-        assert_eq!(second_paths.len(), 3);
-        assert!(second_paths.contains(&canon_root));
-        assert!(second_paths.contains(&canon_a));
-        assert!(second_paths.contains(&canon_b));
     }
 
     #[test]

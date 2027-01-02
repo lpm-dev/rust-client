@@ -32,6 +32,7 @@ mod diff_util;
 mod fetch;
 mod fetch_overlap;
 mod firewall;
+mod framework_hints;
 mod github_source;
 mod gitignore;
 pub mod host;
@@ -2696,6 +2697,9 @@ async fn run_install_pipeline(
     // the tokio reactor; the held handle lives for the lifetime of
     // the inner future and releases when the future returns.
     let store_lock_path = lpm_root.store_lock();
+    if !in_recursive_install() {
+        crate::prune_registration::register_before_use(project_dir)?;
+    }
     let verification_route_table = preloaded_route_table.clone();
     let recorded_options = replay::ReplayedInstallOptions {
         no_engine_strict: cli_no_engine_strict,

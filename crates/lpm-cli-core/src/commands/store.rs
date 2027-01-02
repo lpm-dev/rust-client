@@ -318,7 +318,7 @@ fn run_clean(root: &LpmRoot, json_output: bool) -> Result<(), LpmError> {
         eprintln!(
             "  {}",
             install_ui::dim(
-                "Existing self-contained projects and global tools remain usable; run `lpm install --force` (or reinstall global tools) to repopulate the shared store."
+                "Projects with a local virtual store remain usable. Run `lpm install` in those that use the global virtual store, and `lpm global update` for global tools that do."
             )
         );
         if affected_global_tools > 0 {
@@ -2020,6 +2020,28 @@ fn list_project_local_verify_entries(lpm_root: &LpmRoot) -> VirtualVerifyListing
     let mut linked_directories = 0usize;
 
     for project in candidate_projects {
+        let manifest = lpm_linker::v2::ProjectOwnershipManifest::read_from(&project);
+        let global_version = manifest
+            .as_ref()
+            .and_then(|manifest| manifest.virtual_store_rel.as_deref())
+            .and_then(lpm_linker::v2::parse_global_virtual_store_rel_tag);
+        if let (Some(manifest), Some(version)) = (&manifest, global_version) {
+            let links = lpm_store::v2::StoreV2Paths::from_lpm_root_for_version(lpm_root, version)
+                .links_root();
+            for store_key in &manifest.store_keys {
+                let is_there = links.join(store_key).symlink_metadata().is_ok_and(|entry| {
+                    entry.is_dir() && !lpm_common::is_symlink_or_junction(&entry)
+                });
+                if !is_there {
+                    issues.push(format!(
+                        "global link {} — used by {} but missing",
+                        sanitize_for_terminal(store_key),
+                        sanitize_for_terminal(&project.display().to_string()),
+                    ));
+                }
+            }
+            continue;
+        }
         let (store_root, _) = lpm_linker::v2::resolve_installed_virtual_store_root(&project);
         let Ok(meta) = store_root.symlink_metadata() else {
             continue;
@@ -2033,7 +2055,7 @@ fn list_project_local_verify_entries(lpm_root: &LpmRoot) -> VirtualVerifyListing
         // Reconcile the project's ownership manifest so deleted owned graph
         // directories in `node_modules/.lpm/` are flagged instead of silently
         // skipped.
-        if let Some(manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(&project)
+        if let Some(manifest) = manifest
             && manifest
                 .resolve_virtual_store_root(&project)
                 .and_then(|p| p.canonicalize().ok())
@@ -2046,9 +2068,9 @@ fn list_project_local_verify_entries(lpm_root: &LpmRoot) -> VirtualVerifyListing
                     Ok(md) if md.is_dir() && !lpm_common::is_symlink_or_junction(&md) => {}
                     _ => {
                         issues.push(format!(
-                            "project-local link {} — referenced by ownership manifest but missing or invalid",
-                            sanitize_for_terminal(store_key),
-                        ));
+                                "project-local link {} — referenced by ownership manifest but missing or invalid",
+                                sanitize_for_terminal(store_key),
+                            ));
                     }
                 }
             }

@@ -434,17 +434,22 @@ fn check_omit_install_state(
     let resolution_mode_ok =
         crate::resolution_mode_config::lockfile_resolution_mode(current_resolution_mode)
             == state.resolution_mode.as_deref();
-    let current_strict_hoist = crate::linker_config::resolve_effective_strict_hoist_for_linker(
-        linker_mode,
-        None,
-        Some(pkg),
-        global,
-        project_dir,
-    );
+    let Ok(layout) =
+        crate::linker_config::ProjectLayout::resolve(linker_mode, Some(pkg), global, project_dir)
+    else {
+        return Some((false, omit_policy));
+    };
     let strict_hoist_ok = match state.strict_hoist {
-        Some(recorded) => recorded == current_strict_hoist,
+        Some(recorded) => recorded == layout.strict_hoist,
         None => linker_mode != lpm_linker::LinkerMode::Linked,
     };
+    let virtual_store_ok = match state.virtual_store.as_deref() {
+        Some(recorded) => recorded == layout.virtual_store.as_str(),
+        None => !layout.is_global(),
+    };
+    // A copied project still links to the packages that are the original's own.
+    let owns_packages = !layout.is_global()
+        || lpm_cli_install::unshared_packages::owns_linked_packages(project_dir);
     let store_version = lpm_store::StoreVersion::from_env();
     let target =
         lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir).target;
@@ -452,6 +457,8 @@ fn check_omit_install_state(
         let nm = project_dir.join("node_modules");
         let env_ok = resolution_mode_ok
             && strict_hoist_ok
+            && virtual_store_ok
+            && owns_packages
             && (state.linker.is_empty() || state.linker == linker_mode.as_str())
             && (state.store_version.is_empty() || state.store_version == store_version.to_string())
             && (state.platform.is_empty() || state.platform == current_platform_key());
@@ -1674,6 +1681,7 @@ pub(crate) fn verify_deps_sync_with_workspace(
     preloaded_workspace: Option<Option<PreloadedWorkspaceInfo<'_>>>,
     lpm_registry_url: Option<&str>,
 ) -> Result<VerifyDepsSyncOutcome, LpmError> {
+    lpm_cli_install::prune_registration::register_before_run(project_dir);
     match evaluate_freshness(
         command,
         project_dir,
@@ -1822,6 +1830,7 @@ pub(crate) async fn verify_deps_async(
     no_verify_deps: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
+    lpm_cli_install::prune_registration::register_before_run(project_dir);
     match evaluate_freshness(
         command,
         project_dir,

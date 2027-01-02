@@ -4135,6 +4135,11 @@ pub(crate) fn node_modules_entries_intact_with_shared_store_cache(
     let Ok(canon_store_root) = store_root.canonicalize() else {
         return false;
     };
+    if manifest.is_global_virtual_store()
+        && !lpm_common::modules_yaml::lpm_modules_yaml_names_store(nm, &canon_store_root)
+    {
+        return false;
+    }
     // Skip O(graph) store-key stats when the virtual store directory itself was
     // not modified after install-hash; removing a store key updates its mtime.
     let store_root_modified_since_hash = match (
@@ -4175,6 +4180,17 @@ pub(crate) fn node_modules_entries_intact_with_shared_store_cache(
         }) {
             return false;
         }
+    }
+    // A build script's package is replaced in place, so an entry can be there
+    // without its package.
+    if store_root_modified_since_hash
+        && manifest.is_global_virtual_store()
+        && !manifest.store_keys.iter().all(|key| {
+            lpm_linker::v2::store_key_package_dir(&store_root, key)
+                .is_none_or(|package| package.symlink_metadata().is_ok())
+        })
+    {
+        return false;
     }
     let mut canon_project_dir: Option<Option<std::path::PathBuf>> = None;
     let mut project_pkg_name: Option<Option<String>> = None;
@@ -5045,6 +5061,36 @@ fn verify_install_subdir_stamp(
     }
 }
 
+/// Whether a project that links into the global store still has the hidden
+/// fallback it was linked with. A workspace's is at the root, which other
+/// commands may have removed or taken over.
+fn global_fallback_in_place(
+    project_dir: &Path,
+    layout: crate::linker_config::ProjectLayout,
+) -> bool {
+    if layout.linker != lpm_linker::LinkerMode::Linked || layout.strict_hoist {
+        return true;
+    }
+    let holds_packages = lpm_linker::v2::ProjectOwnershipManifest::read_from(project_dir)
+        .is_some_and(|manifest| !manifest.store_keys.is_empty());
+    !holds_packages
+        || crate::linker_config::workspace_global_fallback_root(project_dir, layout)
+            .unwrap_or_else(|| lpm_linker::v2::project_virtual_store_root(project_dir))
+            .join(lpm_linker::v2::PROJECT_HIDDEN_NODE_MODULES)
+            .is_dir()
+}
+
+/// The folder of the global store that holds its link entries.
+pub(crate) fn global_links_root(
+    store_version: lpm_store::StoreVersion,
+) -> Option<std::path::PathBuf> {
+    let lpm_root = lpm_common::LpmRoot::from_env().ok()?;
+    Some(
+        lpm_store::v2::StoreV2Paths::from_lpm_root_for_version(&lpm_root, store_version)
+            .links_root(),
+    )
+}
+
 fn tracked_virtual_store_dir(
     project_dir: &Path,
     install_hash: &str,
@@ -5062,6 +5108,9 @@ fn tracked_virtual_store_dir(
     {
         if rel == "flat" {
             return None;
+        }
+        if rel == "global" {
+            return global_links_root(store_version).filter(|links| links.is_dir());
         }
         if rel.is_empty() || rel == "." {
             return local_store.is_dir().then_some(local_store);
@@ -5671,18 +5720,23 @@ fn strict_hoist_and_virtual_store_current(
         };
     }
     let global = lpm_cli_config::GlobalConfig::load();
-    let member_strict = crate::linker_config::resolve_effective_strict_hoist_for_linker_from_bytes(
+    let Ok(layout) = crate::linker_config::ProjectLayout::for_manifest(
         linker_mode,
-        crate::linker_config::current_strict_hoist_override(),
         manifest,
         &global,
         project_dir,
-    );
-    let expected_hoist = if member_strict { "strict" } else { "fallback" };
+    ) else {
+        return false;
+    };
+    let expected_hoist = if layout.strict_hoist {
+        "strict"
+    } else {
+        "fallback"
+    };
     if recorded_hoist != expected_hoist {
         return false;
     }
-    virtual_store_current_for_project_with_strict(install_hash, project_dir, member_strict, &global)
+    virtual_store_current_for_project_with_layout(install_hash, project_dir, layout, &global)
 }
 
 fn package_import_method_current_with_resolved(
@@ -5747,10 +5801,47 @@ fn current_virtual_store_signature_with_strict(
     (rel, store_id)
 }
 
-fn virtual_store_current_for_project_with_strict(
+fn current_virtual_store_signature_with_layout(
+    project_dir: &Path,
+    layout: crate::linker_config::ProjectLayout,
+    cfg: &lpm_cli_config::GlobalConfig,
+) -> Option<(String, Option<String>)> {
+    if layout.linker == lpm_linker::LinkerMode::Hoisted {
+        return Some((
+            "flat".to_string(),
+            lpm_linker::v2::read_hoisted_v2_generation_id(project_dir),
+        ));
+    }
+    if layout.is_global() {
+        let store_version = lpm_store::StoreVersion::from_env();
+        let lpm_root = lpm_common::LpmRoot::from_env().ok()?;
+        let links_root =
+            lpm_store::v2::StoreV2Paths::from_lpm_root_for_version(&lpm_root, store_version)
+                .links_root();
+        // Bundlers find the store through `.modules.yaml`, so a project without
+        // it isn't current, however recent its links are.
+        let id = (links_root
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+            && lpm_common::modules_yaml::lpm_modules_yaml_names_store(
+                &project_dir.join("node_modules"),
+                &links_root,
+            )
+            && global_fallback_in_place(project_dir, layout))
+        .then(|| store_version.to_string());
+        return Some(("global".to_string(), id));
+    }
+    Some(current_virtual_store_signature_with_strict(
+        project_dir,
+        layout.strict_hoist,
+        cfg,
+    ))
+}
+
+fn virtual_store_current_for_project_with_layout(
     install_hash: &str,
     project_dir: &Path,
-    member_strict: bool,
+    layout: crate::linker_config::ProjectLayout,
     cfg: &lpm_cli_config::GlobalConfig,
 ) -> bool {
     let Some(recorded) = install_hash
@@ -5762,20 +5853,29 @@ fn virtual_store_current_for_project_with_strict(
     let Some((recorded_rel, recorded_id)) = recorded.rsplit_once(':') else {
         return false;
     };
-    let (current_rel, current_id) =
-        current_virtual_store_signature_with_strict(project_dir, member_strict, cfg);
+    let Some((current_rel, current_id)) =
+        current_virtual_store_signature_with_layout(project_dir, layout, cfg)
+    else {
+        return false;
+    };
     if recorded_rel != current_rel {
         return false;
     }
     match current_id.as_deref() {
         Some(id) => recorded_id == id,
-        None => recorded_id == "none",
+        // Without an id, a tree that should link to the global store doesn't.
+        None => {
+            recorded_id == "none"
+                && (current_rel != "global"
+                    || project_dir.join("node_modules").symlink_metadata().is_err())
+        }
     }
 }
 
-/// Whether the recorded project-local virtual store location and generation ID
-/// in `install_hash` still match disk (catching deleted workspace root
-/// `node_modules` and member-first installs migrating to a shared root store).
+/// Whether the recorded virtual store location and generation ID in
+/// `install_hash` still match disk (catching deleted workspace root
+/// `node_modules`, member-first installs migrating to a shared root store,
+/// and `local` <-> `global` virtual store switches).
 pub(crate) fn virtual_store_current_for_project_with_config(
     install_hash: &str,
     project_dir: &Path,
@@ -5796,39 +5896,17 @@ pub(crate) fn virtual_store_current_for_project_with_config(
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     )
     .unwrap_or_default();
-    let member_strict = crate::linker_config::resolve_effective_strict_hoist_from_bytes(
-        crate::linker_config::current_strict_hoist_override(),
+    let linker = crate::linker_config::resolve_effective_linker_from_bytes(
+        crate::linker_config::current_linker_override(),
         &pkg_content,
         cfg,
         project_dir,
-    );
-    virtual_store_current_for_project_with_strict(install_hash, project_dir, member_strict, cfg)
-}
-
-fn current_virtual_store_signature(
-    project_dir: &Path,
-    linker_mode: lpm_linker::LinkerMode,
-) -> (String, Option<String>) {
-    if linker_mode == lpm_linker::LinkerMode::Hoisted {
-        return (
-            "flat".to_string(),
-            lpm_linker::v2::read_hoisted_v2_generation_id(project_dir),
-        );
-    }
-    let cfg = lpm_cli_config::GlobalConfig::load();
-    let pkg_content = lpm_common::read_text_file_capped(
-        &project_dir.join("package.json"),
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     )
-    .unwrap_or_default();
-    let member_strict = crate::linker_config::resolve_effective_strict_hoist_for_linker_from_bytes(
-        linker_mode,
-        crate::linker_config::current_strict_hoist_override(),
-        &pkg_content,
-        &cfg,
-        project_dir,
-    );
-    current_virtual_store_signature_with_strict(project_dir, member_strict, &cfg)
+    .unwrap_or(lpm_linker::LinkerMode::Linked);
+    crate::linker_config::ProjectLayout::for_manifest(linker, &pkg_content, cfg, project_dir)
+        .is_ok_and(|layout| {
+            virtual_store_current_for_project_with_layout(install_hash, project_dir, layout, cfg)
+        })
 }
 
 fn project_uses_other_virtual_store(project_dir: &Path, selected: lpm_store::StoreVersion) -> bool {
@@ -7969,18 +8047,17 @@ fn write_install_hash_with_metadata(
         content.push_str(configured_linker.as_str());
         content.push('\n');
     }
-    let strict_hoist_tag = if linker_mode == lpm_linker::LinkerMode::Hoisted {
-        "flat"
-    } else if crate::linker_config::resolve_effective_strict_hoist_for_linker_from_bytes(
+    let layout = crate::linker_config::ProjectLayout::for_manifest(
         linker_mode,
-        crate::linker_config::current_strict_hoist_override(),
         &manifest,
         &global_cfg,
         project_dir,
-    ) {
-        "strict"
-    } else {
-        "fallback"
+    )
+    .map_err(|err| std::io::Error::other(format!("failed to resolve the layout: {err}")))?;
+    let strict_hoist_tag = match (linker_mode, layout.strict_hoist) {
+        (lpm_linker::LinkerMode::Hoisted, _) => "flat",
+        (_, true) => "strict",
+        (_, false) => "fallback",
     };
     content.push_str("h:");
     content.push_str(strict_hoist_tag);
@@ -7996,7 +8073,9 @@ fn write_install_hash_with_metadata(
     content.push_str("im:");
     content.push_str(import_method.as_str());
     content.push('\n');
-    let (vs_rel, vs_id) = current_virtual_store_signature(project_dir, linker_mode);
+    let (vs_rel, vs_id) =
+        current_virtual_store_signature_with_layout(project_dir, layout, &global_cfg)
+            .ok_or_else(|| std::io::Error::other("failed to find the global store"))?;
     content.push_str("vs:");
     content.push_str(&vs_rel);
     content.push(':');
@@ -8475,6 +8554,8 @@ pub struct OmitInstallState {
     pub linker_override_base: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strict_hoist: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_store: Option<String>,
     #[serde(default)]
     pub store_version: String,
     #[serde(default)]
@@ -8541,15 +8622,13 @@ pub fn record_omit_install_state(
             .map(|configured| configured.as_str().to_string())
         })
         .flatten();
-    let strict_hoist = Some(
-        crate::linker_config::resolve_effective_strict_hoist_for_linker_from_bytes(
-            linker_mode,
-            crate::linker_config::current_strict_hoist_override(),
-            &pkg_content,
-            &global_cfg,
-            project_dir,
-        ),
-    );
+    let layout = crate::linker_config::ProjectLayout::for_manifest(
+        linker_mode,
+        &pkg_content,
+        &global_cfg,
+        project_dir,
+    )
+    .ok();
     let state = OmitInstallState {
         install_hash,
         omit_dev: omit_policy.dev,
@@ -8557,7 +8636,8 @@ pub fn record_omit_install_state(
         has_node_modules: project_dir.join("node_modules").is_dir(),
         linker: linker_mode.as_str().to_string(),
         linker_override_base,
-        strict_hoist,
+        strict_hoist: layout.map(|layout| layout.strict_hoist),
+        virtual_store: layout.map(|layout| layout.virtual_store.as_str().to_string()),
         store_version: store_version.to_string(),
         platform: current_platform_key(),
         resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode)
@@ -9585,6 +9665,7 @@ mod tests {
             root_entries,
             store_keys,
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         };
         manifest.write_atomic(dir.path()).unwrap();
 
@@ -11997,6 +12078,7 @@ mod tests {
             root_entries: ["semver".to_string()].into_iter().collect(),
             store_keys: ["semver@7.0.0+abc".to_string()].into_iter().collect(),
             bin_shims: Some(vec!["semver".to_string()]),
+            packages_owner: None,
         };
         manifest.write_atomic(root).unwrap();
 
@@ -12088,6 +12170,7 @@ mod tests {
             root_entries: ["a".to_string()].into_iter().collect(),
             store_keys: ["a@1.0.0".to_string()].into_iter().collect(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         };
         escaping_manifest.write_atomic(&root).unwrap();
         assert!(
@@ -12137,6 +12220,7 @@ mod tests {
                 .collect(),
             store_keys: ["local-lib@1.0.0+abc".to_string()].into_iter().collect(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         };
         manifest.write_atomic(&root).unwrap();
 
@@ -12181,6 +12265,7 @@ mod tests {
             .into_iter()
             .collect(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         };
         manifest.write_atomic(root).unwrap();
 
@@ -12419,6 +12504,7 @@ mod tests {
             root_entries,
             store_keys,
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(p)
         .unwrap();
@@ -12481,6 +12567,7 @@ mod tests {
             .into_iter()
             .collect(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(p)
         .unwrap();
@@ -12549,6 +12636,7 @@ mod tests {
             root_entries: ["ms".to_string()].into_iter().collect(),
             store_keys: ["ms@2.1.3+aaa".to_string()].into_iter().collect(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(p)
         .unwrap();
@@ -12969,6 +13057,7 @@ mod tests {
             root_entries: ["ms".to_string()].into_iter().collect(),
             store_keys: ["ms@2.1.3+aaa".to_string()].into_iter().collect(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(p)
         .unwrap();
@@ -13088,6 +13177,7 @@ mod tests {
             root_entries: ["@scope/cli".to_string()].into_iter().collect(),
             store_keys: ["@scope+cli@1.0.0+aaa".to_string()].into_iter().collect(),
             bin_shims: Some(vec!["my-cli".to_string()]),
+            packages_owner: None,
         };
         manifest.write_atomic(p).unwrap();
         write_install_hash(p, &hash, lpm_linker::LinkerMode::Linked).unwrap();
@@ -13441,6 +13531,7 @@ mod tests {
             root_entries: Default::default(),
             bin_shims: Default::default(),
             store_keys: Default::default(),
+            packages_owner: None,
         };
         manifest.write_atomic(p).unwrap();
 

@@ -656,7 +656,7 @@ fn prune_apply_removes_the_record_of_each_object_it_removes_and_records_left_wit
     std::fs::write(metadata_root.join("sha512-00.json"), b"{}").unwrap();
 
     lpm(&project)
-        .args(["cache", "prune", "--apply", "--project"])
+        .args(["cache", "prune", "--apply", "--max-age", "0d", "--project"])
         .arg(project.path())
         .assert()
         .success();
@@ -1143,14 +1143,14 @@ fn json_cache_prune_rejects_an_unreadable_max_age_while_parsing() {
     for (value, reason) in [
         ("7w", "invalid --max-age 7w (use '7d' or '24h')"),
         ("xd", "invalid number in --max-age xd"),
-        ("0h", "--max-age must be positive, got 0h"),
+        ("-1h", "--max-age must not be negative, got -1h"),
         (
             "9223372036854775807d",
             "--max-age 9223372036854775807d is too large to represent",
         ),
     ] {
         let output = lpm(&project)
-            .args(["--json", "cache", "prune", "--max-age", value])
+            .args(["--json", "cache", "prune", &format!("--max-age={value}")])
             .output()
             .unwrap();
 

@@ -99,6 +99,13 @@ pub(crate) enum LinkerCli {
     Hoisted,
 }
 
+/// Virtual store placement as accepted by the `--virtual-store` CLI flag.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum VirtualStoreCli {
+    Local,
+    Global,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum InstallOmitCli {
     Dev,
@@ -137,6 +144,15 @@ impl LinkerCli {
             Self::Linked => lpm_linker::LinkerMode::Linked,
             Self::Isolated => lpm_linker::LinkerMode::Isolated,
             Self::Hoisted => lpm_linker::LinkerMode::Hoisted,
+        }
+    }
+}
+
+impl VirtualStoreCli {
+    pub(crate) fn into_virtual_store_mode(self) -> lpm_linker::VirtualStoreMode {
+        match self {
+            Self::Local => lpm_linker::VirtualStoreMode::Local,
+            Self::Global => lpm_linker::VirtualStoreMode::Global,
         }
     }
 }

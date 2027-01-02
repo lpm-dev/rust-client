@@ -19,6 +19,32 @@ pub(crate) fn tmp_sibling(dir: &Path) -> PathBuf {
     dir.with_extension(format!("tmp.{suffix:016x}"))
 }
 
+/// An unused name beside `dir` that [`is_staging_dir_name`] recognizes.
+pub fn staging_sibling(dir: &Path) -> PathBuf {
+    tmp_sibling(dir)
+}
+
+/// Whether an install may run a script of the package in `dir`, by the rules
+/// [`super::ReusableObject::no_lifecycle_scripts`] is recorded with. A manifest
+/// that can't be judged counts as having one.
+pub fn package_dir_may_run_install_scripts(dir: &Path) -> bool {
+    let has_binding_gyp = match dir.join("binding.gyp").symlink_metadata() {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return true,
+    };
+    let manifest = match lpm_common::read_text_file_capped_nofollow(
+        &dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) {
+        Ok(manifest) => manifest,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => return has_binding_gyp,
+        Err(_) => return true,
+    };
+    !lpm_security::script_hash::manifest_text_is_scriptless(&manifest, has_binding_gyp)
+        .unwrap_or(false)
+}
+
 /// Whether `name` is a staging directory that [`tmp_sibling`] made: an
 /// entry an install is still writing, or one an interrupted install left.
 pub fn is_staging_dir_name(name: &std::ffi::OsStr) -> bool {

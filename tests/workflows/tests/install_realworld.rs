@@ -510,6 +510,145 @@ async fn install_realworld_nextjs_fixture_succeeds_through_verdaccio() {
     }
 }
 
+/// Install `project`, whose manifest selects the global virtual store, from
+/// the npm packages Verdaccio proxies.
+fn install_into_global_store(project: &TempProject) {
+    let output = lpm(project)
+        .env_remove("LPM_TOKEN")
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "global install failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn run_script(project: &TempProject, script: &str) -> Output {
+    lpm(project)
+        .env_remove("LPM_TOKEN")
+        .env("NEXT_TELEMETRY_DISABLED", "1")
+        .args(["run", script])
+        .output()
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "downloads Next.js; run with `cargo nextest run -P audit --run-ignored only`"]
+async fn install_realworld_next_turbopack_builds_from_the_global_virtual_store() {
+    if !npx_is_available() {
+        eprintln!("SKIP: `npx --version` failed (npx not on PATH?)");
+        return;
+    }
+    let registry = VerdaccioRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+            "name": "next-global-store",
+            "private": true,
+            "scripts": { "build": "next build" },
+            "lpm": { "virtualStore": "global" },
+            "dependencies": { "next": "16.5.3", "react": "19.3.1", "react-dom": "19.3.1" }
+        }"#,
+    );
+    project.write_file(
+        "next.config.mjs",
+        "export default { experimental: { turbopackDetectGlobalVirtualStore: true } };\n",
+    );
+    project.write_file(
+        "app/layout.jsx",
+        "export default function Layout({ children }) {\n  return <html><body>{children}</body></html>;\n}\n",
+    );
+    project.write_file(
+        "app/page.jsx",
+        "export default function Page() {\n  return <p>global store page</p>;\n}\n",
+    );
+    registry.write_project_npmrc(project.path());
+    install_into_global_store(&project);
+
+    let output = run_script(&project, "build");
+    assert!(
+        output.status.success(),
+        "next build must find the store through .modules.yaml.\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let page = project.read_file(".next/server/app/index.html");
+    assert!(page.contains("global store page"));
+}
+
+#[tokio::test]
+#[ignore = "downloads React Router and Vite; run with `cargo nextest run -P audit --run-ignored only`"]
+async fn install_realworld_vite_serves_react_router_entry_from_the_global_virtual_store() {
+    if !npx_is_available() {
+        eprintln!("SKIP: `npx --version` failed (npx not on PATH?)");
+        return;
+    }
+    let registry = VerdaccioRegistry::start().await;
+    let project = TempProject::empty(
+        r#"{
+            "name": "react-router-global-store",
+            "private": true,
+            "type": "module",
+            "scripts": { "probe": "node probe.mjs" },
+            "lpm": { "virtualStore": "global" },
+            "dependencies": {
+                "@react-router/dev": "8.5.5",
+                "@react-router/node": "8.5.5",
+                "isbot": "5.1.36",
+                "react": "19.3.1",
+                "react-dom": "19.3.1",
+                "react-router": "8.5.5",
+                "vite": "8.4.6"
+            }
+        }"#,
+    );
+    project.write_file(
+        "vite.config.mjs",
+        "import { reactRouter } from '@react-router/dev/vite';\nexport default { plugins: [reactRouter()] };\n",
+    );
+    project.write_file(
+        "app/routes.js",
+        "import { index } from '@react-router/dev/routes';\nexport default [index('home.jsx')];\n",
+    );
+    project.write_file(
+        "app/home.jsx",
+        "export default function Home() {\n  return <p>home</p>;\n}\n",
+    );
+    project.write_file(
+        "app/root.jsx",
+        "import { Outlet, Scripts } from 'react-router';\nexport default function Root() {\n  return <html><body><Outlet /><Scripts /></body></html>;\n}\n",
+    );
+    project.write_file(
+        "probe.mjs",
+        r#"import fs from "node:fs";
+import { createServer } from "vite";
+
+const entry = fs.realpathSync(
+  "node_modules/@react-router/dev/dist/config/defaults/entry.client.tsx",
+);
+const server = await createServer({ server: { port: 0, host: "127.0.0.1" }, logLevel: "silent" });
+await server.listen();
+const { port } = server.httpServer.address();
+const url = `/@fs/${entry.replaceAll("\\", "/").replace(/^\//, "")}`;
+const response = await fetch(`http://127.0.0.1:${port}${encodeURI(url)}`);
+console.log(`entry status ${response.status}`);
+await server.close();
+process.exit(0);
+"#,
+    );
+    registry.write_project_npmrc(project.path());
+    install_into_global_store(&project);
+
+    let output = run_script(&project, "probe");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("entry status 200"),
+        "Vite must allow files in the store .modules.yaml names.\nstdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn npx_is_available() -> bool {
     std::process::Command::new("npx")
         .arg("--version")

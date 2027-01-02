@@ -126,12 +126,12 @@ pub fn is_up_to_date(
         false,
     )
     .map_err(LpmError::Config)?;
-    crate::linker_config::validate_linker_strict_hoist_combination(
-        linker,
-        crate::linker_config::current_strict_hoist_override(),
-        Some(&package),
-    )
-    .map_err(LpmError::Config)?;
+    crate::linker_config::DeclaredLayout::of(Some(&package))
+        .validate(linker)
+        .map_err(LpmError::Config)?;
+    let layout =
+        crate::linker_config::ProjectLayout::of_root(linker, Some(&package), &global, project_dir)
+            .map_err(LpmError::Config)?;
     let integrity = lpm_cli_config::resolve_object_integrity_policy(&global)?;
     let package_import_method = crate::linker_config::resolve_effective_package_import_method(
         project_dir,
@@ -567,6 +567,10 @@ pub fn is_up_to_date(
     }
     crate::install_state::cleanup_stale_self_link_on_up_to_date(project_dir, &package);
     suppression_warnings.flush(json_output);
+    if layout.is_global() && crate::prune_registration::register_before_use(project_dir)? {
+        crate::prune_registration::wait_for_running_prune()?;
+        return is_up_to_date(project_dir, package_json, mode);
+    }
     Ok(true)
 }
 
@@ -1098,13 +1102,42 @@ fn check_watched_subdirs(
     }
 }
 
+/// The folder whose change means that packages of a target may be gone.
+fn watched_store_stamp(
+    node_modules: &Path,
+    virtual_store: lpm_linker::VirtualStoreMode,
+) -> Option<NodeModulesDirStamp> {
+    match virtual_store {
+        lpm_linker::VirtualStoreMode::Local => {
+            NodeModulesDirStamp::from_dir(&node_modules.join(".lpm"))
+        }
+        lpm_linker::VirtualStoreMode::Global => {
+            crate::install_state::global_links_root(lpm_store::StoreVersion::from_env())
+                .and_then(|links| NodeModulesDirStamp::from_dir(&links))
+        }
+    }
+}
+
+/// Whether global-store targets share a hidden fallback at the workspace root.
+fn has_shared_global_fallback(workspace_root: &Path) -> bool {
+    lpm_linker::v2::workspace_global_fallback_store(workspace_root)
+        .join(lpm_linker::v2::PROJECT_HIDDEN_NODE_MODULES)
+        .is_dir()
+}
+
 fn verify_workspace_shared_store_intact(
     workspace_root: &Path,
     targets: &[WorkspaceSyncNoopTarget],
 ) -> bool {
-    let shared_store_canon = lpm_linker::v2::project_virtual_store_root(workspace_root)
-        .canonicalize()
-        .ok();
+    let shared_store_canon = if targets
+        .iter()
+        .any(|target| target.virtual_store == lpm_linker::VirtualStoreMode::Global)
+    {
+        crate::install_state::global_links_root(lpm_store::StoreVersion::from_env())
+    } else {
+        Some(lpm_linker::v2::project_virtual_store_root(workspace_root))
+    }
+    .and_then(|store| store.canonicalize().ok());
     let mut verified_shared_keys = std::collections::HashSet::new();
     for target in targets {
         if !target.has_node_modules {
@@ -1163,10 +1196,17 @@ pub struct WorkspaceSyncNoopTarget {
     linker: String,
     #[serde(default)]
     strict_hoist: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "lpm_linker::VirtualStoreMode::is_default"
+    )]
+    virtual_store: lpm_linker::VirtualStoreMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declared_linker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declared_strict_hoist: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    declared_virtual_store: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     react_native_auto_hoisted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1183,6 +1223,51 @@ pub struct WorkspaceSyncNoopTarget {
     package_import_method: Option<String>,
 }
 
+impl WorkspaceSyncNoopTarget {
+    /// Whether the layout the target was linked with is the one `linker` gives
+    /// it now, in a workspace whose root manifest is `root`.
+    fn is_linked_as_configured(
+        &self,
+        linker: lpm_linker::LinkerMode,
+        root: &lpm_workspace::PackageJson,
+        global: &lpm_cli_config::GlobalConfig,
+        workspace_root: &Path,
+    ) -> bool {
+        let is_root = self.rel_path == ".";
+        let target_dir = if is_root {
+            workspace_root.to_path_buf()
+        } else {
+            workspace_root.join(&self.rel_path)
+        };
+        let declared = crate::linker_config::DeclaredLayout {
+            linker: self.declared_linker.as_deref(),
+            strict_hoist: self.declared_strict_hoist,
+            virtual_store: self.declared_virtual_store.as_deref(),
+        };
+        if declared.validate(linker).is_err() {
+            return false;
+        }
+        crate::linker_config::ProjectLayout::from_declared(
+            linker,
+            declared,
+            crate::linker_config::DeclaredLayout::inherited(root, is_root),
+            global,
+            &target_dir,
+        )
+        .is_ok_and(|layout| {
+            layout.linker.as_str() == self.linker
+                && layout.strict_hoist == self.strict_hoist
+                && layout.virtual_store == self.virtual_store
+        })
+    }
+
+    /// Whether the target is checked on its own when its store changes. The
+    /// root's store and the global one are checked once for all targets.
+    fn has_own_store(&self) -> bool {
+        self.rel_path != "." && self.virtual_store == lpm_linker::VirtualStoreMode::Local
+    }
+}
+
 /// Layout-aware O(1) store/layout identity reader for a project or workspace
 /// member directory. Supports flat `--linker=hoisted` (`node_modules/.lpm-hoisted-id`
 /// bound with `.lpm/hoisted-v2.json`), virtual-store (`node_modules/.lpm/.store-id`),
@@ -1194,8 +1279,31 @@ fn read_project_layout_store_id(dir: &Path) -> Option<String> {
     {
         return lpm_linker::v2::read_hoisted_v2_generation_id(dir).map(|id| format!("flat:{id}"));
     }
+    if lpm_common::modules_yaml::read_lpm_modules_yaml(&dir.join("node_modules")).is_some()
+        && let Some(manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(dir)
+        && manifest.is_global_virtual_store()
+    {
+        return manifest
+            .resolve_virtual_store_root(dir)
+            .filter(|store| {
+                lpm_common::modules_yaml::lpm_modules_yaml_names_store(
+                    &dir.join("node_modules"),
+                    store,
+                )
+            })
+            .and(manifest.virtual_store_rel);
+    }
     lpm_linker::v2::read_virtual_store_id(&lpm_linker::v2::project_virtual_store_root(dir))
         .map(|id| format!("vs:{id}"))
+}
+
+/// Whether a member links into the global store while the workspace root lacks
+/// the `.modules.yaml` that tells Vite where that store is.
+fn workspace_root_lacks_modules_yaml(workspace_root: &Path, member_store_id: Option<&str>) -> bool {
+    member_store_id
+        .is_some_and(|id| lpm_linker::v2::parse_global_virtual_store_rel_tag(id).is_some())
+        && lpm_common::modules_yaml::read_lpm_modules_yaml(&workspace_root.join("node_modules"))
+            .is_none()
 }
 
 fn resolve_target_linker_from_declared(
@@ -1238,60 +1346,40 @@ fn workspace_targets_linker_matches(
     let Ok(env_linker) = crate::linker_config::read_linker_env() else {
         return false;
     };
+    let Ok(env_virtual_store) = crate::linker_config::read_virtual_store_env() else {
+        return false;
+    };
     let cli_strict = crate::linker_config::current_strict_hoist_override();
+    let cli_virtual_store = crate::linker_config::current_virtual_store_override();
     let effective_linker_override = cli_linker.or(env_linker);
-    let has_mixed_targets = state
-        .targets
-        .iter()
-        .any(|t| t.linker != state.linker || t.strict_hoist != state.strict_hoist);
+    let has_mixed_targets = state.targets.iter().any(|t| {
+        t.linker != state.linker
+            || t.strict_hoist != state.strict_hoist
+            || t.virtual_store != state.virtual_store
+    });
     if !state.linker_override_active
         && effective_linker_override.is_none()
         && cli_strict.is_none()
+        && cli_virtual_store.is_none()
+        && env_virtual_store.is_none()
         && !has_mixed_targets
     {
         return true;
     }
-    let root_declared_linker = root_package.lpm.as_ref().and_then(|l| l.linker.as_deref());
-    let root_declared_strict = root_package.lpm.as_ref().and_then(|l| l.strict_hoist);
+    let root = crate::linker_config::DeclaredLayout::of(Some(root_package));
     for target in &state.targets {
         let is_root = target.rel_path == ".";
         let Some(target_linker) = resolve_target_linker_from_declared(
             cli_linker,
             env_linker,
             target.declared_linker.as_deref(),
-            (!is_root).then_some(root_declared_linker).flatten(),
+            (!is_root).then_some(root.linker).flatten(),
             global,
             target.react_native_auto_hoisted,
         ) else {
             return false;
         };
-        if crate::linker_config::validate_linker_strict_hoist_combination_from_declared(
-            target_linker,
-            cli_strict,
-            target.declared_linker.as_deref(),
-            target.declared_strict_hoist,
-        )
-        .is_err()
-        {
-            return false;
-        }
-        if target_linker.as_str() != target.linker {
-            return false;
-        }
-        let target_dir = if is_root {
-            workspace_root.to_path_buf()
-        } else {
-            workspace_root.join(&target.rel_path)
-        };
-        let target_strict = crate::linker_config::resolve_effective_strict_hoist_from_declared(
-            target_linker,
-            cli_strict,
-            target.declared_strict_hoist,
-            (!is_root).then_some(root_declared_strict).flatten(),
-            global,
-            &target_dir,
-        );
-        if target_strict != target.strict_hoist {
+        if !target.is_linked_as_configured(target_linker, root_package, global, workspace_root) {
             return false;
         }
     }
@@ -1304,37 +1392,11 @@ fn workspace_targets_strict_hoist_matches_recorded_linkers(
     global: &lpm_cli_config::GlobalConfig,
     state: &WorkspaceSyncNoopState,
 ) -> bool {
-    let cli_strict = crate::linker_config::current_strict_hoist_override();
-    let root_declared_strict = root_package.lpm.as_ref().and_then(|l| l.strict_hoist);
     for target in &state.targets {
         let Ok(target_linker) = lpm_linker::LinkerMode::parse_str(&target.linker) else {
             return false;
         };
-        if crate::linker_config::validate_linker_strict_hoist_combination_from_declared(
-            target_linker,
-            cli_strict,
-            target.declared_linker.as_deref(),
-            target.declared_strict_hoist,
-        )
-        .is_err()
-        {
-            return false;
-        }
-        let is_root = target.rel_path == ".";
-        let target_dir = if is_root {
-            workspace_root.to_path_buf()
-        } else {
-            workspace_root.join(&target.rel_path)
-        };
-        let target_strict = crate::linker_config::resolve_effective_strict_hoist_from_declared(
-            target_linker,
-            cli_strict,
-            target.declared_strict_hoist,
-            (!is_root).then_some(root_declared_strict).flatten(),
-            global,
-            &target_dir,
-        );
-        if target_strict != target.strict_hoist {
+        if !target.is_linked_as_configured(target_linker, root_package, global, workspace_root) {
             return false;
         }
     }
@@ -1394,9 +1456,17 @@ struct WorkspaceSyncNoopState {
     graph_key_schema: String,
     install_script_rules: String,
     workspace_link_layout: String,
+    /// [`has_shared_global_fallback`] of the workspace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_shared_global_fallback: bool,
     linker: String,
     #[serde(default)]
     strict_hoist: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "lpm_linker::VirtualStoreMode::is_default"
+    )]
+    virtual_store: lpm_linker::VirtualStoreMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     virtual_store_id: Option<String>,
     integrity: String,
@@ -1447,6 +1517,10 @@ struct WorkspaceSyncNoopState {
     absent_scan_roots: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     skipped_member_symlinks: Vec<lpm_workspace::SkippedMemberSymlink>,
+    /// The manifests that make workspaces of folders inside this one, whose
+    /// settings their members inherit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    nested_roots: Vec<NestedRootStamp>,
     targets: Vec<WorkspaceSyncNoopTarget>,
 }
 
@@ -1501,6 +1575,27 @@ pub enum WorkspaceFastFreshness {
         workspace: Option<std::sync::Arc<lpm_workspace::Workspace>>,
     },
     Unavailable,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct NestedRootStamp {
+    path: std::path::PathBuf,
+    package_json: Option<FileStamp>,
+    pnpm_workspace: Option<FileStamp>,
+}
+
+impl NestedRootStamp {
+    fn of(root: &Path) -> Option<Self> {
+        Some(Self {
+            path: root.to_path_buf(),
+            package_json: FileStamp::from_optional_path(&root.join("package.json"))?,
+            pnpm_workspace: FileStamp::from_optional_path(&root.join("pnpm-workspace.yaml"))?,
+        })
+    }
+
+    fn is_current(&self) -> bool {
+        Self::of(&self.path).as_ref() == Some(self)
+    }
 }
 
 fn skipped_member_symlinks_unchanged(
@@ -1760,13 +1855,14 @@ fn check_workspace_fresh_fast_inner(
         Some(root_package),
         global,
     );
-    let strict_hoist = crate::linker_config::resolve_effective_strict_hoist_for_linker(
+    let Ok(layout) = crate::linker_config::ProjectLayout::of_root(
         linker,
-        crate::linker_config::current_strict_hoist_override(),
         Some(root_package),
         global,
         workspace_root,
-    );
+    ) else {
+        return WorkspaceFastFreshness::Stale;
+    };
     let one_run_linker_override_matches = cli_linker.is_none()
         && crate::linker_config::read_linker_env()
             .ok()
@@ -1777,25 +1873,26 @@ fn check_workspace_fresh_fast_inner(
         lpm_linker::LinkerMode::parse_str(&state.linker)
             .ok()
             .is_some_and(|recorded_linker| {
-                let recorded_root_strict =
-                    crate::linker_config::resolve_effective_strict_hoist_for_linker(
-                        recorded_linker,
-                        crate::linker_config::current_strict_hoist_override(),
-                        Some(root_package),
-                        global,
-                        workspace_root,
-                    );
-                recorded_root_strict == state.strict_hoist
-                    && workspace_targets_strict_hoist_matches_recorded_linkers(
-                        workspace_root,
-                        root_package,
-                        global,
-                        &state,
-                    )
+                crate::linker_config::ProjectLayout::of_root(
+                    recorded_linker,
+                    Some(root_package),
+                    global,
+                    workspace_root,
+                )
+                .is_ok_and(|layout| {
+                    layout.strict_hoist == state.strict_hoist
+                        && layout.virtual_store == state.virtual_store
+                }) && workspace_targets_strict_hoist_matches_recorded_linkers(
+                    workspace_root,
+                    root_package,
+                    global,
+                    &state,
+                )
             })
     } else {
         linker.as_str() == state.linker
-            && strict_hoist == state.strict_hoist
+            && layout.strict_hoist == state.strict_hoist
+            && layout.virtual_store == state.virtual_store
             && workspace_targets_linker_matches(
                 workspace_root,
                 root_package,
@@ -1908,7 +2005,9 @@ fn check_workspace_fresh_fast_inner(
             }
         }
     }
-    if !skipped_member_symlinks_unchanged(workspace_root, &state.skipped_member_symlinks) {
+    if !skipped_member_symlinks_unchanged(workspace_root, &state.skipped_member_symlinks)
+        || !state.nested_roots.iter().all(NestedRootStamp::is_current)
+    {
         return WorkspaceFastFreshness::Stale;
     }
 
@@ -1983,7 +2082,7 @@ fn check_workspace_fresh_fast_inner(
                 }
                 let (store_changed, store_same_tick) =
                     if let Some(rec_store) = target.local_store_dir_stamp {
-                        let cur_store = NodeModulesDirStamp::from_dir(&target_nm.join(".lpm"));
+                        let cur_store = watched_store_stamp(&target_nm, target.virtual_store);
                         (
                             cur_store != Some(rec_store),
                             cur_store.is_some_and(|cur| !cur.is_strictly_older_than(state_stamp)),
@@ -2002,14 +2101,14 @@ fn check_workspace_fresh_fast_inner(
                     || manifest_metadata_drifted
                     || subdirs_check.changed
                     || subdirs_check.same_tick
-                    || ((store_changed || store_same_tick) && target.rel_path != "."))
+                    || ((store_changed || store_same_tick) && target.has_own_store()))
                     && !crate::install_state::node_modules_entries_intact_after_cache_write(
                         &dir_buf, &target_nm, None,
                     )
                 {
                     return None;
                 }
-                if (store_changed || store_same_tick) && target.rel_path == "." {
+                if (store_changed || store_same_tick) && !target.has_own_store() {
                     root_store_changed = true;
                 }
             } else {
@@ -2023,7 +2122,11 @@ fn check_workspace_fresh_fast_inner(
 
             if target.rel_path != "."
                 && target.local_virtual_store_id.is_some()
-                && read_project_layout_store_id(&dir_buf) != target.local_virtual_store_id
+                && (read_project_layout_store_id(&dir_buf) != target.local_virtual_store_id
+                    || workspace_root_lacks_modules_yaml(
+                        workspace_root,
+                        target.local_virtual_store_id.as_deref(),
+                    ))
             {
                 return None;
             }
@@ -2111,7 +2214,10 @@ fn check_workspace_fresh_fast_inner(
             changed_target_stamps.push((rel_path, pkg_stamp));
         }
     }
-    if root_store_changed && !verify_workspace_shared_store_intact(workspace_root, &state.targets) {
+    if (state.has_shared_global_fallback && !has_shared_global_fallback(workspace_root))
+        || (root_store_changed
+            && !verify_workspace_shared_store_intact(workspace_root, &state.targets))
+    {
         return WorkspaceFastFreshness::Stale;
     }
     // Uniform workspaces with unchanged `package.json` / `lpm.json` / `.nvmrc`
@@ -3006,6 +3112,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             .collect();
 
         let mut targets = Vec::with_capacity(target_inputs.len());
+        let mut nested_roots: Vec<NestedRootStamp> = Vec::new();
         for input in target_inputs {
             let is_root = input.path == root;
             let pkg_path = input.path.join("package.json");
@@ -3162,29 +3269,49 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                     true,
                 )
                 .map_err(|e| format!("target linker {}: {e}", input.path.display()))?;
-            let declared_linker = current_pkg.lpm.as_ref().and_then(|l| l.linker.clone());
-            let declared_strict_hoist = current_pkg.lpm.as_ref().and_then(|l| l.strict_hoist);
-            let root_declared_strict = watch_snapshot
-                .root_package
-                .lpm
-                .as_ref()
-                .and_then(|l| l.strict_hoist);
-            let target_strict_hoist =
-                crate::linker_config::resolve_effective_strict_hoist_from_declared(
-                    target_linker,
-                    crate::linker_config::current_strict_hoist_override(),
-                    declared_strict_hoist,
-                    (!is_root).then_some(root_declared_strict).flatten(),
-                    &global,
-                    input.path,
-                );
+            let mut declared = crate::linker_config::DeclaredLayout::of(Some(current_pkg));
+            let inherited = crate::linker_config::DeclaredLayout::inherited(
+                &watch_snapshot.root_package,
+                is_root,
+            );
+            let nested = (!is_root)
+                .then(|| crate::linker_config::nested_workspace_root(root, input.path))
+                .flatten();
+            if let Some((nested_root, package)) = nested.as_ref() {
+                let nested = crate::linker_config::DeclaredLayout::of(Some(package));
+                if inherited.strict_hoist.is_none() {
+                    declared.strict_hoist = declared.strict_hoist.or(nested.strict_hoist);
+                }
+                if inherited.virtual_store.is_none() {
+                    declared.virtual_store = declared.virtual_store.or(nested.virtual_store);
+                }
+                if !nested_roots
+                    .iter()
+                    .any(|known: &NestedRootStamp| known.path == *nested_root)
+                {
+                    nested_roots.push(NestedRootStamp::of(nested_root).ok_or_else(|| {
+                        format!("nested workspace {} can't be read", nested_root.display())
+                    })?);
+                }
+            }
+            let declared_linker = declared.linker.map(str::to_string);
+            let declared_strict_hoist = declared.strict_hoist;
+            let declared_virtual_store = declared.virtual_store.map(str::to_string);
+            let target_layout = crate::linker_config::ProjectLayout::from_declared(
+                target_linker,
+                declared,
+                inherited,
+                &global,
+                input.path,
+            )
+            .map_err(|e| format!("target layout {}: {e}", input.path.display()))?;
             let target_nm = input.path.join("node_modules");
             let has_node_modules = target_nm.is_dir();
             let nm_dir_stamp = has_node_modules
                 .then(|| NodeModulesDirStamp::from_dir(&target_nm))
                 .flatten();
             let local_store_dir_stamp = has_node_modules
-                .then(|| NodeModulesDirStamp::from_dir(&target_nm.join(".lpm")))
+                .then(|| watched_store_stamp(&target_nm, target_layout.virtual_store))
                 .flatten();
             let manifest_stamp = has_node_modules
                 .then(|| capture_target_manifest_stamp(input.path, target_linker))
@@ -3229,9 +3356,11 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 manifest_name_absent: current_pkg.name.as_deref().is_none_or(str::is_empty),
                 local_virtual_store_id,
                 linker: target_linker.as_str().to_string(),
-                strict_hoist: target_strict_hoist,
+                strict_hoist: target_layout.strict_hoist,
+                virtual_store: target_layout.virtual_store,
                 declared_linker,
                 declared_strict_hoist,
+                declared_virtual_store,
                 react_native_auto_hoisted:
                     crate::linker_config::package_auto_hoists_for_react_native(
                         current_pkg,
@@ -3247,13 +3376,13 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         }
 
         let canonical = canonical_root(root);
-        let strict_hoist = crate::linker_config::resolve_effective_strict_hoist_for_linker(
+        let layout = crate::linker_config::ProjectLayout::of_root(
             linker,
-            crate::linker_config::current_strict_hoist_override(),
             Some(&watch_snapshot.root_package),
             &global,
             root,
-        );
+        )
+        .map_err(|e| format!("root layout {}: {e}", root.display()))?;
         let virtual_store_id = read_project_layout_store_id(root);
         let explicit_cli_linker = options
             .linker_override
@@ -3263,7 +3392,12 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 .ok()
                 .flatten()
                 .is_some()
-            || crate::linker_config::current_strict_hoist_override().is_some();
+            || crate::linker_config::current_strict_hoist_override().is_some()
+            || crate::linker_config::current_virtual_store_override().is_some()
+            || crate::linker_config::read_virtual_store_env()
+                .ok()
+                .flatten()
+                .is_some();
         let linker_override_base = explicit_cli_linker.and_then(|_| {
             let (root_persistent, _) =
                 crate::linker_config::resolve_persistent_linker_with_source_and_workspace_root(
@@ -3296,6 +3430,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         Ok(WorkspaceSyncNoopState {
             schema: WORKSPACE_SYNC_NOOP_SCHEMA,
             unshared_packages: WorkspaceRecord::of(&canonical, workspace),
+            has_shared_global_fallback: has_shared_global_fallback(&canonical),
             root: canonical,
             lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
             bin_shim_format: lpm_linker::BIN_SHIM_FORMAT.to_string(),
@@ -3303,7 +3438,8 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             install_script_rules: lpm_security::INSTALL_SCRIPT_RULES.to_string(),
             workspace_link_layout: crate::install_state::WORKSPACE_LINK_LAYOUT.to_string(),
             linker: linker.as_str().to_string(),
-            strict_hoist,
+            strict_hoist: layout.strict_hoist,
+            virtual_store: layout.virtual_store,
             virtual_store_id,
             integrity: integrity.as_str().to_string(),
             package_import_method: Some(package_import_method.as_str().to_string()),
@@ -3337,6 +3473,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             glob_parent_dirs,
             absent_scan_roots,
             skipped_member_symlinks: workspace.skipped_member_symlinks.clone(),
+            nested_roots,
             targets,
         })
     })();
@@ -3444,7 +3581,9 @@ pub fn try_workspace_up_to_date(
             return Ok(None);
         }
     }
-    if !skipped_member_symlinks_unchanged(workspace_root, &state.skipped_member_symlinks) {
+    if !skipped_member_symlinks_unchanged(workspace_root, &state.skipped_member_symlinks)
+        || !state.nested_roots.iter().all(NestedRootStamp::is_current)
+    {
         return Ok(None);
     }
 
@@ -3511,7 +3650,11 @@ pub fn try_workspace_up_to_date(
             || target_dir.join("Package.swift").exists()
             || (target.rel_path != "."
                 && target.local_virtual_store_id.is_some()
-                && read_project_layout_store_id(&target_dir) != target.local_virtual_store_id)
+                && (read_project_layout_store_id(&target_dir) != target.local_virtual_store_id
+                    || workspace_root_lacks_modules_yaml(
+                        workspace_root,
+                        target.local_virtual_store_id.as_deref(),
+                    )))
             || (target.unbuilt_member_bins
                 && !lpm_linker::v2::workspace_member_bins_ready(&target_dir))
         {
@@ -3558,7 +3701,7 @@ pub fn try_workspace_up_to_date(
             }
             let (cur_store_stamp, store_changed, store_same_tick) =
                 if let Some(rec_store) = target.local_store_dir_stamp {
-                    let cur = NodeModulesDirStamp::from_dir(&target_nm.join(".lpm"));
+                    let cur = watched_store_stamp(&target_nm, target.virtual_store);
                     (
                         cur,
                         cur != Some(rec_store),
@@ -3591,19 +3734,19 @@ pub fn try_workspace_up_to_date(
                 || manifest_metadata_drifted
                 || subdirs_check.changed
                 || subdirs_check.same_tick
-                || ((store_changed || store_same_tick) && target.rel_path != ".");
+                || ((store_changed || store_same_tick) && target.has_own_store());
             let needs_target_refresh = stamps_not_future
                 && (nm_changed
                     || manifest_metadata_drifted
-                    || (store_changed && target.rel_path != ".")
+                    || (store_changed && target.has_own_store())
                     || subdirs_check.changed
                     || ((nm_same_tick
                         || subdirs_check.same_tick
-                        || (store_same_tick && target.rel_path != "."))
+                        || (store_same_tick && target.has_own_store()))
                         && wall_past_state));
             let pre_check_subdirs = (needs_target_refresh
                 || ((store_changed || store_same_tick)
-                    && target.rel_path == "."
+                    && !target.has_own_store()
                     && stamps_not_future))
                 .then(|| {
                     capture_target_watched_subdirs(
@@ -3637,7 +3780,7 @@ pub fn try_workspace_up_to_date(
                     });
                 }
             }
-            if (store_changed || store_same_tick) && target.rel_path == "." {
+            if (store_changed || store_same_tick) && !target.has_own_store() {
                 root_store_changed = true;
                 let should_refresh_root =
                     stamps_not_future && (store_changed || (store_same_tick && wall_past_state));
@@ -3698,7 +3841,10 @@ pub fn try_workspace_up_to_date(
             }
         }
     }
-    if root_store_changed && !verify_workspace_shared_store_intact(workspace_root, &state.targets) {
+    if (state.has_shared_global_fallback && !has_shared_global_fallback(workspace_root))
+        || (root_store_changed
+            && !verify_workspace_shared_store_intact(workspace_root, &state.targets))
+    {
         return Ok(None);
     }
 
@@ -3821,10 +3967,14 @@ pub fn try_workspace_up_to_date(
         true,
     )
     .map_err(LpmError::Config)?;
-    crate::linker_config::validate_linker_strict_hoist_combination(
+    crate::linker_config::DeclaredLayout::of(Some(&package))
+        .validate(linker)
+        .map_err(LpmError::Config)?;
+    let layout = crate::linker_config::ProjectLayout::of_root(
         linker,
-        crate::linker_config::current_strict_hoist_override(),
         Some(&package),
+        &global,
+        workspace_root,
     )
     .map_err(LpmError::Config)?;
     let integrity = lpm_cli_config::resolve_object_integrity_policy(&global)?;
@@ -3845,16 +3995,10 @@ pub fn try_workspace_up_to_date(
         Some(&package),
         &global,
     );
-    let strict_hoist = crate::linker_config::resolve_effective_strict_hoist_for_linker(
-        linker,
-        crate::linker_config::current_strict_hoist_override(),
-        Some(&package),
-        &global,
-        workspace_root,
-    );
     let current_virtual_store_id = read_project_layout_store_id(workspace_root);
     if linker.as_str() != state.linker
-        || strict_hoist != state.strict_hoist
+        || layout.strict_hoist != state.strict_hoist
+        || layout.virtual_store != state.virtual_store
         || current_virtual_store_id != state.virtual_store_id
         || integrity.as_str() != state.integrity
         || package_import_method.as_str() != recorded_import_method
@@ -4066,6 +4210,24 @@ pub fn try_workspace_up_to_date(
         }
     }
 
+    if state
+        .targets
+        .iter()
+        .any(|target| target.virtual_store == lpm_linker::VirtualStoreMode::Global)
+    {
+        let importers: Vec<std::path::PathBuf> = state
+            .targets
+            .iter()
+            .map(|target| match target.rel_path.as_str() {
+                "." => workspace_root.to_path_buf(),
+                member => workspace_root.join(member),
+            })
+            .collect();
+        if crate::prune_registration::register_importers_before_use(&importers)? {
+            crate::prune_registration::wait_for_running_prune()?;
+            return try_workspace_up_to_date(workspace_root, pkg_content_opt, mode);
+        }
+    }
     if root_lifecycle.has_scripts() {
         let Some(runtime_hint) = crate::commands::run::try_prepare_root_lifecycle_runtime_sync(
             workspace_root,
@@ -6862,8 +7024,10 @@ mod tests {
                 graph_key_schema: lpm_store::v2::GraphKey::SCHEMA_VERSION.to_string(),
                 install_script_rules: lpm_security::INSTALL_SCRIPT_RULES.to_string(),
                 workspace_link_layout: crate::install_state::WORKSPACE_LINK_LAYOUT.to_string(),
+                has_shared_global_fallback: false,
                 linker: "linked".to_string(),
                 strict_hoist: false,
+                virtual_store: lpm_linker::VirtualStoreMode::Local,
                 virtual_store_id: None,
                 integrity: "source".to_string(),
                 package_import_method: Some("auto".to_string()),
@@ -6897,6 +7061,7 @@ mod tests {
                 glob_parent_dirs: Vec::new(),
                 absent_scan_roots: Vec::new(),
                 skipped_member_symlinks: Vec::new(),
+                nested_roots: Vec::new(),
                 targets: vec![
                     super::WorkspaceSyncNoopTarget {
                         name: "ws-root".to_string(),
@@ -6916,8 +7081,10 @@ mod tests {
                         local_virtual_store_id: None,
                         linker: "linked".to_string(),
                         strict_hoist: false,
+                        virtual_store: lpm_linker::VirtualStoreMode::Local,
                         declared_linker: None,
                         declared_strict_hoist: None,
+                        declared_virtual_store: None,
                         react_native_auto_hoisted: false,
                         nm_dir_stamp: None,
                         local_store_dir_stamp: None,
@@ -6944,8 +7111,10 @@ mod tests {
                         local_virtual_store_id: None,
                         linker: member_linker.to_string(),
                         strict_hoist: member_strict,
+                        virtual_store: lpm_linker::VirtualStoreMode::Local,
                         declared_linker: declared_linker.map(str::to_string),
                         declared_strict_hoist: declared_strict,
+                        declared_virtual_store: None,
                         react_native_auto_hoisted: false,
                         nm_dir_stamp: None,
                         local_store_dir_stamp: None,
@@ -7021,8 +7190,10 @@ mod tests {
             graph_key_schema: lpm_store::v2::GraphKey::SCHEMA_VERSION.to_string(),
             install_script_rules: lpm_security::INSTALL_SCRIPT_RULES.to_string(),
             workspace_link_layout: crate::install_state::WORKSPACE_LINK_LAYOUT.to_string(),
+            has_shared_global_fallback: false,
             linker: "linked".to_string(),
             strict_hoist: false,
+            virtual_store: lpm_linker::VirtualStoreMode::Local,
             virtual_store_id: None,
             integrity: "source".to_string(),
             package_import_method: Some("auto".to_string()),
@@ -7056,6 +7227,7 @@ mod tests {
             glob_parent_dirs: Vec::new(),
             absent_scan_roots: Vec::new(),
             skipped_member_symlinks: Vec::new(),
+            nested_roots: Vec::new(),
             targets: vec![super::WorkspaceSyncNoopTarget {
                 name: "ws-root".to_string(),
                 rel_path: ".".to_string(),
@@ -7074,8 +7246,10 @@ mod tests {
                 local_virtual_store_id: None,
                 linker: "linked".to_string(),
                 strict_hoist: false,
+                virtual_store: lpm_linker::VirtualStoreMode::Local,
                 declared_linker: None,
                 declared_strict_hoist: None,
+                declared_virtual_store: None,
                 react_native_auto_hoisted: false,
                 nm_dir_stamp: None,
                 local_store_dir_stamp: None,

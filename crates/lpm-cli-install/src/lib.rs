@@ -31,6 +31,7 @@ pub mod patch_fs;
 pub mod patch_state;
 pub mod private_cache_dir;
 pub mod provenance_fetch;
+pub mod prune_registration;
 pub mod rebuild;
 pub mod registry_reads;
 pub mod registry_signatures;
@@ -103,6 +104,12 @@ pub(crate) fn test_overrides_enabled() -> bool {
 
 #[cfg(test)]
 pub(crate) use lpm_cli_test_support::test_tracing;
+
+#[cfg(test)]
+lpm_cli_test_support::before_unit_tests!(|| {
+    lpm_cli_test_support::test_env::isolate_from_user_lpm_home();
+    lpm_cli_approval::block_os_keyring_for_unit_tests();
+});
 
 #[cfg(test)]
 pub(crate) mod test_env {

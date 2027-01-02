@@ -311,12 +311,22 @@ pub(super) fn prepare_install_setup_context(
              `--linker=<linked|isolated|hoisted>`."
             ))
         })?;
-    crate::linker_config::validate_linker_strict_hoist_combination(
+    // Refuse settings the linker can't follow before anything is downloaded.
+    crate::linker_config::DeclaredLayout::of(Some(&pkg))
+        .validate(configured_linker_mode)
+        .map_err(LpmError::Config)?;
+    crate::linker_config::ProjectLayout::resolve(
         configured_linker_mode,
-        crate::linker_config::current_strict_hoist_override(),
         Some(&pkg),
+        &global_config,
+        input.project_dir,
     )
-    .map_err(LpmError::Config)?;
+    .map_err(|e| {
+        LpmError::Config(format!(
+            "{}. Update the offending surface or override with `--virtual-store=<local|global>`.",
+            e.trim_end_matches('.')
+        ))
+    })?;
     let package_import_method = crate::linker_config::resolve_effective_package_import_method(
         input.project_dir,
         &global_config,

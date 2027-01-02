@@ -24,7 +24,7 @@ pub use platform::{
 };
 pub use types::{
     FinalizeResult, LinkDependency, LinkResult, LinkTarget, LinkerMode, Materialization,
-    MaterializedPackage, OnePackageResult,
+    MaterializedPackage, OnePackageResult, VirtualStoreMode,
 };
 pub use v1_hoisted::link_packages_hoisted;
 pub use v1_isolated::{

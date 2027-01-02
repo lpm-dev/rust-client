@@ -63,13 +63,14 @@ use std::sync::Arc;
 
 use lpm_common::LpmError;
 use lpm_store::v2::{
-    DepLink, ExtractedObject, GraphKey, LinkMetaPlatform, LinkerModeTag, PlatformTuple, Store,
-    VerifiedObjectIntegrity,
+    DepLink, ExtractedObject, GraphKey, LinkEntryRequest, LinkMetaPlatform,
+    LinkedDirectoryEntryRequest, LinkerModeTag, PlatformTuple, Store, VerifiedObjectIntegrity,
 };
 
 use crate::validation::is_safe_node_modules_entry_name as is_safe_root_link_name;
 use crate::{
     LinkDependency, LinkResult, LinkTarget, LinkerMode, Materialization, MaterializedPackage,
+    VirtualStoreMode,
 };
 
 mod bin_shims;
@@ -94,26 +95,28 @@ pub use self::flat_hoist::{
     HOISTED_V2_NM_ID_FILENAME, HoistedV2Entry, HoistedV2Manifest, hoisted_v2_id_path,
     hoisted_v2_manifest_path, hoisted_v2_nm_id_path, is_flat_hoist_layout_impossibility,
     link_packages_flat_hoisted, read_hoisted_v2_generation_id, refresh_flat_hoisted_bins,
-    remove_hoisted_v2_state, workspace_members_reference_shared_store,
+    remove_hoisted_v2_state, remove_root_virtual_store, workspace_members_reference_shared_store,
 };
 use self::keymap::derive_graph_keys;
 pub use self::keymap::{GraphKeyCache, KeyMap};
 pub use self::project_store::{
-    DeferredSharedStorePrune, PROJECT_HIDDEN_NODE_MODULES, PROJECT_MANIFEST_FILENAME,
-    PROJECT_STORE_ID_FILENAME, PROJECT_VIRTUAL_STORE_DIR, ProjectOwnershipManifest,
-    SharedFallbackEntryMeta, SharedWorkspaceScan, detect_foreign_package_manager,
-    ensure_virtual_store_id, finalize_deferred_isolated_store,
-    finalize_shared_workspace_store_prune, is_lpm_managed_symlink, link_dir_in,
-    link_package_dir_in, project_hidden_node_modules_dir, project_link_dir,
-    project_link_package_dir, project_manifest_path, project_virtual_store_root,
-    prune_orphaned_local_store_entries, prune_removed_packages_from_project_store,
-    prune_shared_workspace_virtual_store, prune_shared_workspace_virtual_store_with_scan,
-    read_virtual_store_id, reconcile_shared_workspace_hidden_fallback,
+    DeferredSharedStorePrune, GLOBAL_VIRTUAL_STORE_REL_PREFIX, PROJECT_HIDDEN_NODE_MODULES,
+    PROJECT_MANIFEST_FILENAME, PROJECT_STORE_ID_FILENAME, PROJECT_VIRTUAL_STORE_DIR,
+    ProjectOwnershipManifest, SharedFallbackEntryMeta, SharedWorkspaceScan,
+    detect_foreign_package_manager, ensure_virtual_store_id, finalize_deferred_isolated_store,
+    finalize_shared_workspace_store_prune, global_virtual_store_rel_tag, is_lpm_managed_symlink,
+    link_dir_in, link_package_dir_in, parse_global_virtual_store_rel_tag,
+    project_hidden_node_modules_dir, project_link_dir, project_link_package_dir,
+    project_manifest_path, project_virtual_store_root, prune_orphaned_local_store_entries,
+    prune_removed_packages_from_project_store, prune_shared_workspace_virtual_store,
+    prune_shared_workspace_virtual_store_with_scan, read_virtual_store_id,
+    reconcile_global_hidden_fallback_from_manifest, reconcile_shared_workspace_hidden_fallback,
     reconcile_shared_workspace_hidden_fallback_with_cache,
     reconcile_shared_workspace_hidden_fallback_with_scan, reconcile_shared_workspace_virtual_store,
     resolve_installed_virtual_store_root, resolve_virtual_store_root,
     restore_pristine_project_package_dir, scan_shared_workspace_ownership,
-    update_project_store_after_uninstall,
+    settle_workspace_global_store, store_key_package_dir, update_project_store_after_uninstall,
+    workspace_global_fallback_store,
 };
 #[cfg(all(test, unix))]
 use self::reconcile::symlink_points_to;
@@ -168,6 +171,9 @@ pub struct V2Target {
     /// workspace's members declare heterogeneous Node.js selectors. `None`
     /// on single projects, uniform workspaces, and pure-JS packages.
     pub runtime_abi: Option<Arc<str>>,
+    /// The project that owns this package's link entry if the package has
+    /// install scripts, for a project that links into the global store.
+    pub script_scope: Option<Arc<str>>,
     /// The project that owns the package's link entry, when the project's
     /// tools write into it. `None` for a package whose entry every project
     /// with the same graph links to.
@@ -218,8 +224,17 @@ pub struct LinkPlanV2 {
     /// and `.lpm/.manifest.json`.
     pub project_dir: PathBuf,
     /// Owning virtual store root (`<project>/node_modules/.lpm` for standalone
-    /// projects, `<workspace_root>/node_modules/.lpm` for owned workspace members).
+    /// projects, `<workspace_root>/node_modules/.lpm` for owned workspace members,
+    /// or `<LPM_HOME>/store/v2/links` when `virtual_store_mode == Global`).
     pub virtual_store_root: PathBuf,
+    /// Virtual store placement (`Local` = `node_modules/.lpm/`, `Global` =
+    /// `<LPM_HOME>/store/v2/links/`).
+    pub virtual_store_mode: VirtualStoreMode,
+    /// In global mode, the workspace root's `node_modules/.lpm` when this
+    /// importer shares the hidden fallback there, as importers do in local mode.
+    pub workspace_fallback_root: Option<PathBuf>,
+    /// The project that the entries no other project shares belong to.
+    packages_owner: Option<Arc<str>>,
     /// True when `virtual_store_root` is shared across workspace members.
     pub is_shared_workspace_store: bool,
     /// Targets after [`ensure_peer_context`] resolved any missing
@@ -314,10 +329,40 @@ impl LinkPlanV2 {
         self
     }
 
+    /// Configure whether link entries are materialized in the project-local
+    /// `node_modules/.lpm/` store (`Local`, default) or the machine-global
+    /// `<LPM_HOME>/store/v2/links/` store (`Global`). Ignored in `Hoisted` mode.
+    pub fn with_virtual_store_mode(mut self, mode: VirtualStoreMode, store: &Store) -> Self {
+        if self.linker_mode == LinkerMode::Hoisted || mode == VirtualStoreMode::Local {
+            self.virtual_store_mode = VirtualStoreMode::Local;
+            return self;
+        }
+        self.virtual_store_mode = VirtualStoreMode::Global;
+        self.virtual_store_root = store.paths().links_root();
+        self.is_shared_workspace_store = false;
+        self.has_external_store_index = false;
+        *self
+            .virtual_store_ready
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.virtual_store_ready_fast = std::sync::OnceLock::new();
+        self
+    }
+
+    /// Offer a global-mode importer's packages through the hidden fallback in
+    /// `root_store`, the workspace root's [`workspace_global_fallback_store`].
+    pub fn with_workspace_fallback(mut self, root_store: Option<PathBuf>) -> Self {
+        self.workspace_fallback_root = root_store;
+        self
+    }
+
     /// Isolate this target to its own `<project>/node_modules/.lpm/` rather
     /// than sharing `<workspace_root>/node_modules/.lpm/` (used when a member's
     /// effective `strict_hoist` disagrees with the workspace root's policy).
     pub fn with_isolated_virtual_store(mut self) -> Result<Self, LpmError> {
+        if self.virtual_store_mode == VirtualStoreMode::Global {
+            return Ok(self);
+        }
         if self.is_shared_workspace_store {
             self.virtual_store_root = project_store::project_virtual_store_root(&self.project_dir);
             self.is_shared_workspace_store = false;
@@ -337,6 +382,9 @@ impl LinkPlanV2 {
         mut self,
         pending: Arc<lpm_store::v2::PendingStoreIndex>,
     ) -> Self {
+        if self.virtual_store_mode == VirtualStoreMode::Global {
+            return self;
+        }
         self.pending_store_index = pending;
         self.has_external_store_index = true;
         self
@@ -411,6 +459,9 @@ impl LinkPlanV2 {
     /// `<virtual_store_root>/.store-index`. Safe to call on error/abort paths
     /// so entries already published on disk remain indexed for warm reuse.
     pub fn flush_pending_store_index(&self) -> Result<(), LpmError> {
+        if self.virtual_store_mode == VirtualStoreMode::Global {
+            return Ok(());
+        }
         self.pending_store_index.flush_to(&self.virtual_store_root)
     }
 
@@ -503,6 +554,58 @@ impl LinkPlanV2 {
         false
     }
 
+    /// The hidden fallback `.bin/` shims add to `NODE_PATH`, if the plan has one.
+    fn hidden_node_path_for_bins(&self) -> Option<PathBuf> {
+        (self.linker_mode == LinkerMode::Linked && !self.strict_hoist).then(|| {
+            if self.virtual_store_mode == VirtualStoreMode::Global {
+                self.workspace_fallback_root.as_ref().map_or_else(
+                    || project_store::project_hidden_node_modules_dir(&self.project_dir),
+                    |root| root.join(PROJECT_HIDDEN_NODE_MODULES),
+                )
+            } else {
+                self.virtual_store_root.join(PROJECT_HIDDEN_NODE_MODULES)
+            }
+        })
+    }
+
+    /// Reconcile the hidden fallback of a project that shares it with no other
+    /// importer. A global-mode importer that does share one only adds to it:
+    /// [`settle_workspace_global_store`] settles it once every importer has
+    /// recorded its packages.
+    fn reconcile_own_hidden_fallback(
+        &self,
+        targets: &[Arc<V2Target>],
+        prune_unlisted: bool,
+        observed_no_optional_peers: Option<&HashSet<String>>,
+        observed_optional_peer_names: Option<&HashMap<String, Vec<String>>>,
+        use_cached_manifest_hints: bool,
+    ) -> Result<usize, LpmError> {
+        if self.virtual_store_mode == VirtualStoreMode::Global {
+            return project_store::reconcile_global_hidden_fallback(
+                &self.project_dir,
+                &self.virtual_store_root,
+                targets,
+                &self.key_map,
+                self.strict_hoist || self.linker_mode != LinkerMode::Linked,
+                self.workspace_fallback_root.as_deref(),
+                observed_no_optional_peers,
+                observed_optional_peer_names,
+                use_cached_manifest_hints,
+            );
+        }
+        project_store::reconcile_hidden_fallback_node_modules(
+            &self.virtual_store_root,
+            targets,
+            &self.key_map,
+            self.linker_mode,
+            self.strict_hoist,
+            prune_unlisted,
+            observed_no_optional_peers,
+            observed_optional_peer_names,
+            use_cached_manifest_hints,
+        )
+    }
+
     /// Return the exact materialization key derived for `target`.
     pub fn graph_key_for(&self, target: &V2Target) -> Result<Arc<GraphKey>, LpmError> {
         self.key_map.get_for(target).cloned().ok_or_else(|| {
@@ -559,7 +662,10 @@ impl Drop for LinkPlanV2 {
         // store) if dropped after partial `link_v2_one` progress without
         // reaching `link_v2_finalize`. Coordinator-backed batches are flushed
         // once by the workspace coordinator.
-        if !self.has_external_store_index && self.virtual_store_root.is_dir() {
+        if self.virtual_store_mode == VirtualStoreMode::Local
+            && !self.has_external_store_index
+            && self.virtual_store_root.is_dir()
+        {
             let _ = self.flush_pending_store_index();
         }
     }
@@ -819,17 +925,7 @@ pub fn reconcile_standalone_hidden_fallback_for_kept_targets(
     if plan.is_shared_workspace_store {
         return Ok(0);
     }
-    project_store::reconcile_hidden_fallback_node_modules(
-        &plan.virtual_store_root,
-        kept_targets,
-        &plan.key_map,
-        plan.linker_mode,
-        plan.strict_hoist,
-        true,
-        None,
-        None,
-        false,
-    )
+    plan.reconcile_own_hidden_fallback(kept_targets, true, None, None, false)
 }
 
 pub fn finalize_existing_link_entries_with_plan(
@@ -987,76 +1083,59 @@ enum PeerContextMode {
     TrustTargets,
 }
 
-/// Keep `runtime_abi` only on scriptable/native targets so pure-JS packages
-/// continue sharing a single virtual-store entry even in heterogeneous-Node
-/// workspaces. Runs only when at least one target carries `runtime_abi`, so
-/// single projects and uniform workspaces perform zero extra checks.
-fn filter_runtime_abi_to_scriptable_targets(targets: &mut [V2Target], store: &Store) {
-    if !targets.iter().any(|t| t.runtime_abi.is_some()) {
-        return;
-    }
+/// Give scriptable/native targets their `runtime_abi`, and those a script or an
+/// edit may change their `script_scope`, and take both off all others, so
+/// pure-JS packages continue sharing a single virtual-store entry. Runs only
+/// when at least one target carries either, so uniform projects on a local
+/// store perform zero extra checks.
+///
+/// A script writes into the entry it runs in. In an entry the global store
+/// shares, its output would reach projects that run another Node version or
+/// that don't allow the script.
+fn scope_scriptable_targets(targets: &mut [V2Target], store: &Store, linker_mode: LinkerMode) {
     for target in targets {
-        if target.runtime_abi.is_none() {
+        let script_scope = target
+            .script_scope
+            .take()
+            .filter(|_| linker_mode != LinkerMode::Hoisted);
+        if target.runtime_abi.is_none() && script_scope.is_none() {
             continue;
         }
-        if target.known_no_lifecycle_scripts() {
+        let may_have_scripts = may_have_lifecycle_scripts(target, store);
+        if !may_have_scripts {
             target.runtime_abi = None;
-            continue;
         }
-        if target.target.materialization == Materialization::CasBacked {
-            let source_dir = target
-                .warm_object_hints
-                .as_ref()
-                .and_then(|h| h.source_dir.clone())
-                .or_else(|| store.paths().resolved_object_dir(&target.source_sri).ok());
-            if let Some(dir) = source_dir
-                && dir.is_dir()
-                && !v2_target_has_lifecycle_scripts(&dir)
-            {
-                target.runtime_abi = None;
+        let is_own = match target.target.materialization {
+            // A patch may add a script.
+            Materialization::CasBacked => {
+                may_have_scripts || target.target.patch_fingerprint.is_some()
             }
-        } else if target.target.store_path.is_dir()
-            && !v2_target_has_lifecycle_scripts(&target.target.store_path)
-        {
-            target.runtime_abi = None;
+            // A folder's copy also follows edits to the folder, which another
+            // project would otherwise get with this one's install.
+            Materialization::DirectorySource => true,
+            Materialization::LinkedDirectory => false,
+        };
+        if is_own && target.project_scope.is_none() {
+            target.project_scope = script_scope;
         }
     }
 }
 
-fn v2_target_has_lifecycle_scripts(source_dir: &Path) -> bool {
-    match source_dir.join("binding.gyp").symlink_metadata() {
-        Ok(_) => return true,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return true,
+fn may_have_lifecycle_scripts(target: &V2Target, store: &Store) -> bool {
+    if target.known_no_lifecycle_scripts() {
+        return false;
     }
-    let raw = match lpm_common::read_text_file_capped_nofollow(
-        &source_dir.join("package.json"),
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    ) {
-        Ok(raw) => raw,
-        Err(lpm_common::BoundedReadError::NotFound { .. }) => return false,
-        Err(_) => return true,
+    let source_dir = if target.target.materialization == Materialization::CasBacked {
+        target
+            .warm_object_hints
+            .as_ref()
+            .and_then(|h| h.source_dir.clone())
+            .or_else(|| store.paths().resolved_object_dir(&target.source_sri).ok())
+    } else {
+        Some(target.target.store_path.clone())
     };
-    #[derive(serde::Deserialize)]
-    struct LifecycleScriptsOnly {
-        #[serde(default)]
-        scripts: Option<LifecycleScriptFields>,
-    }
-    #[derive(serde::Deserialize)]
-    struct LifecycleScriptFields {
-        preinstall: Option<String>,
-        install: Option<String>,
-        postinstall: Option<String>,
-    }
-    let Ok(parsed) = serde_json::from_str::<LifecycleScriptsOnly>(&raw) else {
-        return true;
-    };
-    parsed.scripts.is_some_and(|s| {
-        [s.preinstall, s.install, s.postinstall]
-            .into_iter()
-            .flatten()
-            .any(|v| !v.trim().is_empty())
-    })
+    source_dir
+        .is_none_or(|dir| !dir.is_dir() || lpm_store::v2::package_dir_may_run_install_scripts(&dir))
 }
 
 fn link_v2_prepare_inner(
@@ -1077,7 +1156,10 @@ fn link_v2_prepare_inner(
         ensure_peer_context(&mut augmented_targets, store)?;
     }
     ensure_exact_edge_targets(&mut augmented_targets)?;
-    filter_runtime_abi_to_scriptable_targets(&mut augmented_targets, store);
+    let packages_owner = augmented_targets
+        .iter()
+        .find_map(|target| target.script_scope.clone());
+    scope_scriptable_targets(&mut augmented_targets, store, linker_mode);
     let platform = PlatformTuple::current();
     let linker_tag = match linker_mode {
         LinkerMode::Isolated => LinkerModeTag::Isolated,
@@ -1128,6 +1210,9 @@ fn link_v2_prepare_inner(
     Ok(LinkPlanV2 {
         project_dir: project_dir.to_path_buf(),
         virtual_store_root,
+        virtual_store_mode: VirtualStoreMode::Local,
+        workspace_fallback_root: None,
+        packages_owner,
         is_shared_workspace_store,
         augmented_targets,
         key_map,
@@ -1228,6 +1313,113 @@ where
         .map(|(materialized, freshly_populated, _)| (materialized, freshly_populated))
 }
 
+/// Materialize `target`'s global-store entry with the package files of
+/// `existing`, another entry of the same package that differs only in what it
+/// links to. Build output and applied patches carry over, so nothing has to run
+/// again, and `existing` itself stays as the projects that use it know it.
+pub fn link_v2_one_with_files_of(
+    plan: &LinkPlanV2,
+    target: &V2Target,
+    store: &Store,
+    existing: &GraphKey,
+) -> Result<(), LpmError> {
+    const BUILD_MARKER: &str = ".lpm-built";
+    let key = plan.graph_key_for(target)?;
+    let source_package = store.paths().link_package_dir(existing);
+    let own_package = store.paths().link_package_dir(&key);
+    let source_is_built = source_package.join(BUILD_MARKER).is_file();
+    let own_is_built = own_package.join(BUILD_MARKER).is_file();
+    if target.target.patch_fingerprint.is_none()
+        && (own_is_built || !source_is_built)
+        && (own_package.is_dir() || !existing.is_unshared())
+    {
+        return link_v2_one(plan, target, store).map(|_| ());
+    }
+
+    let _source_unchanged = store.acquire_build_entry_read_lock(&existing.digest_hex())?;
+    let source_node_modules = store.paths().link_dir(existing).join("node_modules");
+    let depends_on_own_name = target
+        .target
+        .dependencies
+        .iter()
+        .any(|dependency| dependency.local == target.target.name);
+    let copy_files = |staging: &Path, _pristine: &Path| -> Result<bool, LpmError> {
+        // A dependency with the package's own name is linked inside the package,
+        // and the staged link is the one that fits this entry.
+        let nested = staging.join("node_modules").join(&target.target.name);
+        let nested_target = depends_on_own_name
+            .then(|| std::fs::read_link(&nested).ok())
+            .flatten();
+        lpm_common::symlink::remove_path_entry(staging)?;
+        crate::materialize::copy_dir_recursive(&source_package, staging, true)?;
+        if nested
+            .symlink_metadata()
+            .is_ok_and(|meta| lpm_common::symlink::is_symlink_or_junction(&meta))
+        {
+            lpm_common::symlink::remove_path_entry(&nested)?;
+        }
+        if let Some(nested_target) = nested_target {
+            if let Some(parent) = nested.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            lpm_common::symlink::create_dir_symlink_or_junction(&nested_target, &nested)?;
+        }
+        // Only an entry that belongs to one project may hold such files. In a
+        // shared one they count as damage.
+        if key.is_unshared()
+            && let Some(staged_node_modules) = staging
+                .ancestors()
+                .nth(target.target.name.split('/').count())
+        {
+            copy_files_beside_package(
+                &source_node_modules,
+                staged_node_modules,
+                &target.target.name,
+            )?;
+        }
+        Ok(true)
+    };
+    if own_package.is_dir() {
+        link_v2_one_with_post_stage_force_restage(plan, target, store, copy_files)?;
+    } else {
+        link_v2_one_with_post_stage(plan, target, store, copy_files)?;
+    }
+    Ok(())
+}
+
+/// Copy what a generator wrote beside `package_name`, such as
+/// `.prisma/client`: every real file or folder there, since dependencies are
+/// links.
+fn copy_files_beside_package(
+    source_node_modules: &Path,
+    staged_node_modules: &Path,
+    package_name: &str,
+) -> Result<(), LpmError> {
+    for entry in std::fs::read_dir(source_node_modules)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let meta = entry.path().symlink_metadata()?;
+        if lpm_common::symlink::is_symlink_or_junction(&meta) || name_str == package_name {
+            continue;
+        }
+        let destination = staged_node_modules.join(&name);
+        if name_str.starts_with('@') && meta.is_dir() {
+            let scoped_name = package_name
+                .strip_prefix(name_str.as_ref())
+                .and_then(|rest| rest.strip_prefix('/'))
+                .unwrap_or_default();
+            std::fs::create_dir_all(&destination)?;
+            copy_files_beside_package(&entry.path(), &destination, scoped_name)?;
+        } else if meta.is_dir() {
+            crate::materialize::copy_dir_recursive(&entry.path(), &destination, true)?;
+        } else {
+            std::fs::copy(entry.path(), &destination)?;
+        }
+    }
+    Ok(())
+}
+
 type PostStageHook<'a> = &'a mut dyn FnMut(&Path, &Path) -> Result<bool, LpmError>;
 
 #[tracing::instrument(
@@ -1249,34 +1441,48 @@ fn link_v2_one_inner(
         version = %target.target.version,
     )
     .entered();
-    let ready_state = plan.ensure_store_ready(store)?;
-    let store_created_fresh = ready_state.created_fresh
-        || (plan.is_shared_workspace_store && plan.shared_store_created_fresh);
-    let direct_stage_eligible = store_created_fresh
-        && (!plan.is_shared_workspace_store || plan.single_flight_shared_store)
-        && post_stage.is_none()
-        && !force_restage
-        && !store.force_reverify()
-        && plan
-            .key_map
-            .get_for(target)
-            .is_some_and(|key| plan.key_is_unique_in_plan(key.dir_name()));
     let post_stage_used = post_stage.is_some();
-    let entry = project_store::populate_project_link_entry(
-        &plan.virtual_store_root,
-        target,
-        store,
-        &plan.key_map,
-        &plan.meta_platform,
-        post_stage,
-        force_restage,
-        plan.trust_existing_local_store,
-        plan.defer_script_detach,
-        ready_state,
-        direct_stage_eligible,
-        &plan.pending_store_index,
-    )?;
-    let destination = project_store::link_package_dir_in(&plan.virtual_store_root, &entry.key);
+    let (entry, destination) = if plan.virtual_store_mode == VirtualStoreMode::Global {
+        let entry = populate_global_link_entry(
+            target,
+            store,
+            &plan.key_map,
+            &plan.meta_platform,
+            post_stage,
+            force_restage,
+        )?;
+        let dest = store.paths().link_package_dir(&entry.key);
+        (entry, dest)
+    } else {
+        let ready_state = plan.ensure_store_ready(store)?;
+        let store_created_fresh = ready_state.created_fresh
+            || (plan.is_shared_workspace_store && plan.shared_store_created_fresh);
+        let direct_stage_eligible = store_created_fresh
+            && (!plan.is_shared_workspace_store || plan.single_flight_shared_store)
+            && post_stage.is_none()
+            && !force_restage
+            && !store.force_reverify()
+            && plan
+                .key_map
+                .get_for(target)
+                .is_some_and(|key| plan.key_is_unique_in_plan(key.dir_name()));
+        let entry = project_store::populate_project_link_entry(
+            &plan.virtual_store_root,
+            target,
+            store,
+            &plan.key_map,
+            &plan.meta_platform,
+            post_stage,
+            force_restage,
+            plan.trust_existing_local_store,
+            plan.defer_script_detach,
+            ready_state,
+            direct_stage_eligible,
+            &plan.pending_store_index,
+        )?;
+        let dest = project_store::link_package_dir_in(&plan.virtual_store_root, &entry.key);
+        (entry, dest)
+    };
     if entry.freshly_populated
         && !post_stage_used
         && target.target.patch_fingerprint.is_none()
@@ -1374,15 +1580,56 @@ pub fn link_v2_try_warm_hit_with_meta(
     LpmError,
 > {
     let start = std::time::Instant::now();
+    if plan.import_method_tightened && !plan.package_import_method.allows_reflink() {
+        return Ok(None);
+    }
+    if plan.virtual_store_mode == VirtualStoreMode::Global {
+        if target.target.materialization != Materialization::CasBacked
+            || target.target.patch_fingerprint.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(key) = plan.key_map.get_for(target) else {
+            return Ok(None);
+        };
+        if !store.has_warm_link_candidate(key) {
+            return Ok(None);
+        }
+        let deps = collect_dep_links(target, &plan.key_map)?;
+        let Some((_link_dir, pkg_dir)) = store.try_warm_link_hit(key, &target.source_sri, &deps)
+        else {
+            return Ok(None);
+        };
+        if plan.requires_reuse_detach(target) {
+            crate::platform::detach_package_hardlinks_if_needed(
+                &pkg_dir,
+                plan.requires_full_reuse_detach_walk(target),
+            )?;
+        }
+        let elapsed_ms = start.elapsed().as_millis();
+        let mat = MaterializedPackage {
+            instance_id: Some(target.instance_id),
+            name: target.target.name.clone(),
+            version: target.target.version.clone(),
+            analysis_source: None,
+            destination: pkg_dir,
+        };
+        return Ok(Some((
+            mat,
+            lpm_store::v2::LinkEntryTimings {
+                total_ms: elapsed_ms,
+                reuse_check_ms: elapsed_ms,
+                ..Default::default()
+            },
+            WarmHitObservedMeta::default(),
+        )));
+    }
     let ready_state = plan.virtual_store_ready_fast.get().cloned().or_else(|| {
         plan.virtual_store_ready
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     });
-    if plan.import_method_tightened && !plan.package_import_method.allows_reflink() {
-        return Ok(None);
-    }
     let Some((pkg_dir, meta)) = project_store::try_warm_project_link_hit(
         &plan.virtual_store_root,
         target,
@@ -1598,6 +1845,7 @@ pub fn refresh_links_after_package_mutation(
     if plan.linker_mode == LinkerMode::Hoisted {
         return Ok(flat_hoist::refresh_flat_hoisted_bins(project_dir, plan, None)?.bin_linked);
     }
+    let is_global = plan.virtual_store_mode == VirtualStoreMode::Global;
     let empty_compat = CompatibilityLinks::default();
     create_root_symlinks(
         project_dir,
@@ -1607,19 +1855,10 @@ pub fn refresh_links_after_package_mutation(
         &plan.key_map,
         &empty_compat,
         false,
+        is_global,
     )?;
     if !plan.is_shared_workspace_store {
-        project_store::reconcile_hidden_fallback_node_modules(
-            &plan.virtual_store_root,
-            &plan.augmented_targets,
-            &plan.key_map,
-            plan.linker_mode,
-            plan.strict_hoist,
-            true,
-            None,
-            None,
-            false,
-        )?;
+        plan.reconcile_own_hidden_fallback(&plan.augmented_targets, true, None, None, false)?;
     }
     let emitted_bins = create_bin_links_v2(
         project_dir,
@@ -1628,7 +1867,7 @@ pub fn refresh_links_after_package_mutation(
         store,
         &plan.key_map,
         &empty_compat,
-        plan.linker_mode == LinkerMode::Linked && !plan.strict_hoist,
+        plan.hidden_node_path_for_bins().as_deref(),
         None,
         false,
     )?;
@@ -1707,12 +1946,8 @@ pub fn refresh_links_after_mutated_packages(
         && !plan.is_shared_workspace_store
         && !(plan.strict_hoist && plan.defer_store_pruning)
     {
-        project_store::reconcile_hidden_fallback_node_modules(
-            links_root,
+        plan.reconcile_own_hidden_fallback(
             &plan.augmented_targets,
-            &plan.key_map,
-            plan.linker_mode,
-            plan.strict_hoist,
             !plan.defer_store_pruning,
             None,
             None,
@@ -1729,7 +1964,7 @@ pub fn refresh_links_after_mutated_packages(
             store,
             &plan.key_map,
             &empty_compat,
-            plan.linker_mode == LinkerMode::Linked && !plan.strict_hoist,
+            plan.hidden_node_path_for_bins().as_deref(),
             None,
             false,
         )?;
@@ -1778,8 +2013,21 @@ fn link_v2_finalize_inner(
             bin_shims_ms: 0,
         });
     }
+    let is_global = plan.virtual_store_mode == VirtualStoreMode::Global;
     let (_nm, finalize_fresh_nm) = ensure_node_modules_dir_with_status(project_dir)?;
-    let ready_state = plan.ensure_store_ready(store)?;
+    if is_global && !plan.virtual_store_root.exists() {
+        lpm_common::global_fs::ensure_owner_only_dir(&plan.virtual_store_root).map_err(|e| {
+            LpmError::Store(format!(
+                "virtual-store linker: failed to create global links root at {}: {e}",
+                plan.virtual_store_root.display()
+            ))
+        })?;
+    }
+    let ready_state = if is_global {
+        None
+    } else {
+        Some(plan.ensure_store_ready(store)?)
+    };
     let fresh_node_modules =
         finalize_fresh_nm || project_store::node_modules_has_only_virtual_store(project_dir);
     cleanup_v1_state(project_dir)?;
@@ -1790,21 +2038,28 @@ fn link_v2_finalize_inner(
             self_package_name,
         )?;
     }
-    if !plan.is_shared_workspace_store && !plan.defer_store_pruning && !ready_state.created_fresh {
-        let active_keys: HashSet<&str> = augmented_slice
-            .iter()
-            .filter_map(|v2t| plan.key_map.get_for(v2t).map(|k| k.dir_name()))
-            .collect();
-        project_store::prune_stale_project_store_entries(&plan.virtual_store_root, &active_keys)?;
-    } else if !plan.is_shared_workspace_store && !ready_state.created_fresh {
-        project_store::sweep_stale_project_store_temp_entries(&plan.virtual_store_root);
-    }
-    // Flush consolidated `.store-index` for standalone/isolated stores (and
-    // eagerly for shared workspace stores when scripts may run before the
-    // workspace-level pre-commit reconcile).
-    if !plan.is_shared_workspace_store || !(plan.defer_store_pruning && plan.defer_hidden_fallback)
-    {
-        plan.flush_pending_store_index()?;
+    if !is_global {
+        let created_fresh = ready_state.as_ref().is_some_and(|s| s.created_fresh);
+        if !plan.is_shared_workspace_store && !plan.defer_store_pruning && !created_fresh {
+            let active_keys: HashSet<&str> = augmented_slice
+                .iter()
+                .filter_map(|v2t| plan.key_map.get_for(v2t).map(|k| k.dir_name()))
+                .collect();
+            project_store::prune_stale_project_store_entries(
+                &plan.virtual_store_root,
+                &active_keys,
+            )?;
+        } else if !plan.is_shared_workspace_store && !created_fresh {
+            project_store::sweep_stale_project_store_temp_entries(&plan.virtual_store_root);
+        }
+        // Flush consolidated `.store-index` for standalone/isolated stores (and
+        // eagerly for shared workspace stores when scripts may run before the
+        // workspace-level pre-commit reconcile).
+        if !plan.is_shared_workspace_store
+            || !(plan.defer_store_pruning && plan.defer_hidden_fallback)
+        {
+            plan.flush_pending_store_index()?;
+        }
     }
     let reconcile_ms = stage_timer.elapsed().as_millis();
 
@@ -1823,16 +2078,12 @@ fn link_v2_finalize_inner(
         (!observed_optional_peer_names.is_empty()).then_some(&*observed_optional_peer_names);
     let use_cached_manifest_hints = !package_contents_may_have_changed;
     let _hidden_fallback_count = if !plan.is_shared_workspace_store {
-        if plan.strict_hoist && plan.defer_store_pruning {
+        if !is_global && plan.strict_hoist && plan.defer_store_pruning {
             0
         } else {
             let _s = tracing::info_span!("linker.finalize.hidden_fallback").entered();
-            project_store::reconcile_hidden_fallback_node_modules(
-                &plan.virtual_store_root,
+            plan.reconcile_own_hidden_fallback(
                 augmented_slice,
-                &plan.key_map,
-                plan.linker_mode,
-                plan.strict_hoist,
                 !plan.defer_store_pruning,
                 observed_ref,
                 observed_opt_names_ref,
@@ -1890,6 +2141,7 @@ fn link_v2_finalize_inner(
             &plan.key_map,
             &empty_compat,
             fresh_node_modules,
+            is_global,
         )?
     };
     let root_symlinks_ms = stage_timer.elapsed().as_millis();
@@ -1909,7 +2161,7 @@ fn link_v2_finalize_inner(
             store,
             &plan.key_map,
             &empty_compat,
-            plan.linker_mode == LinkerMode::Linked && !plan.strict_hoist,
+            plan.hidden_node_path_for_bins().as_deref(),
             observed_no_bin_ref,
             use_cached_manifest_hints,
         )?
@@ -1934,20 +2186,45 @@ fn link_v2_finalize_inner(
         self_is_declared,
     )?;
 
+    if is_global
+        || !project_store::is_modules_yaml_for_members(
+            project_dir,
+            lpm_common::modules_yaml::MODULES_YAML_FILENAME,
+        )
+    {
+        project_store::sync_modules_yaml(
+            project_dir,
+            is_global.then_some(plan.virtual_store_root.as_path()),
+        )?;
+    }
     project_store::write_project_ownership_manifest(
         project_dir,
         &plan.virtual_store_root,
+        is_global.then(|| store.paths().store_version()),
         augmented_slice,
         &plan.key_map,
         plan.linker_mode,
         plan.strict_hoist,
         &emitted_bins,
+        plan.packages_owner.as_deref().filter(|_| is_global),
     )?;
+
+    if !plan.defer_store_pruning {
+        project_store::settle_workspace_around(project_dir, is_global);
+    }
 
     // Remove flat hoisted metadata when converging back to a virtual-store layout.
     flat_hoist::remove_hoisted_v2_state(project_dir)?;
 
-    if plan.is_shared_workspace_store && !plan.defer_store_pruning {
+    // Only a root holds packages for others, and one that still uses its local
+    // store has nothing pruned from it here.
+    let leaves_own_store = plan.is_shared_workspace_store
+        || (is_global
+            && !flat_hoist::workspace_members_reference_shared_store(
+                project_dir,
+                &project_store::project_virtual_store_root(project_dir),
+            ));
+    if leaves_own_store && !plan.defer_store_pruning {
         let _ = project_store::prune_orphaned_local_store_entries(
             project_dir,
             &plan.virtual_store_root,
@@ -2432,6 +2709,80 @@ fn collect_dep_links(v2t: &V2Target, key_map: &KeyMap) -> Result<Vec<DepLink>, L
         deps.extend(peer_extras);
     }
     Ok(deps)
+}
+
+fn populate_global_link_entry(
+    v2t: &V2Target,
+    store: &Store,
+    key_map: &KeyMap,
+    meta_platform: &Arc<LinkMetaPlatform>,
+    post_stage: Option<PostStageHook<'_>>,
+    force_restage: bool,
+) -> Result<PopulatedEntry, LpmError> {
+    let key = key_map.get_for(v2t).cloned().ok_or_else(|| {
+        LpmError::Store(format!(
+            "virtual-store linker: missing graph key for {}@{} (key map pre-pass failed)",
+            v2t.target.name, v2t.target.version
+        ))
+    })?;
+
+    if v2t.target.materialization == Materialization::LinkedDirectory {
+        let entry = store.populate_linked_directory_entry(LinkedDirectoryEntryRequest {
+            graph_key: key.clone(),
+            source_sri: v2t.source_sri.clone(),
+            directory: v2t.target.store_path.clone(),
+            platform: Arc::clone(meta_platform),
+        })?;
+        return Ok(PopulatedEntry {
+            key,
+            freshly_populated: entry.freshly_populated,
+            timings: entry.timings,
+        });
+    }
+
+    debug_assert!(
+        !force_restage || post_stage.is_some(),
+        "an entry is restaged to run a hook on it"
+    );
+    let object_dir = store.paths().object_dir(&v2t.source_sri)?;
+    let deps = collect_dep_links(v2t, key_map)?;
+
+    let request = LinkEntryRequest {
+        graph_key: key.clone(),
+        source_sri: v2t.source_sri.clone(),
+        object_dir,
+        deps,
+        platform: Arc::clone(meta_platform),
+    };
+    let entry = match (
+        force_restage,
+        v2t.fresh_object.as_ref(),
+        v2t.verified_object_integrity.as_ref(),
+        post_stage,
+    ) {
+        (true, _, _, Some(hook)) => store.repopulate_link_entry_with_post_stage(request, hook)?,
+        (false, Some(object), _, Some(hook)) => {
+            store.populate_link_entry_with_fresh_object_and_post_stage(request, object, hook)?
+        }
+        (_, Some(object), _, None) => {
+            store.populate_link_entry_with_fresh_object(request, object)?
+        }
+        (false, None, Some(digest), Some(hook)) => {
+            store.populate_link_entry_with_verified_object_and_post_stage(request, digest, hook)?
+        }
+        (_, None, Some(digest), None) => {
+            store.populate_link_entry_with_verified_object(request, digest)?
+        }
+        (false, None, None, Some(hook)) => {
+            store.populate_link_entry_with_post_stage(request, hook)?
+        }
+        (_, None, None, None) => store.populate_link_entry(request)?,
+    };
+    Ok(PopulatedEntry {
+        key,
+        freshly_populated: entry.freshly_populated,
+        timings: entry.timings,
+    })
 }
 
 fn existing_link_entry_packages(

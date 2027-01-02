@@ -35,3 +35,8 @@ pub use package_import_method_config::{
     resolve_global_package_import_method, resolve_package_import_method_layers,
 };
 pub use typosquat_config::{TYPOSQUAT_GUARD_KEY, TYPOSQUAT_GUARD_VALUES, TyposquatGuardSelection};
+
+#[cfg(test)]
+lpm_cli_test_support::before_unit_tests!(
+    lpm_cli_test_support::test_env::isolate_from_user_lpm_home
+);

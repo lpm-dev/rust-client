@@ -350,7 +350,7 @@ async fn install_dlx_target(
     let firewall_bypass_report = options
         .reserve_stdout
         .then(|| std::sync::Arc::new(crate::commands::install::FirewallBypassReport::default()));
-    let installed = crate::commands::install::run_with_options_with_lpm_root(
+    let install_fut = crate::commands::install::run_with_options_with_lpm_root(
         effective_client,
         install.root(),
         options.reserve_stdout, // json_output
@@ -409,6 +409,12 @@ async fn install_dlx_target(
             dedupe_identical_overlapping_range_patches: false,
         }),
         lpm_common::LpmRoot::from_env()?,
+    );
+    // Each refresh installs into a new folder, which would leave the previous
+    // one's own packages behind in the global store.
+    let installed = lpm_cli_install::linker_config::scope_virtual_store_override(
+        Some(lpm_linker::VirtualStoreMode::Local),
+        install_fut,
     )
     .await;
     // A failed install can have let a version through before it failed.

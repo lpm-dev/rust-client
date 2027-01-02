@@ -1859,6 +1859,12 @@ pub struct LpmConfig {
     #[serde(default, rename = "strictHoist")]
     pub strict_hoist: Option<bool>,
 
+    /// Virtual store placement for `linked` and `isolated` linker modes:
+    /// `"local"` (default `node_modules/.lpm/`) or `"global"`
+    /// (`~/.lpm/store/v2/links/`).
+    #[serde(default, rename = "virtualStore")]
+    pub virtual_store: Option<String>,
+
     /// Packages trusted to run lifecycle scripts (postinstall, etc).
     ///
     /// Schema migration: this field accepts BOTH the legacy `Vec<String>` form

@@ -303,6 +303,12 @@ pub(super) fn walk_link_entries(
                 )));
             }
 
+            // An install that stopped early leaves a link to an entry it never
+            // made. What still uses this one is refused when it is reached.
+            if is_missing(&expected_path) && is_missing(&link) {
+                continue;
+            }
+
             let actual = std::fs::canonicalize(&link)
                 .map_err(|error| super::prune_inspection_error(&link, error))?;
             let expected = if expected_is_real {
@@ -322,6 +328,10 @@ pub(super) fn walk_link_entries(
         visit(path, canonical_dir, meta)?;
     }
     Ok(())
+}
+
+fn is_missing(path: &Path) -> bool {
+    matches!(std::fs::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn path_from_components(base: &Path, components: &[&OsStr]) -> PathBuf {

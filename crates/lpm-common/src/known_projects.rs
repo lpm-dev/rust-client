@@ -235,6 +235,34 @@ pub fn register_many(path: &Path, project_dirs: &[&Path]) -> Result<Vec<Entry>, 
     if project_dirs.is_empty() {
         return Ok(Vec::new());
     }
+    let canonicals = canonical_dirs(project_dirs)?;
+    crate::with_exclusive_lock(path.with_extension("lock"), || add(path, canonicals))
+}
+
+/// [`register_many`] for a caller that can do without: `None` when another
+/// process keeps the registry locked for longer than `wait`.
+pub fn register_many_within(
+    path: &Path,
+    project_dirs: &[&Path],
+    wait: std::time::Duration,
+) -> Result<Option<Vec<Entry>>, LpmError> {
+    if project_dirs.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let canonicals = canonical_dirs(project_dirs)?;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if let Some(_lock) = crate::try_acquire_exclusive_lock(path.with_extension("lock"))? {
+            return add(path, canonicals).map(Some);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn canonical_dirs(project_dirs: &[&Path]) -> Result<Vec<PathBuf>, LpmError> {
     let mut canonicals = Vec::with_capacity(project_dirs.len());
     for project_dir in project_dirs {
         let canonical = std::fs::canonicalize(project_dir).map_err(|e| {
@@ -249,33 +277,49 @@ pub fn register_many(path: &Path, project_dirs: &[&Path]) -> Result<Vec<Entry>, 
         canonicals.push(canonical);
     }
     // Installs share the store lock, so registry updates need their own serialization.
-    crate::with_exclusive_lock(path.with_extension("lock"), || {
-        let mut registry = match try_load(path) {
-            Ok(registry) => registry,
-            Err(LoadError::NotFound) => Registry::new(),
-            Err(error) => {
-                return Err(LpmError::Store(format!(
-                    "known-projects: cannot update incomplete registry: {error}"
-                )));
-            }
-        };
-        let now = Timestamp::now();
-        let mut out = Vec::with_capacity(canonicals.len());
-        for canonical in canonicals {
-            if let Some(existing) = registry.projects.iter_mut().find(|e| e.path == canonical) {
-                existing.last_seen = now;
-                out.push(existing.clone());
-            } else {
-                let entry = Entry {
-                    path: canonical,
-                    last_seen: now,
-                };
-                registry.projects.push(entry.clone());
-                out.push(entry);
-            }
+    Ok(canonicals)
+}
+
+/// Write `canonicals` into the registry, which the caller has locked.
+fn add(path: &Path, canonicals: Vec<PathBuf>) -> Result<Vec<Entry>, LpmError> {
+    let mut registry = match try_load(path) {
+        Ok(registry) => registry,
+        Err(LoadError::NotFound) => Registry::new(),
+        Err(error) => {
+            return Err(LpmError::Store(format!(
+                "known-projects: cannot update incomplete registry: {error}"
+            )));
         }
-        write(path, &registry)?;
-        Ok(out)
+    };
+    let now = Timestamp::now();
+    let mut out = Vec::with_capacity(canonicals.len());
+    for canonical in canonicals {
+        if let Some(existing) = registry.projects.iter_mut().find(|e| e.path == canonical) {
+            existing.last_seen = now;
+            out.push(existing.clone());
+        } else {
+            let entry = Entry {
+                path: canonical,
+                last_seen: now,
+            };
+            registry.projects.push(entry.clone());
+            out.push(entry);
+        }
+    }
+    write(path, &registry)?;
+    Ok(out)
+}
+
+/// Forget those of `paths` that are still missing. What was registered since
+/// they were found to be stays.
+pub fn forget_missing(path: &Path, paths: &[PathBuf]) -> Result<(), LpmError> {
+    crate::with_exclusive_lock(path.with_extension("lock"), || {
+        let mut registry =
+            try_load(path).map_err(|error| LpmError::Store(format!("known-projects: {error}")))?;
+        registry
+            .projects
+            .retain(|entry| entry.path.exists() || !paths.contains(&entry.path));
+        write(path, &registry)
     })
 }
 
@@ -395,6 +439,26 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
         assert_eq!(entries, vec!["known-projects.json".to_string()]);
+    }
+
+    #[test]
+    fn forgetting_a_missing_project_keeps_what_was_registered_meanwhile() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("known-projects.json");
+        let [gone, back, new] = ["gone", "back", "new"].map(|name| dir.path().join(name));
+        for project in [&gone, &back] {
+            std::fs::create_dir_all(project).unwrap();
+            register(&path, project).unwrap();
+        }
+        let missing: Vec<PathBuf> = load(&path).projects.into_iter().map(|e| e.path).collect();
+        std::fs::remove_dir(&gone).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        let new = register(&path, &new).unwrap().path;
+
+        forget_missing(&path, &missing).unwrap();
+
+        let left: Vec<PathBuf> = load(&path).projects.into_iter().map(|e| e.path).collect();
+        assert_eq!(left, [back.canonicalize().unwrap(), new]);
     }
 
     #[test]

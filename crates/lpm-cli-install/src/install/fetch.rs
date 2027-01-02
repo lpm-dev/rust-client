@@ -1972,14 +1972,21 @@ pub(super) async fn run_online_fetch_phase(
         || linker_mode == lpm_linker::LinkerMode::Hoisted
         || std::env::var("LPM_SERIAL_LINK").is_ok_and(|v| v == "1");
     let v2_mode = store_v2_handle.is_some();
-    let strict_hoist = match linker_mode {
-        lpm_linker::LinkerMode::Isolated => true,
-        lpm_linker::LinkerMode::Hoisted => false,
-        lpm_linker::LinkerMode::Linked => {
-            crate::linker_config::resolve_effective_strict_hoist_for_project(project_dir)
-        }
-    };
+    let manifest = lpm_common::read_text_file_capped(
+        &project_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .unwrap_or_default();
+    let layout = crate::linker_config::ProjectLayout::for_manifest(
+        linker_mode,
+        &manifest,
+        global_config,
+        project_dir,
+    )
+    .map_err(LpmError::Config)?;
+    let strict_hoist = layout.strict_hoist;
     let isolate_for_strict_hoist = linker_mode == lpm_linker::LinkerMode::Hoisted
+        || layout.is_global()
         || crate::linker_config::member_strict_hoist_differs_from_workspace_root(
             project_dir,
             strict_hoist,
@@ -2148,6 +2155,9 @@ pub(super) async fn run_online_fetch_phase(
     let v2_targets_pre: Vec<lpm_linker::v2::V2Target> = if v2_mode
         && !serial_link
         && member_runtime_abi.is_none()
+        // Which packages get an entry of the project's own depends on their
+        // install scripts, which are known once they are fetched.
+        && !layout.is_global()
     {
         let scopes = super::linking::ProjectScopes::new(project_dir, &packages);
         let mut acc: Vec<lpm_linker::v2::V2Target> = Vec::with_capacity(link_targets.len());
@@ -2163,6 +2173,7 @@ pub(super) async fn run_online_fetch_phase(
                         peer_targets: p.peer_targets.clone(),
                         source_sri: sri.to_string(),
                         runtime_abi: None,
+                        script_scope: None,
                         project_scope: scopes.scope(&instance_id, lt)?,
                         project_scope_writes_beside_only: scopes
                             .writes_beside_only(&instance_id, lt),
@@ -2184,6 +2195,7 @@ pub(super) async fn run_online_fetch_phase(
                         peer_targets: p.peer_targets.clone(),
                         source_sri: local_source_sri_for_target(lt),
                         runtime_abi: None,
+                        script_scope: None,
                         project_scope: scopes.scope(&instance_id, lt)?,
                         project_scope_writes_beside_only: scopes
                             .writes_beside_only(&instance_id, lt),

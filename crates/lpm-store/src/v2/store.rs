@@ -382,6 +382,24 @@ impl StoreV2Paths {
         Self::at(root)
     }
 
+    /// Build the path helper rooted at `<lpm_home>/store/v2/` or `v3/` matching `version`.
+    pub fn from_lpm_root_for_version(lpm_root: &LpmRoot, version: StoreVersion) -> Self {
+        match version {
+            StoreVersion::V3 => Self::from_lpm_root_v3(lpm_root),
+            StoreVersion::V1 | StoreVersion::V2 => Self::from_lpm_root(lpm_root),
+        }
+    }
+
+    /// Store version represented by this path layout (`V3` when rooted at `.../v3`, else `V2`).
+    #[inline]
+    pub fn store_version(&self) -> StoreVersion {
+        if self.root.file_name().and_then(|n| n.to_str()) == Some(STORE_V3_VERSION) {
+            StoreVersion::V3
+        } else {
+            StoreVersion::V2
+        }
+    }
+
     /// Build the path helper at an arbitrary base (test seam).
     pub fn at(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
@@ -2752,12 +2770,14 @@ impl Store {
     /// Returns `(dirs_removed, bytes_freed)`.
     pub fn sweep_abandoned_object_staging(&self) -> Result<(usize, u64), LpmError> {
         const ABANDONED_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-        let objects_root = self.paths.objects_root();
-        let entries = match std::fs::read_dir(&objects_root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
-            Err(error) => return Err(error.into()),
-        };
+        let mut entries = Vec::new();
+        for root in [self.paths.objects_root(), self.paths.links_root()] {
+            match std::fs::read_dir(&root) {
+                Ok(found) => entries.extend(found),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         let now = std::time::SystemTime::now();
         let mut removed = 0usize;
         let mut freed_bytes = 0u64;
@@ -3432,6 +3452,37 @@ impl Store {
             &expected_source,
             &actual_patched,
         )
+    }
+
+    /// The content of the source that the entry at `link_dir` was made from, as
+    /// recorded when it was.
+    pub fn link_entry_content(link_dir: &Path) -> Option<String> {
+        super::integrity::read_link_tree_snapshot(link_dir)
+            .map(|snapshot| snapshot.content_integrity)
+    }
+
+    /// Record the files that a build left in the entry at `link_dir`. Its source
+    /// is `source_sri`, which for a folder names where it is and not what is in
+    /// it: then `built_from` tells, and without it nothing is recorded, so that
+    /// the next install compares the files.
+    pub fn record_built_link_snapshot(
+        &self,
+        link_dir: &Path,
+        pkg_dir: &Path,
+        source_sri: &str,
+        built_from: Option<&str>,
+    ) -> Result<(), LpmError> {
+        let (object_dir, current) = self.object_integrity_for_sri(source_sri)?;
+        let source = if has_local_source_sentinel(&object_dir) {
+            let Some(built_from) = built_from else {
+                return Ok(());
+            };
+            built_from.to_owned()
+        } else {
+            current
+        };
+        let built = super::tree_hash::compute_object_tree_integrities(pkg_dir)?;
+        super::integrity::write_tree_snapshot_with_layout_content(link_dir, &source, &built)
     }
 
     /// Verify that a patched project-local virtual store link entry still matches
@@ -6385,7 +6436,7 @@ impl Store {
         }
     }
 
-    fn acquire_build_entry_read_lock(
+    pub fn acquire_build_entry_read_lock(
         &self,
         graph_key_digest: &str,
     ) -> Result<lpm_common::SingleFileSharedLockHandle, LpmError> {
@@ -14628,7 +14679,10 @@ fn link_entry_is_reusable(
     }
     // The tools that write into the entry change what it holds, so its files
     // say nothing about its state. The tree policy compares them anyway.
-    if keeps_tool_output && policy == ObjectIntegrityPolicy::Source && !require_layout_snapshot {
+    let trusts_files =
+        keeps_tool_output && policy == ObjectIntegrityPolicy::Source && !require_layout_snapshot;
+    let is_local_source = has_local_source_sentinel(object_dir);
+    if trusts_files && !is_local_source {
         return Ok(Some(LinkEntryReuseHit::clean_with_warm_eligibility(
             sidecar_mtime,
             false,
@@ -14638,10 +14692,22 @@ fn link_entry_is_reusable(
         Some(digest) => Cow::Borrowed(digest.as_str()),
         None => Cow::Owned(object_integrity_for_link(object_dir, source_sri, policy)?),
     };
+    // A folder can change under the same key, so its copy is good for as long as
+    // the folder is the one it was made from.
+    if trusts_files
+        && let Some(snapshot) = sidecar
+            .tree_snapshot
+            .as_ref()
+            .cloned()
+            .or_else(|| read_tree_snapshot(dir))
+    {
+        return Ok((snapshot.content_integrity == expected.as_ref())
+            .then(|| LinkEntryReuseHit::clean_with_warm_eligibility(sidecar_mtime, false)));
+    }
     let source_policy = policy == ObjectIntegrityPolicy::Source
         && verified_object_digest
             .and_then(VerifiedObjectIntegrity::uses_source_integrity)
-            .unwrap_or_else(|| !has_local_source_sentinel(object_dir));
+            .unwrap_or(!is_local_source);
     pkg_probe.pop();
     pkg_probe.push(LINK_BUILD_MARKER);
     let source_shallow_eligible = source_policy && pkg_probe.symlink_metadata().is_err();

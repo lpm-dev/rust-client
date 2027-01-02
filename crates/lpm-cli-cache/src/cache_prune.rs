@@ -69,6 +69,10 @@ use super::cache::PruneFlags;
 
 mod inventory;
 
+/// How long a package in the global store stays after it was last installed or
+/// linked, although no known project uses it.
+pub const RECENT_LINKS: Age = Age::seconds(30 * 86_400);
+
 /// Outcome of a prune walk. Used by the human + JSON emitters; tests
 /// also assert against this shape directly so the algorithm can be
 /// unit-tested without spawning the CLI.
@@ -87,6 +91,9 @@ pub struct PruneSummary {
     pub link_entries_total: usize,
     /// Graph-keys marked as reachable from some project's roots.
     pub link_entries_reachable: usize,
+    /// Link entries that no project uses, kept because they were installed or
+    /// linked within [`RECENT_LINKS`].
+    pub link_entries_kept_recent: usize,
     /// Orphan link entries — pruneable per the algorithm.
     pub link_entries_orphaned: Vec<PathBuf>,
     /// `objects/<sri>/` entries on disk before the walk.
@@ -174,6 +181,13 @@ pub struct PruneSummary {
     /// without this field the JSON envelope would look identical to a
     /// successful no-op sweep.
     pub tombstone_sweep_error: Option<String>,
+    /// `--project` mode: the other registered projects that link to a package
+    /// this prune removes.
+    pub other_projects_affected: Vec<PathBuf>,
+    /// As [`Self::other_projects_affected`], for the folders of global tools.
+    pub global_tools_affected: Vec<PathBuf>,
+    /// `--project` mode: why a project or tool may be missing from these lists.
+    pub other_projects_unknown: Option<String>,
     live_graph_keys: HashSet<String>,
 }
 
@@ -205,7 +219,7 @@ struct PruneDiscovery {
     projects: Arc<[PathBuf]>,
     root_link_dirs: Vec<HashSet<PathBuf>>,
     registry_entries_dropped: usize,
-    pending_registry_write: Option<known_projects::Registry>,
+    missing_projects: Vec<PathBuf>,
     sweep_copy_owners: bool,
     analysis: PruneAnalysis,
     tombstones_pending: usize,
@@ -290,6 +304,7 @@ pub fn apply_for_doctor(
 ) -> Result<PruneSummary, LpmError> {
     let flags = PruneFlags {
         apply: true,
+        keep_recent_links: Some(RECENT_LINKS),
         ..PruneFlags::default()
     };
     let prune_result = execute_prune(root, &flags);
@@ -326,7 +341,10 @@ pub fn preview_for_profile(root: &LpmRoot) -> Result<Option<PruneSummary>, LpmEr
                 .into(),
         ));
     }
-    let flags = PruneFlags::default();
+    let flags = PruneFlags {
+        keep_recent_links: Some(RECENT_LINKS),
+        ..PruneFlags::default()
+    };
     let v2_store = V2Store::from_lpm_root_for_version(root, lpm_store::StoreVersion::V2);
     let v3_store = V2Store::from_lpm_root_for_version(root, lpm_store::StoreVersion::V3);
     try_with_shared_lock_readonly_fallback(root.store_lock(), || {
@@ -340,6 +358,19 @@ fn execute_prune(root: &LpmRoot, flags: &PruneFlags<'_>) -> Result<PruneSummary,
     let max_age = flags.max_age;
 
     if flags.apply {
+        // A script of the install may be what runs this, so the wait has an end.
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+        std::fs::create_dir_all(root.store_root())?;
+        let _no_undoable_install = lpm_common::acquire_single_file_exclusive_lock_within(
+            root.undoable_installs_lock(),
+            WAIT,
+        )?
+        .ok_or_else(|| {
+            LpmError::Store(
+                "cache prune: a workspace install is still running; try again when it finishes"
+                    .into(),
+            )
+        })?;
         with_exclusive_lock(root.store_lock(), || {
             run_all_virtual_stores_locked(root, &v2_store, &v3_store, flags, max_age)
         })
@@ -375,7 +406,7 @@ fn run_all_virtual_stores_locked(
         }
     }
     let discovery = discover_prune_inputs(root, &stores, flags, true)?;
-    let pending_registry_write = discovery.pending_registry_write;
+    let missing_projects = discovery.missing_projects;
     let sweep_copy_owners = discovery.sweep_copy_owners;
     let mut roots = discovery.root_link_dirs.into_iter();
     let v2_roots = roots.next().expect("v2 store must have a root set");
@@ -395,6 +426,16 @@ fn run_all_virtual_stores_locked(
         if let Some(directory) = directory {
             inventory::validate_deletion_parents(directory, store, plan)?;
         }
+    }
+    let others = flags
+        .project
+        .is_some()
+        .then(|| other_projects_losing_packages(root, &stores, &discovery.projects, [&v2, &v3]));
+    if let Some(project) = missing_projects.iter().find(|project| project.exists()) {
+        return Err(LpmError::Store(format!(
+            "cache prune: {} was missing and is back; nothing was removed, run the command again",
+            project.display()
+        )));
     }
     let mut extra_freed_bytes = 0u64;
     if flags.apply {
@@ -432,8 +473,8 @@ fn run_all_virtual_stores_locked(
         }
         // Rewrite `known-projects.json` and sweep copy owners AFTER freeing
         // orphaned store objects so a 100%-full disk reclaims space first.
-        if let Some(registry) = pending_registry_write {
-            known_projects::write(&root.known_projects(), &registry)?;
+        if !missing_projects.is_empty() {
+            known_projects::forget_missing(&root.known_projects(), &missing_projects)?;
         }
         if sweep_copy_owners {
             lpm_store::CopyOwners::of(root).sweep()?;
@@ -441,6 +482,18 @@ fn run_all_virtual_stores_locked(
     }
     let mut summary = merge_prune_summaries(v2, v3);
     add_removed_bytes(&mut summary.bytes_freed_or_eligible, extra_freed_bytes);
+    if let Some((affected, unknown)) = others {
+        // The registry holds real paths.
+        let tools = root.global_root();
+        let tools = tools.canonicalize().unwrap_or(tools);
+        (
+            summary.global_tools_affected,
+            summary.other_projects_affected,
+        ) = affected
+            .into_iter()
+            .partition(|project| project.starts_with(&tools));
+        summary.other_projects_unknown = unknown;
+    }
     summary.observed_physical_bytes_freed = free_before.and_then(|before| {
         lpm_common::filesystem_available_bytes(v3_store.paths().root())?.checked_sub(before)
     });
@@ -459,6 +512,9 @@ fn merge_prune_summaries(mut left: PruneSummary, right: PruneSummary) -> PruneSu
     left.link_entries_reachable = left
         .link_entries_reachable
         .saturating_add(right.link_entries_reachable);
+    left.link_entries_kept_recent = left
+        .link_entries_kept_recent
+        .saturating_add(right.link_entries_kept_recent);
     left.link_entries_orphaned
         .extend(right.link_entries_orphaned);
     left.object_entries_total = left
@@ -538,8 +594,8 @@ fn run_locked(
     handle_tombstones: bool,
     discovery: Option<StoreDiscovery>,
 ) -> Result<PruneSummary, LpmError> {
-    let (store_discovery, pending_registry_write, sweep_copy_owners) = match discovery {
-        Some(d) => (Some(d), None, false),
+    let (store_discovery, missing_projects, sweep_copy_owners) = match discovery {
+        Some(d) => (Some(d), Vec::new(), false),
         None => {
             let stores = [v2_store];
             let d = discover_prune_inputs(root, &stores, flags, true)?;
@@ -554,7 +610,7 @@ fn run_locked(
                     tombstones_pending: d.tombstones_pending,
                     tombstone_count_error: d.tombstone_count_error,
                 }),
-                d.pending_registry_write,
+                d.missing_projects,
                 d.sweep_copy_owners,
             )
         }
@@ -575,8 +631,8 @@ fn run_locked(
         if let Ok(freed) = sweep_abandoned_store_clean_retirements(&root.store_root()) {
             add_removed_bytes(&mut summary.bytes_freed_or_eligible, freed);
         }
-        if let Some(registry) = pending_registry_write {
-            known_projects::write(&root.known_projects(), &registry)?;
+        if !missing_projects.is_empty() {
+            known_projects::forget_missing(&root.known_projects(), &missing_projects)?;
         }
         if sweep_copy_owners {
             lpm_store::CopyOwners::of(root).sweep()?;
@@ -1370,7 +1426,10 @@ pub fn compute_prune_stats_for_stores(
     root: &LpmRoot,
     stores: &[V2Store],
 ) -> Result<Vec<PruneStats>, LpmError> {
-    let flags = PruneFlags::default();
+    let flags = PruneFlags {
+        keep_recent_links: Some(RECENT_LINKS),
+        ..PruneFlags::default()
+    };
     let store_refs = stores.iter().collect::<Vec<_>>();
     let discovery = discover_prune_inputs(root, &store_refs, &flags, false)?;
     stores
@@ -1397,6 +1456,169 @@ pub fn compute_prune_stats_for_stores(
         .collect()
 }
 
+/// The `links` folder of each store, with the store's version.
+struct LinkRoots {
+    paths: Vec<PathBuf>,
+    versions: Vec<lpm_store::StoreVersion>,
+}
+
+impl LinkRoots {
+    fn of(stores: &[&V2Store]) -> Self {
+        Self {
+            paths: stores
+                .iter()
+                .map(|store| {
+                    std::fs::canonicalize(store.paths().links_root())
+                        .unwrap_or_else(|_| store.paths().links_root())
+                })
+                .collect(),
+            versions: stores
+                .iter()
+                .map(|store| store.paths().store_version())
+                .collect(),
+        }
+    }
+
+    /// Adds the entries `project` links to, to the set of the store that holds
+    /// each.
+    fn collect_linked_from(
+        &self,
+        project: &Path,
+        linked: &mut [HashSet<PathBuf>],
+    ) -> Result<(), LpmError> {
+        collect_project_link_roots_for_stores(project, &self.paths, linked)?;
+        if let Some(manifest) = read_project_manifest(project)?
+            && let Some(version) = manifest.global_store
+        {
+            // The manifest also names the packages only the project's hidden
+            // fallback links to.
+            for ((links_root, linked), store_version) in
+                self.paths.iter().zip(linked).zip(&self.versions)
+            {
+                if *store_version == version {
+                    linked.extend(
+                        manifest
+                            .store_keys
+                            .iter()
+                            .map(|key| links_root.join(key))
+                            .filter(|entry| entry.is_dir()),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The folders whose packages the installed global tools run from. Each is in the
+/// project registry too, unless that was lost, or a linked checkout moved.
+fn installed_global_tools(root: &LpmRoot) -> Vec<PathBuf> {
+    let Ok(manifest) = lpm_global::read_for(root) else {
+        return Vec::new();
+    };
+    manifest
+        .packages
+        .values()
+        .filter_map(|tool| match tool.source {
+            lpm_global::PackageSource::LocalLink => {
+                tool.saved_spec.strip_prefix("link:").map(PathBuf::from)
+            }
+            _ => Some(root.global_root().join(&tool.root)),
+        })
+        .filter_map(|dir| dir.canonicalize().ok())
+        .collect()
+}
+
+/// The importers that link into the global store and that the store's own records
+/// lead to, whether the project registry has them or not: it may have been lost.
+fn recorded_global_importers(root: &LpmRoot) -> Vec<PathBuf> {
+    let tools = installed_global_tools(root);
+    let mut importers = Vec::new();
+    for folder in lpm_store::CopyOwners::of(root)
+        .owners()
+        .into_iter()
+        .chain(tools.iter().cloned())
+    {
+        if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(&folder) {
+            importers.push(workspace.root);
+            importers.extend(workspace.members.into_iter().map(|member| member.path));
+        }
+        importers.push(folder);
+    }
+    importers.retain(|dir| lpm_common::modules_yaml::may_link_into_global_store(dir));
+    importers.extend(tools);
+    importers
+        .into_iter()
+        .filter_map(|dir| dir.canonicalize().ok())
+        .filter(|dir| dir.is_dir())
+        .collect()
+}
+
+/// The registered projects outside `named` that link to an entry the `plans`
+/// remove, and why the list may be incomplete. A plan keeps everything that a
+/// kept entry depends on, so the entries a project links to directly are enough
+/// to tell.
+fn other_projects_losing_packages(
+    root: &LpmRoot,
+    stores: &[&V2Store; 2],
+    named: &[PathBuf],
+    plans: [&PruneSummary; 2],
+) -> (Vec<PathBuf>, Option<String>) {
+    let link_roots = LinkRoots::of(stores);
+    let removed: HashSet<PathBuf> = link_roots
+        .paths
+        .iter()
+        .zip(plans)
+        .flat_map(|(links_root, plan)| {
+            plan.link_entries_orphaned
+                .iter()
+                .filter_map(|entry| entry.file_name())
+                .map(|name| links_root.join(name))
+        })
+        .collect();
+    if removed.is_empty() {
+        return (Vec::new(), None);
+    }
+    let registry = match known_projects::try_load(&root.known_projects()) {
+        Ok(registry) => registry,
+        Err(known_projects::LoadError::NotFound) => {
+            return (Vec::new(), Some("no project registry".into()));
+        }
+        Err(error) => return (Vec::new(), Some(error.to_string())),
+    };
+    let mut affected = Vec::new();
+    let mut unknown = None;
+    let registered = registry.projects.into_iter().map(|entry| entry.path);
+    let projects: std::collections::BTreeSet<PathBuf> =
+        registered.chain(recorded_global_importers(root)).collect();
+    for project in projects {
+        match std::fs::metadata(&project) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                unknown = Some(prune_inspection_error(&project, error).to_string());
+                continue;
+            }
+            Ok(_) => {}
+        }
+        if named
+            .iter()
+            .any(|known| lpm_workspace::is_same_directory(known, &project))
+        {
+            continue;
+        }
+        let mut linked = vec![HashSet::new(); stores.len()];
+        match link_roots.collect_linked_from(&project, &mut linked) {
+            Ok(()) => {
+                if linked.iter().flatten().any(|entry| removed.contains(entry)) {
+                    affected.push(project);
+                }
+            }
+            Err(error) => unknown = Some(error.to_string()),
+        }
+    }
+    (affected, unknown)
+}
+
 fn discover_prune_inputs(
     root: &LpmRoot,
     stores: &[&V2Store],
@@ -1406,7 +1628,7 @@ fn discover_prune_inputs(
     let registry_path = root.known_projects();
     let mut projects = Vec::new();
     let mut registry_entries_dropped = 0usize;
-    let mut pending_registry_write = None;
+    let mut missing_projects = Vec::new();
     let mut sweep_copy_owners = false;
     let mut analysis = PruneAnalysis::Available;
 
@@ -1422,16 +1644,29 @@ fn discover_prune_inputs(
                 "cache prune: --project {explicit} must be a directory"
             )));
         }
-        projects.push(project);
+        // A workspace's members may link into the store while its root doesn't.
+        if let Some(workspace) = lpm_workspace::discover_workspace(&project)
+            .map_err(|error| LpmError::Workspace(error.to_string()))?
+        {
+            projects.push(workspace.root);
+            projects.extend(workspace.members.into_iter().map(|member| member.path));
+        }
+        if !projects
+            .iter()
+            .any(|known| lpm_workspace::is_same_directory(known, &project))
+        {
+            projects.push(project);
+        }
     } else {
         match known_projects::try_load(&registry_path) {
-            Ok(mut registry) => {
-                let before = registry.projects.len();
-                let mut surviving = Vec::with_capacity(registry.projects.len());
+            Ok(registry) => {
+                projects.reserve(registry.projects.len());
                 for entry in registry.projects {
                     match std::fs::metadata(&entry.path) {
-                        Ok(meta) if meta.is_dir() => surviving.push(entry),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Ok(meta) if meta.is_dir() => projects.push(entry.path),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            missing_projects.push(entry.path);
+                        }
                         Ok(_) => {
                             return Err(LpmError::Store(format!(
                                 "cache prune: registered project is not a directory: {}",
@@ -1441,16 +1676,13 @@ fn discover_prune_inputs(
                         Err(error) => return Err(prune_inspection_error(&entry.path, error)),
                     }
                 }
-                registry.projects = surviving;
-                registry_entries_dropped = before.saturating_sub(registry.projects.len());
-                projects.reserve(registry.projects.len());
-                projects.extend(registry.projects.iter().map(|entry| entry.path.clone()));
-                if flags.apply {
-                    if registry_entries_dropped > 0 {
-                        pending_registry_write = Some(registry);
+                for importer in recorded_global_importers(root) {
+                    if !projects.contains(&importer) {
+                        projects.push(importer);
                     }
-                    sweep_copy_owners = true;
                 }
+                registry_entries_dropped = missing_projects.len();
+                sweep_copy_owners = flags.apply;
             }
             Err(known_projects::LoadError::NotFound) => {
                 analysis = PruneAnalysis::RegistryMissing;
@@ -1461,19 +1693,13 @@ fn discover_prune_inputs(
         }
     }
 
-    let links_roots = stores
-        .iter()
-        .map(|store| {
-            std::fs::canonicalize(store.paths().links_root())
-                .unwrap_or_else(|_| store.paths().links_root())
-        })
-        .collect::<Vec<_>>();
+    let link_roots = LinkRoots::of(stores);
     let mut root_link_dirs = vec![HashSet::new(); stores.len()];
     #[cfg(all(test, unix))]
     let mut project_scans = 0usize;
     if analysis == PruneAnalysis::Available {
         for project in projects.iter() {
-            collect_project_link_roots_for_stores(project, &links_roots, &mut root_link_dirs)?;
+            link_roots.collect_linked_from(project, &mut root_link_dirs)?;
             #[cfg(all(test, unix))]
             {
                 project_scans = project_scans.saturating_add(1);
@@ -1491,7 +1717,7 @@ fn discover_prune_inputs(
         projects: projects.into(),
         root_link_dirs,
         registry_entries_dropped,
-        pending_registry_write,
+        missing_projects,
         sweep_copy_owners,
         analysis,
         tombstones_pending,
@@ -1571,6 +1797,7 @@ fn compute_prune(
                 registry_entries_dropped,
                 link_entries_total: 0,
                 link_entries_reachable: 0,
+                link_entries_kept_recent: 0,
                 link_entries_orphaned: Vec::new(),
                 object_entries_total: 0,
                 object_entries_reachable: 0,
@@ -1599,6 +1826,9 @@ fn compute_prune(
                 registry_corrupt_reason,
                 tombstone_count_error,
                 tombstone_sweep_error: None,
+                other_projects_affected: Vec::new(),
+                global_tools_affected: Vec::new(),
+                other_projects_unknown: None,
                 live_graph_keys: HashSet::new(),
             },
             PruneStats {
@@ -1623,6 +1853,12 @@ fn compute_prune(
     // `/var/folders/...` symlink-shape requires the canonical compare;
     // The strict inventory rejects redirected entries. Deletion uses the
     // raw child path relative to the retained store directory.
+    // No age is less than zero, but that of a record from the future would be.
+    let age_to_keep = max_age.filter(|age| *age > Age::ZERO);
+    let link_max_age = match max_age {
+        Some(_) => age_to_keep,
+        None => flags.keep_recent_links,
+    };
     let mut all_link_entries = Vec::new();
     let mut root_link_indices = Vec::with_capacity(root_link_dirs.len());
     inventory::walk_link_entries(v2_store, |raw_dir, canonical_dir, meta| {
@@ -1636,7 +1872,8 @@ fn compute_prune(
             root_link_indices.push(index);
         }
         let sidecar_path = raw_dir.join(lpm_store::v2::LINK_META_FILENAME);
-        let last_referenced_at = max_age.map(|_| meta.effective_last_referenced_at(&sidecar_path));
+        let last_referenced_at =
+            link_max_age.map(|_| meta.effective_last_referenced_at(&sidecar_path));
         let object_segment = (!meta.linked_directory).then(|| {
             meta.object_path
                 .strip_prefix("objects/")
@@ -1676,20 +1913,11 @@ fn compute_prune(
     let mut reachable = vec![false; all_link_entries.len()];
     let mut reachable_count = 0usize;
     let mut frontier = root_link_indices;
-    if let Some(max_age) = max_age {
-        let now = Timestamp::now();
-        frontier.extend(
-            all_link_entries
-                .iter()
-                .enumerate()
-                .filter_map(|(index, entry)| {
-                    entry
-                        .last_referenced_at
-                        .filter(|last_seen| now - *last_seen < max_age)
-                        .map(|_| index)
-                }),
-        );
-    }
+    let objects = v2_store.object_dirs_for_prune()?;
+    let complete_objects = objects
+        .iter()
+        .map(|(_, segment)| segment.as_str())
+        .collect::<HashSet<_>>();
     while let Some(index) = frontier.pop() {
         if reachable[index] {
             continue;
@@ -1702,6 +1930,38 @@ fn compute_prune(
             frontier.push(*target_index);
         }
     }
+    let mut link_entries_kept_recent = 0usize;
+    if let Some(link_max_age) = link_max_age {
+        let now = Timestamp::now();
+        let usable = usable_link_entries(&all_link_entries, &by_digest, |segment| {
+            complete_objects.contains(segment)
+                || v2_store.adopted_link_dir_for_segment(segment).is_some()
+        });
+        frontier.extend(
+            all_link_entries
+                .iter()
+                .enumerate()
+                .filter(|(index, entry)| {
+                    usable[*index]
+                        && entry
+                            .last_referenced_at
+                            .is_some_and(|last_seen| now - last_seen < link_max_age)
+                })
+                .map(|(index, _)| index),
+        );
+        while let Some(index) = frontier.pop() {
+            if !std::mem::replace(&mut reachable[index], true) {
+                link_entries_kept_recent += 1;
+                frontier.extend(
+                    all_link_entries[index]
+                        .dependency_graph_keys
+                        .iter()
+                        .filter_map(|key| by_digest.get(key.as_str()).copied()),
+                );
+            }
+        }
+    }
+    reachable_count += link_entries_kept_recent;
 
     let orphan_link_indices = reachable
         .iter()
@@ -1753,12 +2013,6 @@ fn compute_prune(
         HashSet::new()
     };
 
-    let objects = v2_store.object_dirs_for_prune()?;
-    let complete_objects = objects
-        .iter()
-        .map(|(_, segment)| segment.as_str())
-        .collect::<HashSet<_>>();
-
     // Retain store objects referenced by project-local virtual stores
     // (`<project>/node_modules/.lpm/`). Pass 1 collects and unions owned
     // `store_keys` from every importer's `.manifest.json` keyed by canonical
@@ -1805,7 +2059,7 @@ fn compute_prune(
             adopted_objects_to_promote.push(segment.clone());
         }
     }
-    let max_age_std = max_age.and_then(|age| Duration::try_from(age).ok());
+    let max_age_std = age_to_keep.and_then(|age| Duration::try_from(age).ok());
     for (object_dir, segment) in objects {
         object_entries_total += 1;
         if !object_referenced_segments.contains(segment.as_str()) {
@@ -1865,6 +2119,11 @@ fn compute_prune(
             registry_entries_dropped,
             link_entries_total,
             link_entries_reachable: reachable_count,
+            link_entries_kept_recent: if max_age.is_none() {
+                link_entries_kept_recent
+            } else {
+                0
+            },
             link_entries_orphaned,
             object_entries_total,
             object_entries_reachable: object_referenced_segments.len(),
@@ -1893,10 +2152,43 @@ fn compute_prune(
             registry_corrupt_reason,
             tombstone_count_error,
             tombstone_sweep_error: None,
+            other_projects_affected: Vec::new(),
+            global_tools_affected: Vec::new(),
+            other_projects_unknown: None,
             live_graph_keys,
         },
         stats,
     ))
+}
+
+/// Which entries a project could still link to: an interrupted install may have
+/// left one without its source object, or without a package it depends on.
+fn usable_link_entries(
+    entries: &[PruneLinkEntry],
+    by_digest: &HashMap<&str, usize>,
+    has_object: impl Fn(&str) -> bool,
+) -> Vec<bool> {
+    let mut usable = vec![true; entries.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
+    let mut broken = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let mut is_whole = entry.object_segment.as_deref().is_none_or(&has_object);
+        for dependency in &entry.dependency_graph_keys {
+            match by_digest.get(dependency.as_str()) {
+                Some(target) => dependents[*target].push(index),
+                None => is_whole = false,
+            }
+        }
+        if !is_whole {
+            broken.push(index);
+        }
+    }
+    while let Some(index) = broken.pop() {
+        if std::mem::replace(&mut usable[index], false) {
+            broken.extend(&dependents[index]);
+        }
+    }
+    usable
 }
 
 /// Count pending global-uninstall tombstones, capturing any
@@ -2001,124 +2293,141 @@ fn collect_project_hoisted_v2_references(
     Ok(())
 }
 
-fn collect_project_local_store_manifest(
-    project: &Path,
-    stores_with_keys: &mut std::collections::BTreeMap<PathBuf, HashSet<String>>,
-) -> Result<(), LpmError> {
-    let local_nm = project.join("node_modules");
-    let local_lpm = local_nm.join(".lpm");
-    let local_store_real = local_nm
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
-        && local_lpm
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m));
+/// What a project's ownership manifest says about the packages it links to.
+struct ProjectManifest {
+    virtual_store_rel: Option<String>,
+    /// The global store the project links into, if it uses one.
+    global_store: Option<lpm_store::StoreVersion>,
+    store_keys: HashSet<String>,
+}
+
+/// Read `<project>/node_modules/.lpm/.manifest.json`. `None` when the project
+/// has no store folder or no manifest; an unreadable manifest is an error,
+/// because pruning without it could delete packages the project uses.
+fn read_project_manifest(project: &Path) -> Result<Option<ProjectManifest>, LpmError> {
     #[derive(serde::Deserialize)]
-    struct ProjectLocalManifestSummary {
+    struct ManifestSummary {
         schema_version: u32,
         #[serde(default)]
         virtual_store_rel: Option<String>,
         store_keys: Vec<String>,
     }
 
+    let local_nm = project.join("node_modules");
+    let local_lpm = local_nm.join(".lpm");
+    let is_real_dir = |path: &Path| {
+        path.symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+    };
+    if !is_real_dir(&local_nm) || !is_real_dir(&local_lpm) {
+        return Ok(None);
+    }
     let manifest_path = local_lpm.join(".manifest.json");
-    let mut manifest_store_keys: HashSet<String> = HashSet::new();
-    let resolved_store = if !local_store_real {
-        local_lpm
-    } else {
-        match lpm_common::read_text_file_capped_nofollow(&manifest_path, 16 * 1024 * 1024) {
-            Ok(text) => {
-                let parsed: ProjectLocalManifestSummary =
-                    serde_json::from_str(&text).map_err(|err| {
-                        LpmError::Store(format!(
-                            "cache prune: cannot inspect {}: invalid manifest ({err}); no pruning plan is safe with unreadable state",
-                            manifest_path.display()
-                        ))
-                    })?;
-                if parsed.schema_version != 1 {
+    let text = match lpm_common::read_text_file_capped_nofollow(&manifest_path, 16 * 1024 * 1024) {
+        Ok(text) => text,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
+        Err(err) => {
+            return Err(LpmError::Store(format!(
+                "cache prune: cannot inspect {}: {err}; no pruning plan is safe with unreadable state",
+                manifest_path.display()
+            )));
+        }
+    };
+    let parsed: ManifestSummary = serde_json::from_str(&text).map_err(|err| {
+        LpmError::Store(format!(
+            "cache prune: cannot inspect {}: invalid manifest ({err}); no pruning plan is safe with unreadable state",
+            manifest_path.display()
+        ))
+    })?;
+    if parsed.schema_version != 1 {
+        return Err(LpmError::Store(format!(
+            "cache prune: cannot inspect {}: unsupported manifest schema {}; no pruning plan is safe with unreadable state",
+            manifest_path.display(),
+            parsed.schema_version
+        )));
+    }
+    let mut store_keys = HashSet::with_capacity(parsed.store_keys.len());
+    for key in parsed.store_keys {
+        let mut comps = Path::new(&key).components();
+        let single_normal =
+            matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none();
+        if key.is_empty()
+            || key.starts_with('.')
+            || key.contains('/')
+            || key.contains('\\')
+            || key.contains(':')
+            || !single_normal
+        {
+            return Err(LpmError::Store(format!(
+                "cache prune: cannot inspect {}: invalid store key {:?}; no pruning plan is safe with unreadable state",
+                manifest_path.display(),
+                key
+            )));
+        }
+        store_keys.insert(key);
+    }
+    Ok(Some(ProjectManifest {
+        global_store: parsed
+            .virtual_store_rel
+            .as_deref()
+            .and_then(lpm_store::v2::parse_global_virtual_store_rel_tag),
+        virtual_store_rel: parsed.virtual_store_rel,
+        store_keys,
+    }))
+}
+
+fn collect_project_local_store_manifest(
+    project: &Path,
+    stores_with_keys: &mut std::collections::BTreeMap<PathBuf, HashSet<String>>,
+) -> Result<(), LpmError> {
+    let local_lpm = project.join("node_modules").join(".lpm");
+    let (rel, manifest_store_keys) = match read_project_manifest(project)? {
+        Some(manifest) if manifest.global_store.is_some() => return Ok(()),
+        Some(manifest) => (manifest.virtual_store_rel, manifest.store_keys),
+        None => (None, HashSet::new()),
+    };
+    let resolved_store = match rel.as_deref() {
+        None | Some("") | Some(".") => local_lpm,
+        Some(rel) => {
+            let rel_path = Path::new(rel);
+            let valid_rel = !rel_path.is_absolute()
+                && !rel_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::Prefix(_)));
+            let resolved = valid_rel
+                .then(|| local_lpm.join(rel_path))
+                .and_then(|candidate| {
+                    let canonical_project = project.canonicalize().ok()?;
+                    let canonical_candidate = candidate.canonicalize().ok()?;
+                    if canonical_candidate.file_name().and_then(|n| n.to_str()) != Some(".lpm") {
+                        return None;
+                    }
+                    let candidate_nm = canonical_candidate.parent()?;
+                    if candidate_nm.file_name().and_then(|n| n.to_str()) != Some("node_modules") {
+                        return None;
+                    }
+                    let ancestor = candidate_nm.parent()?;
+                    if !canonical_project.starts_with(ancestor) {
+                        return None;
+                    }
+                    let nm_meta = candidate_nm.symlink_metadata().ok()?;
+                    let lpm_meta = canonical_candidate.symlink_metadata().ok()?;
+                    (nm_meta.is_dir()
+                        && !lpm_common::is_symlink_or_junction(&nm_meta)
+                        && lpm_meta.is_dir()
+                        && !lpm_common::is_symlink_or_junction(&lpm_meta))
+                    .then_some(canonical_candidate)
+                });
+            match resolved {
+                Some(path) => path,
+                None if !manifest_store_keys.is_empty() => {
                     return Err(LpmError::Store(format!(
-                        "cache prune: cannot inspect {}: unsupported manifest schema {}; no pruning plan is safe with unreadable state",
-                        manifest_path.display(),
-                        parsed.schema_version
+                        "cache prune: cannot resolve virtual_store_rel {:?} in {}; no pruning plan is safe with unreadable state",
+                        rel,
+                        local_lpm.join(".manifest.json").display()
                     )));
                 }
-                for key in parsed.store_keys {
-                    let mut comps = Path::new(&key).components();
-                    let single_normal =
-                        matches!(comps.next(), Some(std::path::Component::Normal(_)))
-                            && comps.next().is_none();
-                    if key.is_empty()
-                        || key.starts_with('.')
-                        || key.contains('/')
-                        || key.contains('\\')
-                        || key.contains(':')
-                        || !single_normal
-                    {
-                        return Err(LpmError::Store(format!(
-                            "cache prune: cannot inspect {}: invalid store key {:?}; no pruning plan is safe with unreadable state",
-                            manifest_path.display(),
-                            key
-                        )));
-                    }
-                    manifest_store_keys.insert(key);
-                }
-                match parsed.virtual_store_rel.as_deref() {
-                    None | Some("") | Some(".") => local_lpm,
-                    Some(rel) => {
-                        let rel_path = Path::new(rel);
-                        let valid_rel = !rel_path.is_absolute()
-                            && !rel_path
-                                .components()
-                                .any(|c| matches!(c, std::path::Component::Prefix(_)));
-                        let resolved =
-                            valid_rel
-                                .then(|| local_lpm.join(rel_path))
-                                .and_then(|candidate| {
-                                    let canonical_project = project.canonicalize().ok()?;
-                                    let canonical_candidate = candidate.canonicalize().ok()?;
-                                    if canonical_candidate.file_name().and_then(|n| n.to_str())
-                                        != Some(".lpm")
-                                    {
-                                        return None;
-                                    }
-                                    let candidate_nm = canonical_candidate.parent()?;
-                                    if candidate_nm.file_name().and_then(|n| n.to_str())
-                                        != Some("node_modules")
-                                    {
-                                        return None;
-                                    }
-                                    let ancestor = candidate_nm.parent()?;
-                                    if !canonical_project.starts_with(ancestor) {
-                                        return None;
-                                    }
-                                    let nm_meta = candidate_nm.symlink_metadata().ok()?;
-                                    let lpm_meta = canonical_candidate.symlink_metadata().ok()?;
-                                    (nm_meta.is_dir()
-                                        && !lpm_common::is_symlink_or_junction(&nm_meta)
-                                        && lpm_meta.is_dir()
-                                        && !lpm_common::is_symlink_or_junction(&lpm_meta))
-                                    .then_some(canonical_candidate)
-                                });
-                        match resolved {
-                            Some(path) => path,
-                            None if !manifest_store_keys.is_empty() => {
-                                return Err(LpmError::Store(format!(
-                                    "cache prune: cannot resolve virtual_store_rel {:?} in {}; no pruning plan is safe with unreadable state",
-                                    rel,
-                                    manifest_path.display()
-                                )));
-                            }
-                            None => local_lpm,
-                        }
-                    }
-                }
-            }
-            Err(lpm_common::BoundedReadError::NotFound { .. }) => local_lpm,
-            Err(err) => {
-                return Err(LpmError::Store(format!(
-                    "cache prune: cannot inspect {}: {err}; no pruning plan is safe with unreadable state",
-                    manifest_path.display()
-                )));
+                None => local_lpm,
             }
         }
     };
@@ -2432,8 +2741,8 @@ pub fn parse_max_age(s: &str) -> Result<Age, String> {
     let num: i64 = num_str
         .parse()
         .map_err(|_| format!("invalid number in --max-age {s}"))?;
-    if num <= 0 {
-        return Err(format!("--max-age must be positive, got {s}"));
+    if num < 0 {
+        return Err(format!("--max-age must not be negative, got {s}"));
     }
     num.checked_mul(unit_secs)
         .map(Age::seconds)
@@ -2697,6 +3006,19 @@ fn emit_human(summary: &PruneSummary, applied: bool, elapsed: Duration) -> Resul
             format_bytes(summary.bytes_freed_or_eligible),
         ));
     }
+    if summary.link_entries_kept_recent > 0 {
+        install_ui::phase_untrusted(&format!(
+            "Kept {} more package{} because of an install in the last 30 days; `--max-age 0d` removes \
+             them too",
+            summary.link_entries_kept_recent,
+            if summary.link_entries_kept_recent == 1 {
+                ""
+            } else {
+                "s"
+            },
+        ));
+    }
+    warn_about_other_projects(summary, applied);
     if applied && summary.tombstones_swept > 0 {
         install_ui::done_untrusted(&format!(
             "Swept {} global-install tombstone(s) (freed {})",
@@ -2780,6 +3102,60 @@ fn emit_human(summary: &PruneSummary, applied: bool, elapsed: Duration) -> Resul
         install_ui::done_untrusted(&format!("Done · checked cache in {elapsed}"));
     }
     Ok(())
+}
+
+fn warn_about_other_projects(summary: &PruneSummary, applied: bool) {
+    for (affected, one, many, repair) in [
+        (
+            &summary.other_projects_affected,
+            "other project uses",
+            "other projects use",
+            "To get them back, run `lpm install` there",
+        ),
+        (
+            &summary.global_tools_affected,
+            "global tool uses",
+            "global tools use",
+            "To get them back, run `lpm global update`",
+        ),
+    ] {
+        if affected.is_empty() {
+            continue;
+        }
+        install_ui::warn_untrusted(&format!(
+            "{} packages that {} {}. {repair}. Without `--project`, packages in use are kept.",
+            if applied {
+                "Removed"
+            } else {
+                "--apply would remove"
+            },
+            affected.len(),
+            if affected.len() == 1 { one } else { many },
+        ));
+        for folder in affected.iter().take(HUMAN_ORPHAN_DETAIL_LIMIT) {
+            install_ui::warn_untrusted(&format!(
+                "  {}",
+                sanitize_for_terminal(&folder.display().to_string())
+            ));
+        }
+        if affected.len() > HUMAN_ORPHAN_DETAIL_LIMIT {
+            install_ui::warn_untrusted(&format!(
+                "  ... and {} more",
+                affected.len() - HUMAN_ORPHAN_DETAIL_LIMIT
+            ));
+        }
+    }
+    if let Some(reason) = &summary.other_projects_unknown {
+        install_ui::warn_untrusted(&format!(
+            "Could not check every other project ({}), so some may use packages that {}.",
+            sanitize_for_terminal(reason),
+            if applied {
+                "were removed"
+            } else {
+                "--apply would remove"
+            },
+        ));
+    }
 }
 
 const HUMAN_ORPHAN_DETAIL_LIMIT: usize = 20;
@@ -2876,6 +3252,7 @@ struct PruneJson<'a> {
     registry_entries_dropped: usize,
     link_entries_total: usize,
     link_entries_reachable: usize,
+    link_entries_kept_recent: usize,
     link_entries_orphaned: JsonPaths<'a>,
     object_entries_total: usize,
     object_entries_reachable: usize,
@@ -2904,6 +3281,9 @@ struct PruneJson<'a> {
     tombstone_bytes_freed: u64,
     tombstone_count_error: Option<&'a str>,
     tombstone_sweep_error: Option<&'a str>,
+    other_projects_affected: JsonPaths<'a>,
+    global_tools_affected: JsonPaths<'a>,
+    other_projects_unknown: Option<&'a str>,
 }
 
 fn emit_json(summary: &PruneSummary) -> Result<(), LpmError> {
@@ -2914,6 +3294,7 @@ fn emit_json(summary: &PruneSummary) -> Result<(), LpmError> {
         registry_entries_dropped: summary.registry_entries_dropped,
         link_entries_total: summary.link_entries_total,
         link_entries_reachable: summary.link_entries_reachable,
+        link_entries_kept_recent: summary.link_entries_kept_recent,
         link_entries_orphaned: JsonPaths(&summary.link_entries_orphaned),
         object_entries_total: summary.object_entries_total,
         object_entries_reachable: summary.object_entries_reachable,
@@ -2944,6 +3325,9 @@ fn emit_json(summary: &PruneSummary) -> Result<(), LpmError> {
         tombstone_bytes_freed: summary.tombstone_bytes_freed,
         tombstone_count_error: summary.tombstone_count_error.as_deref(),
         tombstone_sweep_error: summary.tombstone_sweep_error.as_deref(),
+        other_projects_affected: JsonPaths(&summary.other_projects_affected),
+        global_tools_affected: JsonPaths(&summary.global_tools_affected),
+        other_projects_unknown: summary.other_projects_unknown.as_deref(),
     };
     let stdout = std::io::stdout();
     let mut stdout = stdout.lock();
@@ -4597,7 +4981,7 @@ mod tests {
         };
         let discovery = discover_prune_inputs(&root, &[&store], &flags, false).unwrap();
         assert_eq!(discovery.registry_entries_dropped, 1);
-        assert!(discovery.pending_registry_write.is_some());
+        assert_eq!(discovery.missing_projects.len(), 1);
         assert_eq!(
             std::fs::read_to_string(root.known_projects()).unwrap(),
             before_registry,

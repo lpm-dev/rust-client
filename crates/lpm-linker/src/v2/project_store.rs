@@ -39,8 +39,8 @@ pub const PROJECT_STORE_ID_FILENAME: &str = ".store-id";
 /// Hidden private fallback directory inside `<project>/node_modules/.lpm/`.
 pub const PROJECT_HIDDEN_NODE_MODULES: &str = "node_modules";
 
-const PROJECT_MANIFEST_SCHEMA_VERSION: u32 = 1;
-const PROJECT_MANIFEST_LAYOUT: &str = "project-local-v2";
+pub(super) const PROJECT_MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub(super) const PROJECT_MANIFEST_LAYOUT: &str = "project-local-v2";
 const PROJECT_MANIFEST_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const PROJECT_STORE_ID_MAX_BYTES: u64 = 128;
 
@@ -383,6 +383,11 @@ pub fn resolve_virtual_store_root(project_dir: &Path) -> (PathBuf, bool) {
     (project_virtual_store_root(project_dir), false)
 }
 
+pub use lpm_store::v2::{
+    GLOBAL_VIRTUAL_STORE_REL_PREFIX, global_virtual_store_rel_tag,
+    parse_global_virtual_store_rel_tag,
+};
+
 /// Resolve the virtual store root currently recorded in `<project>/node_modules/.lpm/.manifest.json`,
 /// falling back to [`resolve_virtual_store_root`] when no manifest exists.
 ///
@@ -395,7 +400,8 @@ pub fn resolve_installed_virtual_store_root(project_dir: &Path) -> (PathBuf, boo
         && let Some(rel) = manifest.virtual_store_rel.as_deref()
         && let Some(resolved) = resolve_manifest_virtual_store_rel(project_dir, &local_store, rel)
     {
-        let is_shared = !lpm_workspace::is_same_directory(&resolved, &local_store);
+        let is_shared = !manifest.is_global_virtual_store()
+            && !lpm_workspace::is_same_directory(&resolved, &local_store);
         return (resolved, is_shared);
     }
     resolve_virtual_store_root(project_dir)
@@ -406,6 +412,16 @@ fn resolve_manifest_virtual_store_rel(
     local_store: &Path,
     rel: &str,
 ) -> Option<PathBuf> {
+    if let Some(store_version) = parse_global_virtual_store_rel_tag(rel) {
+        let lpm_root = lpm_common::LpmRoot::from_env().ok()?;
+        let links_root =
+            lpm_store::v2::StoreV2Paths::from_lpm_root_for_version(&lpm_root, store_version)
+                .links_root();
+        let store_ok = links_root
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m));
+        return store_ok.then_some(links_root);
+    }
     let local_nm = local_store.parent()?;
     let local_nm_ok = local_nm
         .symlink_metadata()
@@ -988,6 +1004,11 @@ pub struct ProjectOwnershipManifest {
     /// `None` indicates a pre-upgrade manifest written before bin shims were recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bin_shims: Option<Vec<String>>,
+    /// Whose packages those of a global-store project's that no other project
+    /// shares are. A copy of the project links to the original's until it is
+    /// installed, and has another id from then on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packages_owner: Option<String>,
 }
 
 pub(super) fn is_safe_bin_shim_filename(name: &str) -> bool {
@@ -1011,6 +1032,17 @@ fn key_dir_matches_package_name(key_dir: &str, pkg_name: &str) -> bool {
     key_dir
         .strip_prefix(&encoded_prefix)
         .is_some_and(|rest| rest.starts_with('@'))
+}
+
+/// The package's folder in the store entry named `key_dir`.
+pub fn store_key_package_dir(store_root: &Path, key_dir: &str) -> Option<PathBuf> {
+    let (encoded, _version) = strip_store_key_digest(key_dir).rsplit_once('@')?;
+    let name = if encoded.starts_with('@') {
+        encoded.replacen('+', "/", 1)
+    } else {
+        encoded.to_string()
+    };
+    Some(store_root.join(key_dir).join("node_modules").join(name))
 }
 
 fn strip_store_key_digest(key_dir: &str) -> &str {
@@ -1151,6 +1183,11 @@ pub fn update_project_store_after_uninstall(
 
     manifest.write_atomic(project_dir)?;
 
+    if manifest.is_global_virtual_store() {
+        reconcile_global_hidden_fallback_from_manifest(project_dir)?;
+        return Ok((0, None));
+    }
+
     let Some(virtual_store_root) = manifest.resolve_virtual_store_root(project_dir) else {
         return Ok((0, None));
     };
@@ -1269,6 +1306,16 @@ pub fn prune_removed_packages_from_project_store(
 }
 
 impl ProjectOwnershipManifest {
+    /// Whether this ownership manifest points to the machine-global virtual
+    /// store (`<LPM_HOME>/store/v2/links/` or `v3/links/`) rather than a
+    /// project-local `node_modules/.lpm/` store.
+    pub fn is_global_virtual_store(&self) -> bool {
+        self.virtual_store_rel
+            .as_deref()
+            .and_then(parse_global_virtual_store_rel_tag)
+            .is_some()
+    }
+
     /// Resolve and validate the owning virtual store root recorded in this
     /// manifest. Returns `None` if `virtual_store_rel` escapes the project's
     /// owning workspace root, is a symlink/junction, or does not exist as a
@@ -1379,7 +1426,182 @@ pub fn detect_foreign_package_manager(project_dir: &Path) -> Option<&'static str
         let path = nm.join(marker);
         path.symlink_metadata().is_ok()
             && !(*marker == ".package-lock.json" && is_ephemeral_npm_compat_lock(&path))
+            && !is_lpm_modules_yaml(&nm, marker)
     })
+}
+
+fn is_lpm_modules_yaml(node_modules: &Path, name: &str) -> bool {
+    name == lpm_common::modules_yaml::MODULES_YAML_FILENAME
+        && lpm_common::modules_yaml::read_lpm_modules_yaml(node_modules).is_some()
+}
+
+pub(super) fn is_workspace_root(project_dir: &Path) -> bool {
+    lpm_workspace::find_workspace_location(project_dir)
+        .ok()
+        .flatten()
+        .is_some_and(|location| lpm_workspace::is_same_directory(&location.root, project_dir))
+}
+
+/// Whether `name` is LPM's `.modules.yaml` at a workspace root, which may be
+/// there for members and is settled for all of them together.
+pub(super) fn is_modules_yaml_for_members(project_dir: &Path, name: &str) -> bool {
+    is_lpm_modules_yaml(&project_dir.join("node_modules"), name) && is_workspace_root(project_dir)
+}
+
+/// Write LPM's `.modules.yaml` for a project linked into `global_store`, or
+/// remove it when `global_store` is `None`.
+pub(super) fn sync_modules_yaml(
+    project_dir: &Path,
+    global_store: Option<&Path>,
+) -> Result<(), LpmError> {
+    use lpm_common::modules_yaml::{remove_lpm_modules_yaml, write_lpm_modules_yaml};
+    let node_modules = project_dir.join("node_modules");
+    match global_store {
+        Some(store) => write_lpm_modules_yaml(&node_modules, store),
+        None => remove_lpm_modules_yaml(&node_modules),
+    }
+    .map_err(|e| {
+        LpmError::Store(format!(
+            "virtual-store linker: failed to update {}: {e}",
+            node_modules
+                .join(lpm_common::modules_yaml::MODULES_YAML_FILENAME)
+                .display()
+        ))
+    })
+}
+
+/// Settle the workspace around a project that was linked on its own, which no
+/// workspace-wide install follows up on.
+pub(super) fn settle_workspace_around(project_dir: &Path, is_global: bool) {
+    let location = match lpm_workspace::find_workspace_location(project_dir) {
+        Ok(Some(location)) => location,
+        Ok(None) => {
+            // The project may have been a workspace root.
+            let fallback = workspace_global_fallback_store(project_dir);
+            if fallback.symlink_metadata().is_ok()
+                && let Err(error) = ensure_fallback_path_is_real(&fallback)
+                    .and_then(|()| remove_node_modules_entry(&fallback, "shared hidden fallback"))
+            {
+                tracing::warn!("failed to remove what the project held for members: {error}");
+            }
+            return;
+        }
+        Err(_) => return,
+    };
+    if location.undeclared_project.is_some()
+        || !(is_global
+            || workspace_global_fallback_store(&location.root)
+                .symlink_metadata()
+                .is_ok()
+            || lpm_common::modules_yaml::read_lpm_modules_yaml(&location.root.join("node_modules"))
+                .is_some())
+    {
+        return;
+    }
+    if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(&location.root) {
+        let member_dirs: Vec<PathBuf> = workspace.members.into_iter().map(|m| m.path).collect();
+        if let Err(error) = settle_workspace_global_store(&location.root, &member_dirs) {
+            tracing::warn!("failed to update what the workspace root holds for members: {error}");
+        }
+    }
+}
+
+/// Refuse to write a hidden fallback through a link that replaced a folder on
+/// the way from `node_modules` to `fallback_store`.
+fn ensure_fallback_path_is_real(fallback_store: &Path) -> Result<(), LpmError> {
+    for dir in fallback_store.ancestors() {
+        if dir.symlink_metadata().is_ok() {
+            ensure_real_dir(dir, "virtual store holding the hidden fallback")?;
+        }
+        if dir.ends_with("node_modules") {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Where the importers of the workspace at `workspace_root` that link into the
+/// global store share a hidden fallback.
+pub fn workspace_global_fallback_store(workspace_root: &Path) -> PathBuf {
+    project_virtual_store_root(workspace_root)
+        .join(lpm_common::modules_yaml::WORKSPACE_GLOBAL_FALLBACK_DIRNAME)
+}
+
+/// Bring what a workspace root holds for importers that link into the global
+/// store in line with what they have installed: the `.modules.yaml` that names
+/// the store, which Vite reads from the root only, and the hidden fallback they
+/// share. Both go when the last such importer does. A root that another package
+/// manager installed is left as it is.
+pub fn settle_workspace_global_store(
+    workspace_root: &Path,
+    member_dirs: &[PathBuf],
+) -> Result<(), LpmError> {
+    if detect_foreign_package_manager(workspace_root).is_some() {
+        return Ok(());
+    }
+    let mut first_store: Option<PathBuf> = None;
+    // Importers linked by different store versions link into different stores.
+    let mut stores: Vec<(PathBuf, BTreeMap<String, u8>)> = Vec::new();
+    let importers = std::iter::once((workspace_root, 2)).chain(
+        member_dirs
+            .iter()
+            .filter(|dir| !lpm_workspace::is_same_directory(dir, workspace_root))
+            .map(|dir| (dir.as_path(), 1)),
+    );
+    for (dir, direct_tier) in importers {
+        let Some(manifest) = ProjectOwnershipManifest::read_from(dir)
+            .filter(ProjectOwnershipManifest::is_global_virtual_store)
+        else {
+            continue;
+        };
+        let Some(store) = manifest.resolve_virtual_store_root(dir) else {
+            continue;
+        };
+        first_store.get_or_insert_with(|| store.clone());
+        if manifest.strict_hoist {
+            continue;
+        }
+        let known = stores.iter().position(|(known, _)| *known == store);
+        let index = known.unwrap_or_else(|| {
+            stores.push((store.clone(), BTreeMap::new()));
+            stores.len() - 1
+        });
+        let tiers = &mut stores[index].1;
+        let node_modules = dir.join("node_modules");
+        for entry in &manifest.root_entries {
+            if let Some(key) = global_root_link_key_dir(&node_modules, entry, &store) {
+                let tier = tiers.entry(key).or_default();
+                *tier = (*tier).max(direct_tier);
+            }
+        }
+        for key in &manifest.store_keys {
+            tiers.entry(key.clone()).or_default();
+        }
+    }
+    if first_store.is_some() {
+        super::reconcile::ensure_node_modules_dir(workspace_root)?;
+    }
+    sync_modules_yaml(workspace_root, first_store.as_deref())?;
+    let mut entries: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+    for (store, tiers) in &stores {
+        for entry in hidden_fallback_entries_for_keys(store, tiers, true) {
+            let slot = hidden_fallback_slot_key(&entry.0);
+            if !entries
+                .iter()
+                .any(|(name, _, _)| stores.len() > 1 && hidden_fallback_slot_key(name) == slot)
+            {
+                entries.push(entry);
+            }
+        }
+    }
+    let fallback = workspace_global_fallback_store(workspace_root);
+    ensure_fallback_path_is_real(&fallback)?;
+    if !entries.is_empty() {
+        write_hidden_fallback_entries_for_store(&fallback, &entries, true, true)?;
+    } else if fallback.symlink_metadata().is_ok() {
+        remove_node_modules_entry(&fallback, "shared hidden fallback")?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -2643,41 +2865,7 @@ pub(super) fn resolve_package_source_dir(
 
 #[cfg(any(target_os = "linux", windows, test))]
 pub(super) fn package_has_lifecycle_scripts(source_dir: &Path) -> bool {
-    match source_dir.join("binding.gyp").symlink_metadata() {
-        Ok(_) => return true,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return true,
-    }
-    let raw = match lpm_common::read_text_file_capped_nofollow(
-        &source_dir.join("package.json"),
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-    ) {
-        Ok(raw) => raw,
-        Err(lpm_common::BoundedReadError::NotFound { .. }) => return false,
-        Err(_) => return true,
-    };
-    #[derive(Deserialize)]
-    struct LifecycleScriptsOnly {
-        #[serde(default)]
-        scripts: Option<LifecycleScriptFields>,
-    }
-    #[derive(Deserialize)]
-    struct LifecycleScriptFields {
-        preinstall: Option<String>,
-        install: Option<String>,
-        postinstall: Option<String>,
-    }
-    let Ok(parsed) =
-        serde_json::from_str::<LifecycleScriptsOnly>(raw.trim_start_matches('\u{feff}'))
-    else {
-        return true;
-    };
-    parsed.scripts.is_some_and(|scripts| {
-        [scripts.preinstall, scripts.install, scripts.postinstall]
-            .into_iter()
-            .flatten()
-            .any(|cmd| !cmd.trim().is_empty())
-    })
+    lpm_store::v2::package_dir_may_run_install_scripts(source_dir)
 }
 
 #[cfg(target_os = "linux")]
@@ -3266,6 +3454,52 @@ pub(super) fn write_hidden_fallback_entries_for_store(
     write_hidden_fallback_entries(&hidden_nm, entries, prune_unlisted, retarget_listed)
 }
 
+/// Like [`reconcile_hidden_fallback_node_modules`], for packages that live in
+/// the machine-global store: the fallback stays in the project or workspace,
+/// because which undeclared packages it offers depends on that.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reconcile_global_hidden_fallback(
+    project_dir: &Path,
+    global_store_root: &Path,
+    targets: &[Arc<V2Target>],
+    key_map: &KeyMap,
+    strict_hoist: bool,
+    workspace_fallback_root: Option<&Path>,
+    observed_no_optional_peers: Option<&HashSet<String>>,
+    observed_optional_peer_names: Option<&HashMap<String, Vec<String>>>,
+    use_cached_manifest_hints: bool,
+) -> Result<usize, LpmError> {
+    if strict_hoist {
+        remove_hidden_fallback(project_dir)?;
+        return Ok(0);
+    }
+    let own_store = project_virtual_store_root(project_dir);
+    let is_shared = workspace_fallback_root.is_some();
+    let fallback_store = workspace_fallback_root.unwrap_or(&own_store);
+    if is_shared {
+        remove_hidden_fallback(project_dir)?;
+    }
+    let entries: Vec<(String, PathBuf, PathBuf)> = collect_hidden_fallback_entries(
+        global_store_root,
+        targets,
+        key_map,
+        observed_no_optional_peers,
+        observed_optional_peer_names,
+        use_cached_manifest_hints,
+    )
+    .into_iter()
+    .map(|(name, _, abs_target)| (name, abs_target.clone(), abs_target))
+    .collect();
+    ensure_fallback_path_is_real(fallback_store)?;
+    static WORKSPACE_FALLBACK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = is_shared.then(|| {
+        WORKSPACE_FALLBACK_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
+    write_hidden_fallback_entries_for_store(fallback_store, &entries, !is_shared, !is_shared)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reconcile_hidden_fallback_node_modules(
     virtual_store_root: &Path,
@@ -3529,6 +3763,14 @@ fn extract_root_link_key_dir(nm_dir: &Path, entry_name: &str) -> Option<String> 
     None
 }
 
+/// The store key a global-mode root link points at.
+fn global_root_link_key_dir(nm_dir: &Path, entry_name: &str, store_root: &Path) -> Option<String> {
+    let real = nm_dir.join(entry_name).canonicalize().ok()?;
+    let in_store = real.strip_prefix(store_root.canonicalize().ok()?).ok()?;
+    let key = in_store.components().next()?.as_os_str().to_str()?;
+    is_safe_store_key_dir_name(key).then(|| key.to_string())
+}
+
 /// Snapshot of workspace importer ownership manifests pointing at the shared
 /// workspace virtual store, reusable across hidden-fallback reconciliation and
 /// post-commit pruning to avoid rescanning every importer's `.manifest.json`.
@@ -3584,6 +3826,9 @@ fn scan_shared_workspace_importers(
             }
             continue;
         };
+        if manifest.is_global_virtual_store() {
+            continue;
+        }
         let local_store = project_virtual_store_root(dir);
         let Some(resolved_store) = manifest
             .virtual_store_rel
@@ -3965,12 +4210,15 @@ pub fn prune_orphaned_local_store_entries(
     if rel.is_empty() || rel == "." {
         return Ok(());
     }
-    let Some(recorded_store) = resolve_manifest_virtual_store_rel(project_dir, &local_store, rel)
-    else {
-        return Ok(());
-    };
-    if !lpm_workspace::is_same_directory(&recorded_store, active_virtual_store_root) {
-        return Ok(());
+    if !manifest.is_global_virtual_store() {
+        let Some(recorded_store) =
+            resolve_manifest_virtual_store_rel(project_dir, &local_store, rel)
+        else {
+            return Ok(());
+        };
+        if !lpm_workspace::is_same_directory(&recorded_store, active_virtual_store_root) {
+            return Ok(());
+        }
     }
     if !local_store
         .symlink_metadata()
@@ -3990,6 +4238,9 @@ pub fn prune_orphaned_local_store_entries(
     }
     let empty: HashSet<&str> = HashSet::new();
     prune_stale_project_store_entries(&local_store, &empty)?;
+    if store_index.symlink_metadata().is_ok() {
+        let _ = remove_path_entry(&store_index);
+    }
     if store_index_lock.symlink_metadata().is_ok() {
         let _ = remove_path_entry(&store_index_lock);
     }
@@ -3998,7 +4249,11 @@ pub fn prune_orphaned_local_store_entries(
         let _ = remove_path_entry(&store_id);
     }
     let hidden_nm = local_store.join(PROJECT_HIDDEN_NODE_MODULES);
-    if hidden_nm.symlink_metadata().is_ok() {
+    if (!manifest.is_global_virtual_store()
+        || manifest.strict_hoist
+        || is_workspace_root(project_dir))
+        && hidden_nm.symlink_metadata().is_ok()
+    {
         let _ = remove_node_modules_entry(&hidden_nm, "orphaned local hidden fallback");
     }
     Ok(())
@@ -4020,6 +4275,12 @@ pub fn finalize_deferred_isolated_store(
     let Some(manifest) = ProjectOwnershipManifest::read_from(project_dir) else {
         return Ok(());
     };
+    if manifest.is_global_virtual_store() {
+        if let Some(global_root) = manifest.resolve_virtual_store_root(project_dir) {
+            prune_orphaned_local_store_entries(project_dir, &global_root)?;
+        }
+        return Ok(());
+    }
     let active_refs: HashSet<&str> = manifest.store_keys.iter().map(String::as_str).collect();
     prune_stale_project_store_entries(&local_store, &active_refs)?;
     if strict_hoist {
@@ -4028,105 +4289,177 @@ pub fn finalize_deferred_isolated_store(
             remove_node_modules_entry(&hidden_nm, "hidden private fallback node_modules")?;
         }
     } else {
-        let hidden_nm = local_store.join(PROJECT_HIDDEN_NODE_MODULES);
-        let nm_dir = project_dir.join("node_modules");
-        let direct_keys: HashSet<String> = manifest
-            .root_entries
-            .iter()
-            .filter_map(|entry| extract_root_link_key_dir(&nm_dir, entry))
-            .collect();
-        struct IsolatedFallbackCandidate {
-            is_direct: bool,
-            version: String,
-            key_dir: String,
-            pkg_name: String,
-        }
-        let mut winners: BTreeMap<String, IsolatedFallbackCandidate> = BTreeMap::new();
-        let mut excluded_optional_peers: HashSet<String> = HashSet::new();
-        for key_dir in &manifest.store_keys {
-            if !is_safe_store_key_dir_name(key_dir) {
-                continue;
-            }
-            let Ok(meta) = LinkMeta::read_from(&local_store.join(key_dir)) else {
-                continue;
-            };
-            if !is_safe_root_link_name(&meta.name)
-                || !key_dir_matches_package_name(key_dir, &meta.name)
-            {
-                continue;
-            }
-            let pkg_dir = local_store
-                .join(key_dir)
-                .join("node_modules")
-                .join(&meta.name);
-            let present_deps: HashSet<&str> = meta.deps.iter().map(|d| d.local.as_str()).collect();
-            collect_unresolved_optional_peers_for_entry(
-                &pkg_dir,
-                &present_deps,
-                &mut excluded_optional_peers,
-            );
-            let is_direct = direct_keys.contains(key_dir);
-            let slot = hidden_fallback_slot_key(&meta.name).into_owned();
-            let replace = match winners.get(&slot) {
-                None => true,
-                Some(current) => {
-                    if is_direct != current.is_direct {
-                        is_direct
-                    } else {
-                        let cmp_ver = match (
-                            lpm_semver::Version::parse(&meta.version),
-                            lpm_semver::Version::parse(&current.version),
-                        ) {
-                            (Ok(a), Ok(b)) => a.cmp(&b),
-                            _ => meta.version.cmp(&current.version),
-                        };
-                        if cmp_ver != std::cmp::Ordering::Equal {
-                            cmp_ver == std::cmp::Ordering::Greater
-                        } else {
-                            key_dir.as_str() < current.key_dir.as_str()
-                        }
-                    }
-                }
-            };
-            if replace {
-                winners.insert(
-                    slot,
-                    IsolatedFallbackCandidate {
-                        is_direct,
-                        version: meta.version,
-                        key_dir: key_dir.clone(),
-                        pkg_name: meta.name,
-                    },
-                );
-            }
-        }
-        let entries: Vec<(String, PathBuf, PathBuf)> = winners
-            .into_values()
-            .filter(|winner| {
-                !excluded_optional_peers
-                    .contains(hidden_fallback_slot_key(&winner.pkg_name).as_ref())
-            })
-            .map(|winner| {
-                let mut rel_target = PathBuf::new();
-                rel_target.push("..");
-                if winner.pkg_name.contains('/') {
-                    rel_target.push("..");
-                }
-                rel_target.push(&winner.key_dir);
-                rel_target.push("node_modules");
-                rel_target.push(&winner.pkg_name);
-                let abs_target = local_store
-                    .join(&winner.key_dir)
-                    .join("node_modules")
-                    .join(&winner.pkg_name);
-                (winner.pkg_name, rel_target, abs_target)
-            })
-            .collect();
-        if !entries.is_empty() || hidden_nm.symlink_metadata().is_ok() {
-            let _ = write_hidden_fallback_entries(&hidden_nm, &entries, true, true)?;
-        }
+        reconcile_hidden_fallback_from_manifest(project_dir, &manifest, &local_store)?;
     }
     Ok(())
+}
+
+/// Rebuild a global-mode project's hidden fallback from its ownership
+/// manifest, after an uninstall or a rolled-back install. Does nothing for a
+/// project that links into a local store.
+pub fn reconcile_global_hidden_fallback_from_manifest(project_dir: &Path) -> Result<(), LpmError> {
+    let Some(manifest) = ProjectOwnershipManifest::read_from(project_dir)
+        .filter(ProjectOwnershipManifest::is_global_virtual_store)
+    else {
+        return Ok(());
+    };
+    if manifest.strict_hoist {
+        return remove_hidden_fallback(project_dir);
+    }
+    if let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir)
+        && detect_foreign_package_manager(&workspace.root).is_none()
+    {
+        let member_dirs: Vec<PathBuf> = workspace.members.into_iter().map(|m| m.path).collect();
+        return settle_workspace_global_store(&workspace.root, &member_dirs);
+    }
+    let Some(store_root) = manifest.resolve_virtual_store_root(project_dir) else {
+        return Ok(());
+    };
+    reconcile_hidden_fallback_from_manifest(project_dir, &manifest, &store_root)
+}
+
+/// Remove the project's own hidden fallback, unless it is a workspace root whose
+/// members still link into the local store beside it.
+fn remove_hidden_fallback(project_dir: &Path) -> Result<(), LpmError> {
+    let hidden_nm = project_hidden_node_modules_dir(project_dir);
+    if hidden_nm.symlink_metadata().is_ok()
+        && !super::flat_hoist::workspace_members_reference_shared_store(
+            project_dir,
+            &project_virtual_store_root(project_dir),
+        )
+    {
+        remove_node_modules_entry(&hidden_nm, "hidden private fallback node_modules")?;
+    }
+    Ok(())
+}
+
+/// Rebuild `<project>/node_modules/.lpm/node_modules/` from the packages
+/// `manifest` owns in `store_root`: the project's own store or the global one.
+fn reconcile_hidden_fallback_from_manifest(
+    project_dir: &Path,
+    manifest: &ProjectOwnershipManifest,
+    store_root: &Path,
+) -> Result<(), LpmError> {
+    let is_global = manifest.is_global_virtual_store();
+    let hidden_nm = project_hidden_node_modules_dir(project_dir);
+    let nm_dir = project_dir.join("node_modules");
+    let mut tiers: BTreeMap<String, u8> = manifest
+        .store_keys
+        .iter()
+        .map(|key| (key.clone(), 0))
+        .collect();
+    for entry in &manifest.root_entries {
+        let key = if is_global {
+            global_root_link_key_dir(&nm_dir, entry, store_root)
+        } else {
+            extract_root_link_key_dir(&nm_dir, entry)
+        };
+        if let Some(tier) = key.and_then(|key| tiers.get_mut(&key)) {
+            *tier = 1;
+        }
+    }
+    let entries = hidden_fallback_entries_for_keys(store_root, &tiers, is_global);
+    if !entries.is_empty() || hidden_nm.symlink_metadata().is_ok() {
+        let _ = write_hidden_fallback_entries(&hidden_nm, &entries, true, true)?;
+    }
+    Ok(())
+}
+
+/// The link each package name gets in a hidden fallback that offers the
+/// entries of `store_root` named by `tiers`. Of two entries of one package, the
+/// higher tier wins, then the higher version, then the smaller key.
+fn hidden_fallback_entries_for_keys(
+    store_root: &Path,
+    tiers: &BTreeMap<String, u8>,
+    is_global: bool,
+) -> Vec<(String, PathBuf, PathBuf)> {
+    struct FallbackCandidate {
+        tier: u8,
+        version: String,
+        key_dir: String,
+        pkg_name: String,
+    }
+    let mut winners: BTreeMap<String, FallbackCandidate> = BTreeMap::new();
+    let mut excluded_optional_peers: HashSet<String> = HashSet::new();
+    for (key_dir, &tier) in tiers {
+        if !is_safe_store_key_dir_name(key_dir) {
+            continue;
+        }
+        let Ok(meta) = LinkMeta::read_from(&store_root.join(key_dir)) else {
+            continue;
+        };
+        if !is_safe_root_link_name(&meta.name) || !key_dir_matches_package_name(key_dir, &meta.name)
+        {
+            continue;
+        }
+        let pkg_dir = store_root
+            .join(key_dir)
+            .join("node_modules")
+            .join(&meta.name);
+        let present_deps: HashSet<&str> = meta.deps.iter().map(|d| d.local.as_str()).collect();
+        collect_unresolved_optional_peers_for_entry(
+            &pkg_dir,
+            &present_deps,
+            &mut excluded_optional_peers,
+        );
+        let slot = hidden_fallback_slot_key(&meta.name).into_owned();
+        let replace = match winners.get(&slot) {
+            None => true,
+            Some(current) => {
+                if tier != current.tier {
+                    tier > current.tier
+                } else {
+                    let cmp_ver = match (
+                        lpm_semver::Version::parse(&meta.version),
+                        lpm_semver::Version::parse(&current.version),
+                    ) {
+                        (Ok(a), Ok(b)) => a.cmp(&b),
+                        _ => meta.version.cmp(&current.version),
+                    };
+                    if cmp_ver != std::cmp::Ordering::Equal {
+                        cmp_ver == std::cmp::Ordering::Greater
+                    } else {
+                        key_dir.as_str() < current.key_dir.as_str()
+                    }
+                }
+            }
+        };
+        if replace {
+            winners.insert(
+                slot,
+                FallbackCandidate {
+                    tier,
+                    version: meta.version,
+                    key_dir: key_dir.clone(),
+                    pkg_name: meta.name,
+                },
+            );
+        }
+    }
+    winners
+        .into_values()
+        .filter(|winner| {
+            !excluded_optional_peers.contains(hidden_fallback_slot_key(&winner.pkg_name).as_ref())
+        })
+        .map(|winner| {
+            let abs_target = store_root
+                .join(&winner.key_dir)
+                .join("node_modules")
+                .join(&winner.pkg_name);
+            if is_global {
+                return (winner.pkg_name, abs_target.clone(), abs_target);
+            }
+            let mut rel_target = PathBuf::new();
+            rel_target.push("..");
+            if winner.pkg_name.contains('/') {
+                rel_target.push("..");
+            }
+            rel_target.push(&winner.key_dir);
+            rel_target.push("node_modules");
+            rel_target.push(&winner.pkg_name);
+            (winner.pkg_name, rel_target, abs_target)
+        })
+        .collect()
 }
 
 /// Record optional `peerDependencies` declared by `pkg_dir/package.json` that
@@ -4440,6 +4773,9 @@ pub(super) fn reconcile_project_node_modules_with_ownership(
         if name_str == PROJECT_VIRTUAL_STORE_DIR && is_real_dir {
             continue;
         }
+        if is_lpm_modules_yaml(&nm, &name_str) {
+            continue;
+        }
         if FOREIGN_MANAGER_MARKERS.contains(&name_str.as_ref()) {
             deferred_foreign_markers.push(path);
             continue;
@@ -4623,6 +4959,32 @@ fn is_lpm_managed_symlink_with_lazy_root<'a>(
     {
         return true;
     }
+    if target.is_absolute()
+        && let Ok(lpm_root) = lpm_common::LpmRoot::from_env()
+    {
+        let store_dir = lpm_root.root().join("store");
+        if target.starts_with(&store_dir) {
+            return true;
+        }
+        // A link outlives a store that was deleted, so the folder above it
+        // tells how the link spells the store.
+        if let Ok(root) = lpm_root.root().canonicalize()
+            && lpm_common::symlink::windows_plain_path(&target)
+                .starts_with(lpm_common::symlink::windows_plain_path(&root.join("store")))
+        {
+            return true;
+        }
+        if let Ok(canon_store) = store_dir.canonicalize() {
+            if target.starts_with(&canon_store) {
+                return true;
+            }
+            if let Ok(resolved) = path.canonicalize()
+                && resolved.starts_with(&canon_store)
+            {
+                return true;
+            }
+        }
+    }
     // Workspace member symlinks resolve to a directory inside the owning
     // workspace root that holds a `package.json`. For legacy trees that predate
     // `.workspace-member-links`, also recognize dangling symlinks whose lexically
@@ -4683,6 +5045,7 @@ pub(super) fn prune_stale_project_store_entries(
             || name_str == ".workspace-member-bins-unbuilt"
             || name_str == ".workspace-member-links"
             || name_str == ".package-copies"
+            || name_str == lpm_common::modules_yaml::WORKSPACE_GLOBAL_FALLBACK_DIRNAME
             || name_str == ".ephemeral-compat-claims"
         {
             continue;
@@ -4699,14 +5062,17 @@ pub(super) fn prune_stale_project_store_entries(
 }
 
 /// Collect the current ownership manifest and write it atomically.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write_project_ownership_manifest(
     project_dir: &Path,
     virtual_store_root: &Path,
+    global_store_version: Option<lpm_store::StoreVersion>,
     targets: &[Arc<V2Target>],
     key_map: &KeyMap,
     linker_mode: LinkerMode,
     strict_hoist: bool,
     bin_shims: &[String],
+    packages_owner: Option<&str>,
 ) -> Result<(), LpmError> {
     let mut root_entries = BTreeSet::new();
     let mut store_keys = BTreeSet::new();
@@ -4718,11 +5084,15 @@ pub(super) fn write_project_ownership_manifest(
             store_keys.insert(key.dir_name().to_string());
         }
     }
-    let local_store_dir = project_virtual_store_root(project_dir);
-    let virtual_store_rel = pathdiff::diff_paths(virtual_store_root, &local_store_dir).map(|rel| {
-        let s = rel.to_string_lossy().replace('\\', "/");
-        if s.is_empty() { ".".to_string() } else { s }
-    });
+    let virtual_store_rel = if let Some(store_version) = global_store_version {
+        Some(global_virtual_store_rel_tag(store_version))
+    } else {
+        let local_store_dir = project_virtual_store_root(project_dir);
+        pathdiff::diff_paths(virtual_store_root, &local_store_dir).map(|rel| {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            if s.is_empty() { ".".to_string() } else { s }
+        })
+    };
     let manifest = ProjectOwnershipManifest {
         schema_version: PROJECT_MANIFEST_SCHEMA_VERSION,
         layout: PROJECT_MANIFEST_LAYOUT.to_string(),
@@ -4732,6 +5102,7 @@ pub(super) fn write_project_ownership_manifest(
         root_entries,
         store_keys,
         bin_shims: Some(bin_shims.to_vec()),
+        packages_owner: packages_owner.map(str::to_owned),
     };
     manifest.write_atomic(project_dir)
 }
@@ -4764,8 +5135,19 @@ pub fn restore_pristine_project_package_dir(
         .and_then(Path::parent)
         .unwrap_or(parent);
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let staging = stage_root.join(format!(".tmp-restore-{}-{seq}", std::process::id()));
-    let backup = stage_root.join(format!(".tmp-tampered-{}-{seq}", std::process::id()));
+    let (staging, backup) = if stage_root.ends_with("links") && !is_flat_hoisted_dir {
+        // What an interrupted restore leaves in the global store must have a
+        // name that the store's cleanup knows.
+        (
+            lpm_store::v2::staging_sibling(&stage_root.join("restore")),
+            lpm_store::v2::staging_sibling(&stage_root.join("tampered")),
+        )
+    } else {
+        (
+            stage_root.join(format!(".tmp-restore-{}-{seq}", std::process::id())),
+            stage_root.join(format!(".tmp-tampered-{}-{seq}", std::process::id())),
+        )
+    };
 
     let source_has_nm = source_object_dir
         .join("node_modules")
@@ -5085,12 +5467,15 @@ fn rollback_moved_nested_slots(staging_nm: &Path, backup_nm: &Path, slots: &[Str
     }
 }
 
-/// Resolve all relative root symlink pairs for `targets`.
-pub(super) fn collect_relative_root_symlinks(
+/// Resolve all root symlink pairs for `targets`. When `use_absolute_targets`
+/// is `true` (machine-global virtual store), both the Unix symlink target and
+/// Windows junction target use the absolute store link package path.
+pub(super) fn collect_root_symlinks(
     project_dir: &Path,
     virtual_store_root: &Path,
     targets: &[Arc<V2Target>],
     key_map: &KeyMap,
+    use_absolute_targets: bool,
 ) -> Result<Vec<(String, PathBuf, PathBuf)>, LpmError> {
     let mut items = Vec::with_capacity(targets.len());
     let mut seen_names: HashMap<String, usize> = HashMap::with_capacity(targets.len());
@@ -5101,19 +5486,22 @@ pub(super) fn collect_relative_root_symlinks(
         }
         let key = key_map.get_for(v2t).ok_or_else(|| {
             LpmError::Store(format!(
-                "project-local virtual store: missing graph key for {}@{}",
+                "virtual-store linker: missing graph key for {}@{}",
                 v2t.target.name, v2t.target.version
             ))
         })?;
         let abs_target = link_package_dir_in(virtual_store_root, key);
         for root_name in names {
-            let rel_target =
-                relative_root_link_target(project_dir, virtual_store_root, &root_name, key);
+            let link_target = if use_absolute_targets {
+                abs_target.clone()
+            } else {
+                relative_root_link_target(project_dir, virtual_store_root, &root_name, key)
+            };
             if let Some(&existing_idx) = seen_names.get(&root_name) {
-                items[existing_idx] = (root_name, rel_target, abs_target.clone());
+                items[existing_idx] = (root_name, link_target, abs_target.clone());
             } else {
                 seen_names.insert(root_name.clone(), items.len());
-                items.push((root_name, rel_target, abs_target.clone()));
+                items.push((root_name, link_target, abs_target.clone()));
             }
         }
     }
@@ -5150,6 +5538,7 @@ mod tests {
             peer_targets: HashMap::new(),
             source_sri: "sha512-test".to_string(),
             runtime_abi: None,
+            script_scope: None,
             project_scope: None,
             project_scope_writes_beside_only: false,
             verified_object_integrity: None,
@@ -5315,6 +5704,7 @@ mod tests {
             root_entries: BTreeSet::from(["lodash".to_string(), "@scope/pkg".to_string()]),
             store_keys: BTreeSet::from(["lodash@4.17.21+0123456789abcdef".to_string()]),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         };
         manifest.write_atomic(project).unwrap();
 
@@ -5377,6 +5767,7 @@ mod tests {
             root_entries: BTreeSet::from(["old".to_string()]),
             store_keys: BTreeSet::new(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&project)
         .unwrap();
@@ -5496,6 +5887,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&ws)
         .unwrap();
@@ -5508,6 +5900,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&member_a)
         .unwrap();
@@ -5592,6 +5985,7 @@ mod tests {
             root_entries: BTreeSet::from(["dep".to_string()]),
             store_keys: BTreeSet::from([k1.clone()]),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&ws)
         .unwrap();
@@ -5604,6 +5998,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::from([k2]),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&member_a)
         .unwrap();
@@ -5654,6 +6049,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         };
         assert_eq!(manifest.resolve_virtual_store_root(&member), None);
 
@@ -5877,6 +6273,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&project)
         .unwrap();
@@ -5958,6 +6355,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::from([new_key.dir_name().to_string()]),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&project)
         .unwrap();
@@ -6056,6 +6454,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&ws)
         .unwrap();
@@ -6069,6 +6468,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&member_missing_rel)
         .unwrap();
@@ -6082,6 +6482,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&member_invalid_rel)
         .unwrap();
@@ -6172,6 +6573,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::new(),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&ws)
         .unwrap();
@@ -6184,6 +6586,7 @@ mod tests {
             root_entries: BTreeSet::new(),
             store_keys: BTreeSet::from([dep_v2.dir_name().to_string()]),
             bin_shims: Some(Vec::new()),
+            packages_owner: None,
         }
         .write_atomic(&member_a)
         .unwrap();
@@ -6994,6 +7397,7 @@ mod tests {
                 project_scope: None,
                 project_scope_writes_beside_only: false,
                 runtime_abi: None,
+                script_scope: None,
                 verified_object_integrity: None,
                 fresh_object: None,
                 warm_object_hints: None,
@@ -7136,6 +7540,7 @@ mod tests {
             root_entries: BTreeSet::from(["root-only".to_string()]),
             store_keys: BTreeSet::from([root_key.to_string()]),
             bin_shims: None,
+            packages_owner: None,
         };
         root_manifest.write_atomic(ws_root).unwrap();
 
@@ -7148,6 +7553,7 @@ mod tests {
             root_entries: BTreeSet::from(["member-only".to_string()]),
             store_keys: BTreeSet::from([member_key.to_string()]),
             bin_shims: None,
+            packages_owner: None,
         };
         member_manifest.write_atomic(&member_dir).unwrap();
 
@@ -7223,6 +7629,7 @@ mod tests {
             root_entries: BTreeSet::from(["removed-dep".to_string(), "kept-dep".to_string()]),
             store_keys: BTreeSet::from([removed_key.to_string(), kept_key.to_string()]),
             bin_shims: None,
+            packages_owner: None,
         };
         member_manifest.write_atomic(&member_dir).unwrap();
 

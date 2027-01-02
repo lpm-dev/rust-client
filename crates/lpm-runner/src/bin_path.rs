@@ -297,7 +297,31 @@ fn collect_hidden_dirs_in_range(
         }
     }
 
+    // Importers that link into the global store share one at the boundary. It
+    // comes before the fallback of a local store that the root may have.
+    let shared = boundary
+        .join("node_modules")
+        .join(".lpm")
+        .join(lpm_common::modules_yaml::WORKSPACE_GLOBAL_FALLBACK_DIRNAME)
+        .join("node_modules");
+    match nearest_global_layout(start_dir, boundary) {
+        Some(layout) if !layout.has_hidden_fallback => return Ok(Vec::new()),
+        Some(_) if shared.is_dir() => hidden_dirs.insert(0, shared),
+        _ => {}
+    }
+
     Ok(hidden_dirs)
+}
+
+fn nearest_global_layout(
+    start_dir: &Path,
+    boundary: &Path,
+) -> Option<lpm_common::modules_yaml::GlobalLayout> {
+    let importer = start_dir
+        .ancestors()
+        .take_while(|dir| dir.starts_with(boundary))
+        .find(|dir| dir.join("package.json").is_file())?;
+    lpm_common::modules_yaml::installed_global_layout(importer)
 }
 
 /// Discover `node_modules/.lpm/node_modules` hidden fallback directories from
@@ -442,9 +466,17 @@ fn path_ends_with_hidden_node_modules_suffix(path: &Path) -> bool {
             }
         })
     };
-    eq_seg(normals.next(), "node_modules")
-        && eq_seg(normals.next(), ".lpm")
-        && eq_seg(normals.next(), "node_modules")
+    if !eq_seg(normals.next(), "node_modules") {
+        return false;
+    }
+    let mut store = normals.next();
+    if eq_seg(
+        store,
+        lpm_common::modules_yaml::WORKSPACE_GLOBAL_FALLBACK_DIRNAME,
+    ) {
+        store = normals.next();
+    }
+    eq_seg(store, ".lpm") && eq_seg(normals.next(), "node_modules")
 }
 
 /// Strip entries listed in `outer_injected` from `inherited`, normalizing `.`
@@ -538,6 +570,8 @@ pub(crate) struct ResolvedChildNodePath {
     /// Exact hidden fallback paths added by this invocation, stored in
     /// [`LPM_INTERNAL_INJECTED_NODE_PATH_ENV`] (or removed when `None`).
     pub injected_marker: Option<std::ffi::OsString>,
+    /// Preload giving `import` the fallback `NODE_PATH` gives `require`.
+    pub esm_fallback_preload: Option<PathBuf>,
 }
 
 impl ResolvedChildNodePath {
@@ -558,6 +592,9 @@ impl ResolvedChildNodePath {
             None => {
                 command.env_remove(LPM_INTERNAL_INJECTED_NODE_PATH_ENV);
             }
+        }
+        if let Some(preload) = &self.esm_fallback_preload {
+            crate::esm_fallback::apply_to_command(preload, command);
         }
     }
 }
@@ -586,6 +623,7 @@ pub(crate) fn resolve_node_path_for_hidden_dirs(
     ResolvedChildNodePath {
         node_path,
         injected_marker,
+        esm_fallback_preload: None,
     }
 }
 
@@ -640,11 +678,13 @@ pub(crate) fn resolve_child_node_path_for_command(
         Some(boundary) => find_hidden_node_modules_dirs_bounded(cwd, boundary).unwrap_or_default(),
         None => find_hidden_node_modules_dirs(cwd),
     };
-    resolve_node_path_for_hidden_dirs(
+    let mut resolved = resolve_node_path_for_hidden_dirs(
         &hidden_dirs,
         inherited.as_deref(),
         outer_injected.as_deref(),
-    )
+    );
+    resolved.esm_fallback_preload = crate::esm_fallback::preload_for_hidden_dirs(&hidden_dirs);
+    resolved
 }
 
 /// Check if a directory is a workspace root (has workspaces config).

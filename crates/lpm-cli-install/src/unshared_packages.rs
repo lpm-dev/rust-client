@@ -265,7 +265,8 @@ impl UnsharedPackages {
                 .any(|pattern| crate::install::package_name_glob_matches(pattern, name))
     }
 
-    fn owner_id(&self) -> Result<Arc<str>, LpmError> {
+    /// The id of the project the copies belong to, given now if it has none.
+    pub fn owner_id(&self) -> Result<Arc<str>, LpmError> {
         if let Some(id) = self.owner_id.get() {
             return Ok(Arc::clone(id));
         }
@@ -279,6 +280,21 @@ impl UnsharedPackages {
             })?;
         Ok(Arc::clone(self.owner_id.get_or_init(|| id)))
     }
+}
+
+/// Whether the packages a project links to that no other shares are its own. The
+/// links of a copied project lead to the original's until it is installed, and
+/// so do those of each member of a copied workspace. True for a project with a
+/// store of its own, which a copy has too.
+pub fn owns_linked_packages(project_dir: &Path) -> bool {
+    lpm_linker::v2::ProjectOwnershipManifest::read_from(project_dir)
+        .filter(lpm_linker::v2::ProjectOwnershipManifest::is_global_virtual_store)
+        .filter(|manifest| !manifest.store_keys.is_empty())
+        .is_none_or(|manifest| {
+            manifest.packages_owner.is_some()
+                && manifest.packages_owner
+                    == recorded_id(&UnsharedPackages::for_project(project_dir).owner)
+        })
 }
 
 fn canonical(dir: &Path) -> PathBuf {

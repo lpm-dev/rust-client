@@ -1392,6 +1392,48 @@ fn collect_bundled_slots_for_targets(
         .collect()
 }
 
+/// Remove the virtual store of a project that no longer has one. At a workspace
+/// root, what members that link into the global store keep there stays: the id
+/// their own packages are stored under, and the hidden fallback they share.
+pub fn remove_root_virtual_store(project_dir: &Path, local_lpm: &Path) -> Result<(), LpmError> {
+    // What a link leads to isn't LPM's: only the link goes, and nothing below it.
+    let is_real_dir = |dir: &Path| {
+        dir.symlink_metadata()
+            .is_ok_and(|meta| meta.is_dir() && !is_symlink_or_junction(&meta))
+    };
+    if !is_real_dir(&project_dir.join("node_modules")) {
+        return Ok(());
+    }
+    if !is_real_dir(local_lpm)
+        || (!super::project_store::workspace_global_fallback_store(project_dir).is_dir()
+            && !has_global_members(project_dir))
+    {
+        return remove_node_modules_entry(local_lpm, "virtual store directory");
+    }
+    for entry in std::fs::read_dir(local_lpm)?.flatten() {
+        let name = entry.file_name();
+        if name != ".package-copies"
+            && name != lpm_common::modules_yaml::WORKSPACE_GLOBAL_FALLBACK_DIRNAME
+        {
+            remove_node_modules_entry(&entry.path(), "virtual store entry")?;
+        }
+    }
+    Ok(())
+}
+
+fn has_global_members(project_dir: &Path) -> bool {
+    lpm_workspace::discover_workspace(project_dir)
+        .ok()
+        .flatten()
+        .filter(|workspace| lpm_workspace::is_same_directory(&workspace.root, project_dir))
+        .is_some_and(|workspace| {
+            workspace.members.iter().any(|member| {
+                super::ProjectOwnershipManifest::read_from(&member.path)
+                    .is_some_and(|manifest| manifest.is_global_virtual_store())
+            })
+        })
+}
+
 /// Whether `project_dir` is a workspace root whose sibling workspace members
 /// still have virtual-store manifests or top-level symlinks pointing into
 /// `local_lpm` (`<workspace_root>/node_modules/.lpm`).
@@ -1399,6 +1441,11 @@ fn collect_bundled_slots_for_targets(
 /// Fails closed (returns `true` to preserve `local_lpm`) if workspace discovery
 /// errors.
 pub fn workspace_members_reference_shared_store(project_dir: &Path, local_lpm: &Path) -> bool {
+    match lpm_workspace::find_workspace_location(project_dir) {
+        Ok(Some(location)) if lpm_workspace::is_same_directory(&location.root, project_dir) => {}
+        Ok(_) => return false,
+        Err(_) => return true,
+    }
     let workspace = match lpm_workspace::discover_workspace(project_dir) {
         Ok(Some(ws)) => ws,
         Ok(None) => return false,
@@ -1414,7 +1461,9 @@ pub fn workspace_members_reference_shared_store(project_dir: &Path, local_lpm: &
         if lpm_workspace::is_same_directory(&member.path, project_dir) {
             continue;
         }
-        if read_hoisted_v2_generation_id(&member.path).is_some() {
+        if read_hoisted_v2_generation_id(&member.path).is_some()
+            || member.path.join("node_modules").symlink_metadata().is_err()
+        {
             continue;
         }
         let (installed_root, is_shared) =
@@ -2093,7 +2142,7 @@ pub fn link_packages_flat_hoisted(
         && local_lpm.symlink_metadata().is_ok()
         && !workspace_members_reference_shared_store(project_dir, &local_lpm)
     {
-        remove_node_modules_entry(&local_lpm, "virtual store directory")?;
+        remove_root_virtual_store(project_dir, &local_lpm)?;
     }
 
     // Step 6: Create `.bin/` shims for direct dependencies pointing directly
@@ -2140,6 +2189,9 @@ pub fn link_packages_flat_hoisted(
         bin_shims: Some(emitted_bins),
     };
     manifest.write_atomic(project_dir)?;
+    if !plan.defer_store_pruning {
+        super::project_store::settle_workspace_around(project_dir, false);
+    }
 
     Ok(LinkResult {
         linked: linked_count.into_inner(),
@@ -2464,6 +2516,11 @@ fn sweep_stale_top_level_entries(
             continue;
         };
         let is_real_dir = meta.is_dir() && !is_symlink_or_junction(&meta);
+        if nm.parent().is_some_and(|project_dir| {
+            super::project_store::is_modules_yaml_for_members(project_dir, &name_str)
+        }) {
+            continue;
+        }
         if FOREIGN_MANAGER_MARKERS.contains(&name_str.as_ref()) {
             deferred_foreign_markers.push(path);
             continue;

@@ -538,6 +538,12 @@ pub async fn run_with_committed_approvals(
             }),
             lpm_common::LpmRoot::from_dir(plan.output_dir.join(".lpm")),
         );
+        // The output is copied elsewhere, and only a local virtual store holds
+        // no path of the folder it was made in.
+        let install_fut = lpm_cli_install::linker_config::scope_virtual_store_override(
+            Some(lpm_linker::VirtualStoreMode::Local),
+            install_fut,
+        );
         let completion = if let Some(scope) = committed_scope.take() {
             crate::security_approval::scope_committed_approval_options(scope, install_fut).await?
         } else {

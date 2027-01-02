@@ -1436,6 +1436,7 @@ impl WorkspaceLockfileCoordinator {
                         peer_targets: p.peer_targets.clone(),
                         source_sri,
                         runtime_abi: member_runtime_abi.clone(),
+                        script_scope: None,
                         project_scope,
                         project_scope_writes_beside_only,
                         verified_object_integrity: None,

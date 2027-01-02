@@ -2,7 +2,9 @@ use super::parsers::{
     parse_advisor_slug, parse_canonical_release_version, parse_rfc3339_utc,
     parse_workspace_concurrency,
 };
-use super::{BundleFormat, BundlePlatform, CheckEngine, InstallOmitCli, LinkerCli};
+use super::{
+    BundleFormat, BundlePlatform, CheckEngine, InstallOmitCli, LinkerCli, VirtualStoreCli,
+};
 use clap::Args;
 
 #[derive(Args)]
@@ -478,6 +480,11 @@ pub(crate) struct CiArgs {
     /// Linking mode: `linked`, `isolated`, or `hoisted` (alias `flat`).
     #[arg(long, value_enum)]
     pub(crate) linker: Option<LinkerCli>,
+
+    /// Virtual store placement: `local` (default `node_modules/.lpm/`) or
+    /// `global` (`~/.lpm/store/v2/links/`).
+    #[arg(long = "virtual-store", value_enum)]
+    pub(crate) virtual_store: Option<VirtualStoreCli>,
 
     /// Install package-published LPM.dev skills for this invocation.
     #[arg(long, id = "ci_skills", conflicts_with = "ci_no_skills")]

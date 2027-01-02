@@ -311,6 +311,18 @@ impl<'a> ProjectScopes<'a> {
         )
     }
 
+    /// The project that owns the link entries of packages with install scripts,
+    /// or `None` when it links into a store of its own.
+    fn script_scope(
+        &self,
+        layout: crate::linker_config::ProjectLayout,
+    ) -> Result<Option<Arc<str>>, LpmError> {
+        if !layout.is_global() {
+            return Ok(None);
+        }
+        self.unshared.owner_id().map(Some)
+    }
+
     /// Read-only variant of [`Self::scope`] for speculative background prefetch:
     /// returns `None` instead of mutating `copy-owners.json` when an unshared
     /// package has no previously claimed owner id.
@@ -792,6 +804,7 @@ fn resolve_member_runtime_abi_tag_with_installed(
 
 pub(super) fn build_v2_targets(
     project_dir: &Path,
+    layout: crate::linker_config::ProjectLayout,
     packages: &[InstallPackage],
     link_targets: &[Arc<LinkTarget>],
 ) -> Result<Vec<lpm_linker::v2::V2Target>, LpmError> {
@@ -805,6 +818,11 @@ pub(super) fn build_v2_targets(
 
     let scopes = ProjectScopes::new(project_dir, packages);
     let member_runtime_abi = workspace_member_runtime_abi_scope(project_dir);
+    let script_scope = if packages.is_empty() {
+        None
+    } else {
+        scopes.script_scope(layout)?
+    };
     let mut v2_targets: Vec<lpm_linker::v2::V2Target> = Vec::with_capacity(link_targets.len());
     for (package, target) in packages.iter().zip(link_targets) {
         if package.name != target.name || package.version != target.version {
@@ -839,6 +857,7 @@ pub(super) fn build_v2_targets(
             peer_targets: package.peer_targets.clone(),
             source_sri: sri,
             runtime_abi: member_runtime_abi.clone(),
+            script_scope: script_scope.clone(),
             project_scope: scopes.scope(&instance_id, target)?,
             project_scope_writes_beside_only: scopes.writes_beside_only(&instance_id, target),
             verified_object_integrity: None,
@@ -848,6 +867,38 @@ pub(super) fn build_v2_targets(
     }
 
     Ok(v2_targets)
+}
+
+/// The plan that links `v2_targets` into the project.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_v2_links(
+    project_dir: &Path,
+    layout: crate::linker_config::ProjectLayout,
+    v2_targets: Vec<lpm_linker::v2::V2Target>,
+    store: &lpm_store::v2::Store,
+    compatibility_bin_names: &[String],
+    authoritative_peer_context: bool,
+    allow_trust_local_store: bool,
+) -> Result<lpm_linker::v2::LinkPlanV2, LpmError> {
+    let prepare = if authoritative_peer_context {
+        lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names
+    } else {
+        lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names
+    };
+    let plan = prepare(
+        project_dir,
+        v2_targets,
+        store,
+        layout.linker,
+        compatibility_bin_names,
+    )?;
+    crate::linker_config::configure_link_plan_for_project(
+        project_dir,
+        layout,
+        plan,
+        store,
+        allow_trust_local_store,
+    )
 }
 
 pub(super) fn validate_store_graph_compatibility(
@@ -1021,25 +1072,19 @@ pub(super) fn refresh_links_after_patches(
     let plan = if let Some(plan) = plan {
         plan
     } else {
-        let base_plan = if authoritative_peer_context {
-            lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
+        prepared = {
+            let layout = crate::linker_config::ProjectLayout::for_project(linker_mode, project_dir)
+                .map_err(LpmError::Config)?;
+            plan_v2_links(
                 project_dir,
-                build_v2_targets(project_dir, packages, targets)?,
+                layout,
+                build_v2_targets(project_dir, layout, packages, targets)?,
                 store,
-                linker_mode,
                 compatibility_bin_names,
-            )?
-        } else {
-            lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
-                project_dir,
-                build_v2_targets(project_dir, packages, targets)?,
-                store,
-                linker_mode,
-                compatibility_bin_names,
+                authoritative_peer_context,
+                true,
             )?
         };
-        prepared =
-            crate::linker_config::configure_link_plan_for_project(project_dir, base_plan, true)?;
         &prepared
     };
     lpm_linker::v2::refresh_links_after_mutated_packages(project_dir, plan, store, &mutated_dirs)
@@ -1376,6 +1421,7 @@ pub(super) fn prune_failed_optional_entries_in_place(
     compatibility_bin_names: &[String],
     store_version: lpm_store::StoreVersion,
     authoritative_peer_context: bool,
+    self_package_name: Option<&str>,
     existing_v2_plan: Option<&lpm_linker::v2::LinkPlanV2>,
 ) -> Result<OmittedOptionalClosure, LpmError> {
     if optional_failures.is_empty() {
@@ -1399,29 +1445,19 @@ pub(super) fn prune_failed_optional_entries_in_place(
             store_version,
             object_integrity_policy,
         );
-        let v2_targets = build_v2_targets(project_dir, packages, link_targets)?;
-        let base_plan = if authoritative_peer_context {
-            lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
-                    project_dir,
-                    v2_targets,
-                    &store_v2,
-                    linker_mode,
-                    compatibility_bin_names,
-                )?
-        } else {
-            lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
+        Some({
+            let layout = crate::linker_config::ProjectLayout::for_project(linker_mode, project_dir)
+                .map_err(LpmError::Config)?;
+            plan_v2_links(
                 project_dir,
-                v2_targets,
+                layout,
+                build_v2_targets(project_dir, layout, packages, link_targets)?,
                 &store_v2,
-                linker_mode,
                 compatibility_bin_names,
+                authoritative_peer_context,
+                true,
             )?
-        };
-        Some(crate::linker_config::configure_link_plan_for_project(
-            project_dir,
-            base_plan,
-            true,
-        )?)
+        })
     } else {
         None
     };
@@ -1491,6 +1527,29 @@ pub(super) fn prune_failed_optional_entries_in_place(
             None
         });
     if closure.omitted_indices.is_empty() {
+        return Ok(closure);
+    }
+
+    if let Some(plan) = active_v2_plan
+        && plan.virtual_store_mode == lpm_linker::VirtualStoreMode::Global
+    {
+        let store_v2 = lpm_store::v2::Store::from_lpm_root_for_version_with_object_integrity_policy(
+            lpm_root,
+            store_version,
+            object_integrity_policy,
+        );
+        relink_global_project_without(
+            project_dir,
+            packages,
+            link_targets,
+            &closure.omitted_indices,
+            &key_by_index,
+            &store_v2,
+            linker_mode,
+            compatibility_bin_names,
+            authoritative_peer_context,
+            self_package_name,
+        )?;
         return Ok(closure);
     }
 
@@ -1927,6 +1986,101 @@ pub(super) fn prune_failed_optional_entries_in_place(
     Ok(closure)
 }
 
+/// Link a global-store project again without the packages at `omitted`.
+///
+/// Other projects use the same store entries, so none is edited or removed.
+/// What an entry links to is part of its key: each package that reached an
+/// omitted one gets an entry of its own, with the files the project already
+/// built and patched.
+#[allow(clippy::too_many_arguments)]
+fn relink_global_project_without(
+    project_dir: &Path,
+    packages: &[InstallPackage],
+    link_targets: &[Arc<LinkTarget>],
+    omitted: &HashSet<usize>,
+    key_by_index: &[Option<Arc<lpm_store::v2::GraphKey>>],
+    store: &lpm_store::v2::Store,
+    linker_mode: lpm_linker::LinkerMode,
+    compatibility_bin_names: &[String],
+    authoritative_peer_context: bool,
+    self_package_name: Option<&str>,
+) -> Result<(), LpmError> {
+    let omitted_ids: HashSet<lpm_common::PackageInstanceId> = omitted
+        .iter()
+        .filter_map(|&idx| packages[idx].instance_id)
+        .collect();
+    let mut kept_packages = Vec::with_capacity(packages.len() - omitted.len());
+    let mut kept_targets = Vec::with_capacity(packages.len() - omitted.len());
+    let mut previous_keys = Vec::with_capacity(packages.len() - omitted.len());
+    for (idx, (package, target)) in packages.iter().zip(link_targets).enumerate() {
+        if omitted.contains(&idx) {
+            continue;
+        }
+        let dropped: HashSet<&str> = package
+            .dependency_targets
+            .iter()
+            .chain(&package.peer_targets)
+            .filter(|(_, id)| omitted_ids.contains(id))
+            .map(|(local, _)| local.as_str())
+            .collect();
+        previous_keys.push(key_by_index[idx].clone());
+        if dropped.is_empty() {
+            kept_packages.push(package.clone());
+            kept_targets.push(Arc::clone(target));
+            continue;
+        }
+        let mut target = LinkTarget::clone(target);
+        target
+            .dependencies
+            .retain(|dependency| !dropped.contains(dependency.local.as_str()));
+        target
+            .peers
+            .retain(|peer| !dropped.contains(peer.local_name.as_str()));
+        target
+            .aliases
+            .retain(|local, _| !dropped.contains(local.as_str()));
+        let mut kept = package.clone();
+        kept.dependency_targets
+            .retain(|_, id| !omitted_ids.contains(id));
+        kept.peer_targets.retain(|_, id| !omitted_ids.contains(id));
+        kept_packages.push(kept);
+        kept_targets.push(Arc::new(target));
+    }
+
+    let layout = crate::linker_config::ProjectLayout::for_project(linker_mode, project_dir)
+        .map_err(LpmError::Config)?;
+    let plan = plan_v2_links(
+        project_dir,
+        layout,
+        build_v2_targets(project_dir, layout, &kept_packages, &kept_targets)?,
+        store,
+        compatibility_bin_names,
+        authoritative_peer_context,
+        true,
+    )?;
+    if plan.augmented_targets.len() != previous_keys.len() {
+        return Err(LpmError::Internal(format!(
+            "relink without optional packages: {} targets for {} packages",
+            plan.augmented_targets.len(),
+            previous_keys.len()
+        )));
+    }
+    for (target, previous) in plan.augmented_targets.iter().zip(&previous_keys) {
+        let key = plan.graph_key_for(target)?;
+        match previous {
+            Some(previous) if *previous == key => {}
+            Some(previous) => {
+                lpm_linker::v2::link_v2_one_with_files_of(&plan, target, store, previous)?;
+            }
+            None => {
+                lpm_linker::v2::link_v2_one(&plan, target, store)?;
+            }
+        }
+    }
+    lpm_linker::v2::link_v2_finalize(project_dir, &plan, store, self_package_name)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn relink_bins_after_lifecycle_build(
     project_dir: &Path,
@@ -1951,29 +2105,20 @@ pub(super) fn relink_bins_after_lifecycle_build(
         let plan = if let Some(existing_plan) = existing_v2_plan {
             existing_plan
         } else {
-            let v2_targets = build_v2_targets(project_dir, packages, link_targets)?;
-            let base_plan = if authoritative_peer_context {
-                lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
+            prepared_plan = {
+                let layout =
+                    crate::linker_config::ProjectLayout::for_project(linker_mode, project_dir)
+                        .map_err(LpmError::Config)?;
+                plan_v2_links(
                     project_dir,
-                    v2_targets,
+                    layout,
+                    build_v2_targets(project_dir, layout, packages, link_targets)?,
                     &store_v2,
-                    linker_mode,
                     compatibility_bin_names,
-                )?
-            } else {
-                lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
-                    project_dir,
-                    v2_targets,
-                    &store_v2,
-                    linker_mode,
-                    compatibility_bin_names,
+                    authoritative_peer_context,
+                    true,
                 )?
             };
-            prepared_plan = crate::linker_config::configure_link_plan_for_project(
-                project_dir,
-                base_plan,
-                true,
-            )?;
             &prepared_plan
         };
         let is_shared = plan.is_shared_workspace_store;
@@ -2226,7 +2371,7 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
     v2_targets: Vec<lpm_linker::v2::V2Target>,
     store_v2: &lpm_store::v2::Store,
     lpm_root: &lpm_common::LpmRoot,
-    linker_mode: lpm_linker::LinkerMode,
+    layout: crate::linker_config::ProjectLayout,
     package_name: Option<&str>,
     compatibility_bin_names: &[String],
     authoritative_peer_context: bool,
@@ -2236,32 +2381,19 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
     dedupe_identical_range_overlap: bool,
 ) -> Result<(LinkResult, SealedV2PatchCounts), LpmError> {
     let allow_trust_local_store = true;
-    if linker_mode == lpm_linker::LinkerMode::Hoisted
+    if layout.linker == lpm_linker::LinkerMode::Hoisted
         || current_patches.is_empty()
         || !v2_targets
             .iter()
             .any(|t| t.target.patch_fingerprint.is_some())
     {
-        let base_plan = if authoritative_peer_context {
-            lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
-                project_dir,
-                v2_targets,
-                store_v2,
-                linker_mode,
-                compatibility_bin_names,
-            )?
-        } else {
-            lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
-                project_dir,
-                v2_targets,
-                store_v2,
-                linker_mode,
-                compatibility_bin_names,
-            )?
-        };
-        let plan = crate::linker_config::configure_link_plan_for_project(
+        let plan = plan_v2_links(
             project_dir,
-            base_plan,
+            layout,
+            v2_targets,
+            store_v2,
+            compatibility_bin_names,
+            authoritative_peer_context,
             allow_trust_local_store,
         )?;
         let is_shared = plan.is_shared_workspace_store;
@@ -2284,26 +2416,13 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
         store_v2,
         &v2_targets,
     )?;
-    let base_plan = if authoritative_peer_context {
-        lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
-            project_dir,
-            v2_targets,
-            store_v2,
-            linker_mode,
-            compatibility_bin_names,
-        )?
-    } else {
-        lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
-            project_dir,
-            v2_targets,
-            store_v2,
-            linker_mode,
-            compatibility_bin_names,
-        )?
-    };
-    let plan = crate::linker_config::configure_link_plan_for_project(
+    let plan = plan_v2_links(
         project_dir,
-        base_plan,
+        layout,
+        v2_targets,
+        store_v2,
+        compatibility_bin_names,
+        authoritative_peer_context,
         allow_trust_local_store,
     )?;
 
@@ -2728,7 +2847,9 @@ pub(super) async fn run_online_link_phase(
                 materialized: prepared.materialized,
             }
         } else {
-            let v2_targets = build_v2_targets(project_dir, packages, link_targets)?;
+            let layout = crate::linker_config::ProjectLayout::for_project(linker_mode, project_dir)
+                .map_err(LpmError::Config)?;
+            let v2_targets = build_v2_targets(project_dir, layout, packages, link_targets)?;
             let store_for_link = store_v2
                 .as_ref()
                 .clone()
@@ -2739,7 +2860,7 @@ pub(super) async fn run_online_link_phase(
                 v2_targets,
                 &store_for_link,
                 lpm_root,
-                linker_mode,
+                layout,
                 package_name,
                 compatibility_bin_names,
                 authoritative_peer_context,
@@ -2977,13 +3098,15 @@ pub(super) async fn run_link_and_finish(
         // A replay links copies of local folders as the folders are now,
         // and makes a copy no earlier install left in the store.
         populate_local_folder_objects(project_dir, &link_targets, store_v2).await?;
-        let v2_targets = build_v2_targets(project_dir, &packages, &link_targets)?;
+        let layout = crate::linker_config::ProjectLayout::for_project(linker_mode, project_dir)
+            .map_err(LpmError::Config)?;
+        let v2_targets = build_v2_targets(project_dir, layout, &packages, &link_targets)?;
         let (result, sealed) = link_v2_packages_with_patched_entries_sealed(
             project_dir,
             v2_targets,
             store_v2,
             lpm_root,
-            linker_mode,
+            layout,
             pkg.name.as_deref(),
             compatibility_bin_names,
             authoritative_peer_context,
@@ -3296,6 +3419,7 @@ pub(super) async fn run_link_and_finish(
                 compatibility_bin_names,
                 store_version,
                 authoritative_peer_context,
+                pkg.name.as_deref(),
                 None,
             )?;
             let is_shared_store = store_version.uses_virtual_store()
@@ -3558,6 +3682,7 @@ pub(super) async fn run_link_and_finish(
             link_result.symlinked.to_string().dimmed(),
         );
         println!();
+        super::framework_hints::warn_if_next_cannot_read_global_store(project_dir);
     }
 
     maybe_emit_post_install_lifecycle_hint(
